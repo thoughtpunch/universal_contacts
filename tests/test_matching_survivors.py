@@ -173,6 +173,14 @@ NOT_A_GIVEN_NAME = [
         person("Brannoch", emails=("a@quillworks.example",), orgs=("Brannoch",)),
         person("Brannoch Accounts", emails=("b@quillworks.example",)),
     ),
+    (
+        person("Quillworks", emails=("a@quillworks.example",)),
+        person("Quillworks Vantrask", emails=("b@quillworks.example",)),
+    ),
+    (
+        person("Elowen", emails=("a@quillworks.example",), orgs=("Elowen Partners",)),
+        person("Elowen Vantrask", emails=("b@quillworks.example",)),
+    ),
     # Role mailboxes.
     (
         person("Support", emails=("a@quillworks.example",)),
