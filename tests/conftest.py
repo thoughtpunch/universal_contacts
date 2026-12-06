@@ -15,14 +15,6 @@ import pytest
 
 from universal_contacts.bootstrap.contacts_me_proactive import MeCardData
 from universal_contacts.testing.factories import FROZEN_NOW
-from universal_contacts.testing.mocks import (
-    FakeLLM,
-    MockEvidenceSink,
-    MockIdentitySink,
-    MockLLMProvider,
-    MockPersonResolver,
-    MockSecretStore,
-)
 
 _OPT_IN = {
     "llm": ("--llm", "LLM tests opt-in: run with --llm"),
@@ -112,40 +104,6 @@ def _mock_bootstrap_os_readers(monkeypatch):
         "universal_contacts.bootstrap.contacts_me_proactive.ContactsMeProactiveReader.read",
         lambda self: MeCardData(),
     )
-
-
-@pytest.fixture
-def mock_resolver() -> MockPersonResolver:
-    """MockPersonResolver with 5 pre-seeded entries."""
-    return MockPersonResolver()
-
-
-@pytest.fixture
-def mock_identity_sink() -> MockIdentitySink:
-    return MockIdentitySink()
-
-
-@pytest.fixture
-def mock_evidence_sink() -> MockEvidenceSink:
-    return MockEvidenceSink()
-
-
-@pytest.fixture
-def mock_llm() -> MockLLMProvider:
-    """MockLLMProvider with empty response map (non-strict)."""
-    return MockLLMProvider()
-
-
-@pytest.fixture
-def fake_llm() -> FakeLLM:
-    """Async FakeLLM matching the LLMProvider protocol (no canned value configured)."""
-    return FakeLLM()
-
-
-@pytest.fixture
-def mock_secrets() -> MockSecretStore:
-    """MockSecretStore with common test keys pre-seeded."""
-    return MockSecretStore()
 
 
 @pytest.fixture
