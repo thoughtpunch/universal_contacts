@@ -1457,7 +1457,8 @@ class PeopleEngine(BaseEngine):
         """A display-safe label: the preferred name if human, else an opaque domain-scoped label."""
         clean = (name or "").strip()
         opaque_prefix = clean.lower().startswith(("u0", "someone"))
-        if clean and "@" not in clean and not opaque_prefix:
+        raw_identifier = "@" in clean or is_opaque_identity_name(clean)
+        if clean and not raw_identifier and not opaque_prefix:
             return clean
         # Fall back to an opaque domain-scoped label — never a raw identifier.
         rows = conn.execute(
