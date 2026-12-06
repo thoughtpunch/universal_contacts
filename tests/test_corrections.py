@@ -1,4 +1,4 @@
-"""Unit tests for roz-people corrections: audit table, correct_person, merge, split."""
+"""Unit tests for universal-contacts corrections: audit table, correct_person, merge, split."""
 
 from __future__ import annotations
 

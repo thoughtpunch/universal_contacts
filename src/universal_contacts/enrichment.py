@@ -1,11 +1,11 @@
 """PhoneEnrichmentEngine — exhaustive first-encounter phone enrichment.
 
-Lives inside roz-people because phone enrichment IS identity resolution: it
+Lives inside universal-contacts because phone enrichment IS identity resolution: it
 produces IdentitySignals that PeopleEngine consumes. On the first encounter of an
 unknown number ALL configured providers run and their results are aggregated into
 the richest possible EnrichmentResult, cached forever. Every later encounter is a
 pure cache hit. Implements the PhoneEnrichmentSink protocol so chat/contacts
-providers can submit numbers without importing roz-people.
+providers can submit numbers without importing universal-contacts.
 """
 
 from __future__ import annotations

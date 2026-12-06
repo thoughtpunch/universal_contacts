@@ -1,4 +1,4 @@
-"""Unit tests for roz people history and roz people split commands."""
+"""Unit tests for universal-contacts history and universal-contacts split commands."""
 
 from __future__ import annotations
 

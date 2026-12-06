@@ -767,19 +767,19 @@ def test_search_returns_empty_for_no_match() -> None:
 
 
 @pytest.mark.unit
-def test_invalid_threshold_raises_roz_config_error() -> None:
+def test_invalid_threshold_raises_config_error() -> None:
     with pytest.raises(ConfigError):
         PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=1.5)
 
 
 @pytest.mark.unit
-def test_zero_threshold_raises_roz_config_error() -> None:
+def test_zero_threshold_raises_config_error() -> None:
     with pytest.raises(ConfigError):
         PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=0.0)
 
 
 @pytest.mark.unit
-def test_negative_threshold_raises_roz_config_error() -> None:
+def test_negative_threshold_raises_config_error() -> None:
     with pytest.raises(ConfigError):
         PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=-0.1)
 

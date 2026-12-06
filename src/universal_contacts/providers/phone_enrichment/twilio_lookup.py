@@ -41,7 +41,7 @@ class TwilioLookupProvider:
         access_tier=ProviderAccessTier.SIMPLE_AUTH,
         reads="telecom line-type intelligence + carrier via Twilio Lookup v2",
         emits=["EnrichmentResult"],
-        requires=["TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (in roz-vault)"],
+        requires=["TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (via the secret store)"],
         self_identity_source="n/a — enrichment only runs for non-owner numbers",
     )
 

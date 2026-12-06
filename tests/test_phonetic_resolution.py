@@ -1,5 +1,5 @@
 """Tests for phonetic blocking, the evidence-gated resolver, and the per-person deep-dive
-(entity-resolution-phonetic). Phonetic key unit tests live in roz-schemas/tests/test_phonetic.py.
+(entity-resolution-phonetic). Phonetic key unit tests live in the shared schemas/tests/test_phonetic.py.
 """
 
 from __future__ import annotations

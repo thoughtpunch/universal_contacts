@@ -1,4 +1,4 @@
-"""Shared type aliases for roz-schemas domain models."""
+"""Shared type aliases for the shared schemas domain models."""
 
 from __future__ import annotations
 

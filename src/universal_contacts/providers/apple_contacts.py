@@ -1,4 +1,4 @@
-"""Apple Contacts provider for roz-people.
+"""Apple Contacts provider for universal-contacts.
 
 Reads CNContactStore via pyobjc and emits IdentitySignals to the injected
 IdentitySink. This is an identity-primary source: a contact record IS a
@@ -119,9 +119,12 @@ class AppleContactsProvider:
         enrichment_sink: PhoneEnrichmentSink | None = None,
         source_record_retractor: SourceRecordRetractor | None = None,
         directory_sink: DirectoryCardSink | None = None,
+        *,
+        default_phone_region: str = "US",
     ) -> None:
         self._sink = identity_sink
         self._now = now
+        self._default_phone_region = default_phone_region
         self._evidence_sink = evidence_sink
         self._owner_id = owner_id
         self._enrichment_sink = enrichment_sink
@@ -564,7 +567,7 @@ class AppleContactsProvider:
                 "Contacts access not yet granted.",
                 details={
                     "user_action": (
-                        "Grant Contacts access from the Roselyn app — it shows the macOS prompt."
+                        "Grant Contacts access from the the app that launched the command — it shows the macOS prompt."
                     ),
                     "status": status,
                 },
@@ -714,7 +717,10 @@ class AppleContactsProvider:
             phone_obj = _attr(labeled_value, "value")
             if phone_obj is not None:
                 raw_phone = _str_attr(phone_obj, "stringValue")
-                phone = normalize_phone_e164(raw_phone) if raw_phone else None
+                phone = (
+                    normalize_phone_e164(raw_phone, default_region=self._default_phone_region)
+                    if raw_phone else None
+                )
                 if phone:
                     identifiers.append(
                         RawIdentifier(

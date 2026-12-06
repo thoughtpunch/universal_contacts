@@ -1,4 +1,4 @@
-"""Unit tests for roz people dupes and roz people quality commands."""
+"""Unit tests for universal-contacts dupes and universal-contacts quality commands."""
 
 from __future__ import annotations
 

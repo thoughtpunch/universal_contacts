@@ -1,7 +1,7 @@
 """Bounded background-work contract (RZI-037): the typed vocabulary for the ONE work-ledger seam.
 
 Every recurring/background job in the daemon starts ONLY through the durable work-ledger seam
-(``roselyn.perception.work_ledger.WorkLedger.decide_and_enqueue``). This module is the single
+(``the host work scheduler``). This module is the single
 schema home (RZI-013/RZI-014) for that seam's typed vocabulary:
 
 - :class:`WorkDecisionStatus` — the closed per-enqueue decision set. Never a bare bool (RZI-025
@@ -13,7 +13,7 @@ schema home (RZI-013/RZI-014) for that seam's typed vocabulary:
   expensive generation (``may_trigger_generation=False``); generation is a SEPARATE
   digest-triggered ledger decision under the ``llm_generation`` class.
 
-Gate **E079** (``roz dev check-boundaries``) enforces the single seam + this single home.
+Gate **E079** (``boundary checks``) enforces the single seam + this single home.
 """
 
 from __future__ import annotations
@@ -66,7 +66,7 @@ def compute_semantic_input_digest(payload: dict[str, Any] | list[Any]) -> str:
     volatile ``datetime`` can never silently leak into the digest as ``str(dt)``.
 
     Do NOT re-implement this hash elsewhere — import it. Adopters: the identity projection
-    replay boundary (``roz-people``), dirty-dyad marking (``roz-relationships``), and the
+    replay boundary (``universal-contacts``), dirty-dyad marking (``the relationship consumer``), and the
     work-ledger ``data_digest`` producers.
     """
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)

@@ -3,7 +3,7 @@
 Runs synchronously inside PeopleEngine.initialize() after schema setup, before
 _ready = True. All reads are Tier 0/1 (local, offline, no credentials). Never raises.
 
-The backplane (roselyn/app.py) flushes bootstrap family stubs as RelationshipEvidence
+The backplane flushes bootstrap family stubs as RelationshipEvidence
 after both PeopleEngine and RelationshipEngine are initialized.
 
 Usage (in PeopleEngine.initialize()):

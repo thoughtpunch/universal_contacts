@@ -1,6 +1,6 @@
 """Shared name cleaning, validation, and email-prefix inference utilities.
 
-Used by roz-people (engine), roz-mail (name extraction), and any future package
+Used by universal-contacts (engine), mail adapters (name extraction), and any future package
 that needs to clean display names or infer names from email addresses.
 
 Public API

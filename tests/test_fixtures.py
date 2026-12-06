@@ -3,7 +3,7 @@
 @pytest.mark.fixture tests load committed, synthetic JSON files from
 tests/fixtures/contacts/ and always run. They never touch macOS or real data.
 
-(The Roselyn original also carried tests over a private ``contacts_raw.json``
+(The Universal Contacts original also carried tests over a private ``contacts_raw.json``
 export and a golden answer file; those were dropped at extraction.)
 """
 

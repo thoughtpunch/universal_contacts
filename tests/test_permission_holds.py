@@ -9,13 +9,12 @@ from unittest.mock import MagicMock
 import pytest
 
 from universal_contacts.bootstrap.macos_reader import MacOSSignalReader
-from universal_contacts.bootstrap.signals import HeldOwnerSignal
 
 pytestmark = pytest.mark.unit
 
 NOW = datetime(2026, 7, 7, 12, 0, tzinfo=UTC)
 
-# The roz-people conftest autouse-stubs every reader method (environment isolation); capture the
+# The universal-contacts conftest autouse-stubs every reader method (environment isolation); capture the
 # REAL implementations at import time (same pattern as test_bootstrap._ORIG_READ_ID_FULLNAME).
 _ORIG_READ_ACCOUNTS_DB = MacOSSignalReader.read_accounts_db
 _ORIG_READ_CONTACTS_ME = MacOSSignalReader.read_contacts_me
@@ -38,7 +37,7 @@ def test_fda_denied_accounts_db_is_held_not_none(tmp_path, monkeypatch) -> None:
     held = reader.drain_held()
     assert [h.source for h in held] == ["accounts_db"]
     assert held[0].reason == "full_disk_access_denied"
-    assert "Full Disk Access" in held[0].remediation and "Roselyn" in held[0].remediation
+    assert "Full Disk Access" in held[0].remediation and "Universal Contacts" in held[0].remediation
     assert reader.drain_held() == []  # drained
 
 
@@ -74,43 +73,3 @@ def test_contacts_unauthorized_is_held(monkeypatch) -> None:
     held = reader.drain_held()
     assert [h.reason for h in held] == ["contacts_unauthorized"]
     assert "Contacts" in held[0].remediation
-
-
-@pytest.mark.skip(
-    reason="Roselyn-coupled: exercises RoselynApp.owner_signal_holds (the backplane aggregate), "
-    "which was not extracted. Re-home when universal_contacts grows its own app/aggregate layer."
-)
-def test_owner_signal_holds_aggregate_shape() -> None:
-    """The backplane aggregate: count + sources + reasons + first remediation."""
-    from types import SimpleNamespace
-
-    from roselyn.app import RoselynApp
-
-    held = [
-        HeldOwnerSignal(
-            source="accounts_db",
-            reason="full_disk_access_denied",
-            remediation="Grant Full Disk Access to Roselyn …",
-        ),
-        HeldOwnerSignal(
-            source="contacts_me",
-            reason="contacts_unauthorized",
-            remediation="Allow Roselyn to access Contacts …",
-        ),
-    ]
-    app = SimpleNamespace(people=SimpleNamespace(get_held_owner_signals=lambda: held))
-
-    agg = RoselynApp.owner_signal_holds(app)
-
-    assert agg["count"] == 2
-    assert agg["sources"] == ["accounts_db", "contacts_me"]
-    assert agg["reasons"] == ["contacts_unauthorized", "full_disk_access_denied"]
-    assert agg["remediation"].startswith("Grant Full Disk Access")
-
-    empty = SimpleNamespace(people=SimpleNamespace(get_held_owner_signals=lambda: []))
-    assert RoselynApp.owner_signal_holds(empty) == {
-        "count": 0,
-        "sources": [],
-        "reasons": [],
-        "remediation": None,
-    }

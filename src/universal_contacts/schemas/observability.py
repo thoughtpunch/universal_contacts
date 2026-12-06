@@ -1,6 +1,6 @@
 """Logging helpers and the ``log_boundary`` decorator.
 
-Roselyn wired these to logfire/OpenTelemetry. Standalone, they use only the
+Universal Contacts wired these to logfire/OpenTelemetry. Standalone, they use only the
 standard library: ``log_boundary`` emits a DEBUG record around a public boundary
 call, and ``setup_logging`` attaches one rotating log-file handler (under the data
 dir) to the package logger — never the console, so ``--json`` CLI output stays clean.

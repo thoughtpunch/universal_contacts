@@ -39,7 +39,7 @@ class SerpEnrichmentProvider:
         access_tier=ProviderAccessTier.SIMPLE_AUTH,
         reads="web search results (knowledge graph, directories) via SerpAPI",
         emits=["EnrichmentResult"],
-        requires=["SERPAPI_API_KEY (in roz-vault)"],
+        requires=["SERPAPI_API_KEY (via the secret store)"],
         self_identity_source="n/a — enrichment only runs for non-owner numbers",
     )
 

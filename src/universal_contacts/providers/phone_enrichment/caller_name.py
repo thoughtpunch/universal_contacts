@@ -43,7 +43,7 @@ class CallerNameProvider:
         access_tier=ProviderAccessTier.SIMPLE_AUTH,
         reads="telecom CNAM caller-ID name via Telnyx or Twilio Lookup v2",
         emits=["EnrichmentResult"],
-        requires=["TELNYX_API_KEY or TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (in roz-vault)"],
+        requires=["TELNYX_API_KEY or TWILIO_ACCOUNT_SID + TWILIO_AUTH_TOKEN (via the secret store)"],
         self_identity_source="n/a — enrichment only runs for non-owner numbers",
     )
 

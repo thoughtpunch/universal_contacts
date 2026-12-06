@@ -30,7 +30,7 @@ logger = logging.getLogger("universal_contacts.bootstrap.family_sharing")
 #: Direct source-DB read declarations (RZI-012 traceability; enforced by E032).
 READER_TRACES: dict[str, ReaderTrace] = {
     "family_sharing_bootstrap": ReaderTrace(
-        read_model_owner="roz-people bootstrap (macOS Family Sharing participants)",
+        read_model_owner="universal-contacts bootstrap (macOS Family Sharing participants)",
         read_shape="ZFAMILYMEMBER name/role/age rows (non-self) from the Accounts store",
         inclusion_predicate=(
             "Tier 1 read of the owner's own Accounts database; only family-sharing "

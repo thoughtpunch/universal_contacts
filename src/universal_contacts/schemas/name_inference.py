@@ -5,8 +5,8 @@ candidate-only perception pass over existing person/email evidence. It never wri
 canonical ``preferred_name``: it emits *candidate* evidence that deterministic projection
 (or an explicit owner correction) may later promote.
 
-This module owns the cross-boundary vocabulary so ``roz-people`` (selection + persistence),
-``roselyn`` (perceiver + mail-ingest queue), and the admin/product surfaces all agree on the
+This module owns the cross-boundary vocabulary so ``universal-contacts`` (selection + persistence),
+host applications (perceiver + mail-ingest queue), and the admin/product surfaces all agree on the
 shape and the candidate *source* string. No concrete LLM backend is named here (RZI Third-Order):
 callers request the opaque ``lightweight`` tier via the injected provider.
 """

@@ -72,11 +72,11 @@ _HANDLE_RE = re.compile(r"^[a-z0-9_-]+$")
 
 
 _FDA_REMEDIATION = (
-    "Grant Full Disk Access to Roselyn in System Settings → Privacy & Security → "
+    "Grant Full Disk Access to Universal Contacts in System Settings → Privacy & Security → "
     "Full Disk Access, then re-check access."
 )
 _CONTACTS_REMEDIATION = (
-    "Allow Roselyn to access Contacts in System Settings → Privacy & Security → Contacts, "
+    "Allow Universal Contacts to access Contacts in System Settings → Privacy & Security → Contacts, "
     "then re-check access."
 )
 

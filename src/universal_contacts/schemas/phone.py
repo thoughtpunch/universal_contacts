@@ -1,7 +1,7 @@
 """The single canonical phone → E.164 normalizer (RZI-014; gate E029).
 
 ``normalize_phone_e164`` is the **one** home for turning a raw phone string
-into an E.164 key. ``roz-people`` ``normalize()`` AND every provider/engine
+into an E.164 key. ``universal-contacts`` ``normalize()`` AND every provider/engine
 E.164-formatting site call it, so the **stored** key equals the **emitted**
 key — the divergence (a hand-rolled regex vs ``phonenumbers``) that split one
 number across two ``phone_e164`` keys can no longer happen.
@@ -14,6 +14,8 @@ because the regex producing a *different* key is exactly the bug.
 from __future__ import annotations
 
 import phonenumbers
+
+from universal_contacts.schemas.errors import ConfigError
 
 __all__ = ["normalize_phone_e164"]
 
@@ -43,3 +45,14 @@ def normalize_phone_e164(raw: str, *, default_region: str = "US") -> str | None:
     if not phonenumbers.is_possible_number(parsed):
         return None
     return phonenumbers.format_number(parsed, phonenumbers.PhoneNumberFormat.E164)
+
+
+def validate_phone_region(region: str) -> str:
+    """Validate and canonicalize a configured libphonenumber region."""
+    region = region.strip().upper()
+    if region not in phonenumbers.SUPPORTED_REGIONS:
+        raise ConfigError(
+            "Invalid phone region. Use a two-letter region such as US or CR.",
+            details={"step": "phone_region", "user_action": "Set a supported region."},
+        )
+    return region

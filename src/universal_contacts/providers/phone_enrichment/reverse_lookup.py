@@ -33,7 +33,7 @@ class ReversePhoneLookupProvider:
         access_tier=ProviderAccessTier.SIMPLE_AUTH,
         reads="reverse phone lookup (name, line type) via Whitepages Pro or Nextcaller",
         emits=["EnrichmentResult"],
-        requires=["WHITEPAGES_API_KEY or NEXTCALLER_API_KEY+SECRET (in roz-vault)"],
+        requires=["WHITEPAGES_API_KEY or NEXTCALLER_API_KEY+SECRET (via the secret store)"],
         self_identity_source="n/a — enrichment only runs for non-owner numbers",
     )
 

@@ -1,4 +1,4 @@
-"""SQLite helpers for the people store (trimmed from Roselyn's ``universal_contacts.schemas.db``).
+"""SQLite helpers for the people store.
 
 What survived the extraction:
 
@@ -8,7 +8,7 @@ What survived the extraction:
 - ``BaseDB`` — schema-migration statics, audit-column stamping, the table-category
   self-check, and ``sync_state`` accessors.
 
-What did NOT survive: Roselyn's SQLCipher encrypted-store seam, key custody, cold-tier
+What did NOT survive: Universal Contacts's SQLCipher encrypted-store seam, key custody, cold-tier
 archival, ingest revisions and analyzer windows. The store is plain SQLite today;
 ``connect_user_store`` is the seam where at-rest encryption would be re-introduced.
 """
@@ -134,7 +134,7 @@ def connect_user_store(
     """THE read-write connection factory for the people store.
 
     Plain SQLite today. This is the single seam where at-rest encryption
-    (SQLCipher in Roselyn) would be re-introduced — callers keep writing
+    (SQLCipher in Universal Contacts) would be re-introduced — callers keep writing
     ordinary ``sqlite3`` code either way.
     """
     return sqlite3.connect(str(path), timeout=timeout, check_same_thread=check_same_thread)

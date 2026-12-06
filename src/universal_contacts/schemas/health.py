@@ -1,6 +1,6 @@
 """Data-quality issue vocabulary reported through the ``HealthSink`` protocol.
 
-Trimmed from Roselyn's steward ledger: only the issue types the identity engine
+These are the issue types the identity engine
 raises are kept. The persistent ledger itself (``StewardDB``) was not vendored —
 inject any object satisfying ``HealthSink`` (see
 ``universal_contacts.testing.mocks.RecordingHealthSink`` for an in-memory one).

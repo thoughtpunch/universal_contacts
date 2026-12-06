@@ -1,4 +1,4 @@
-"""Runtime configuration (trimmed from Roselyn's ``Config``).
+"""Runtime configuration for Universal Contacts.
 
 Only the knobs the identity engine reads survive. There is no config file yet:
 ``Config.load()`` returns defaults plus environment overrides.

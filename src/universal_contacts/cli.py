@@ -6,14 +6,23 @@ import json
 import sqlite3
 import sys
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, cast
+from uuid import UUID
 
 import click
 
 from universal_contacts.engine import PeopleEngine
+from universal_contacts.file_contacts import ContactFormat, export_contacts, import_contacts
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
+from universal_contacts.schemas.config import env_flag
 from universal_contacts.schemas.data_dir import DataDir
-from universal_contacts.schemas.errors import ProviderAuthError, ProviderUnavailableError
+from universal_contacts.schemas.errors import (
+    ProviderAuthError,
+    ProviderUnavailableError,
+    UniversalContactsError,
+)
+from universal_contacts.schemas.ids import CanonicalID
 
 
 def _jdump(data: object, _pretty: bool = False) -> str:
@@ -61,7 +70,7 @@ def _find_imessage_snippets(
 
     The raw inbound message texts come from the backplane (the people package may not open
     chat.db itself); this function keeps the people-domain name-perception. Returns {} when
-    no backplane is present (standalone ``people`` console-script) or the chat DB is absent.
+    no backplane is present (standalone CLI) or the chat DB is absent.
     """
     if backplane is None:
         return {}
@@ -99,33 +108,25 @@ def _find_calendar_appearances(
     return cast("list[dict[str, Any]]", backplane.calendar_appearances(emails))
 
 
-def _group_db_path() -> str | None:
-    """The group-level ``universal-contacts --db PATH`` value, if one was given.
-
-    Subcommands that declare their own ``--db`` used to ignore the group-level option and
-    silently open the default store; every engine construction now falls back to it here.
-    """
-    ctx = click.get_current_context(silent=True)
-    if ctx is None:
-        return None
-    root_obj = ctx.find_root().obj
-    return root_obj.get("db") if isinstance(root_obj, dict) else None
-
-
 def _make_engine(db_path: str | None = None) -> PeopleEngine:
-    """Initialise a PeopleEngine backed by the real on-disk DB.
-
-    Resolution order: the subcommand's own ``--db``, then the group-level ``--db``, then the
-    default data dir.
-    """
-    if db_path is None:
-        db_path = _group_db_path()
+    """Open the selected store, preferring a subcommand's explicit path."""
+    ctx = click.get_current_context(silent=True)
+    options = ctx.find_root().obj if ctx is not None else None
+    options = options if isinstance(options, dict) else {}
+    db_path = db_path or options.get("db")
     if db_path is None:
         data_dir = DataDir.default()
         data_dir.ensure()
         db_path = data_dir.for_engine("people")
-    engine = PeopleEngine(db_path=db_path)
-    engine.initialize()
+    try:
+        engine = PeopleEngine(
+            db_path=db_path,
+            scan_macos_identity=options.get("scan_macos_identity", False),
+            default_phone_region=options.get("phone_region", "US"),
+        )
+        engine.initialize()
+    except (UniversalContactsError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
     return engine
 
 
@@ -170,16 +171,26 @@ _COVERAGE_LABELS = {
 }
 
 
-@click.group("people")
+@click.group("universal-contacts")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
+@click.option("--phone-region", envvar="UNIVERSAL_CONTACTS_PHONE_REGION", default="US",
+              show_default=True, help="Default region for local phone input.")
+@click.option("--scan-macos-identity/--no-scan-macos-identity", default=None,
+              help="Allow discovery of owner identity signals on this Mac.")
 @click.pass_context
-def cli(ctx: click.Context, db_path: str | None) -> None:
+def cli(
+    ctx: click.Context, db_path: str | None, phone_region: str, scan_macos_identity: bool | None
+) -> None:
     """universal-contacts — identity resolution into canonical people."""
     ctx.ensure_object(dict)
-    ctx.obj["db"] = db_path
-    # Standalone console-script logging seam (RZI-014; gate E043). Under `universal-contacts …`
-    # the root `roz` callback already bootstrapped logging (ctx has a parent); only the
-    # standalone `universal-contacts` entry point (no parent) needs to configure it here.
+    ctx.obj.update(
+        db=db_path, phone_region=phone_region,
+        scan_macos_identity=(
+            env_flag("UNIVERSAL_CONTACTS_SCAN_MACOS_IDENTITY")
+            if scan_macos_identity is None else scan_macos_identity
+        ),
+    )
+    # Configure logging only for the standalone entry point.
     if ctx.parent is None:
         from universal_contacts.schemas.config import Config
         from universal_contacts.schemas.observability import setup_logging
@@ -209,7 +220,9 @@ def sync(ctx: click.Context, source: str, as_json: bool) -> None:
 
     for src in sources:
         provider_cls = _PEOPLE_REGISTRY[src]
-        provider = provider_cls(identity_sink=engine, now=now)
+        provider = provider_cls(
+            identity_sink=engine, now=now, default_phone_region=engine.default_phone_region,
+        )
         try:
             provider_health = provider.sync()
             any_success = True
@@ -334,7 +347,7 @@ def stats(db_path: str | None, as_json: bool) -> None:
         click.echo(f"  last replayed at {replay['projection_last_replayed_at']}")
 
 
-@cli.command("assert")
+@cli.command("assert-replay")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option(
     "--since",
@@ -473,18 +486,10 @@ def reclaim(db_path: str | None, max_rows: int | None, as_json: bool) -> None:
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def resolve(identifier: str, id_type: str, db_path: str | None, as_json: bool) -> None:
     """Resolve an identifier to a person summary."""
-    from universal_contacts.schemas.identity import IdentifierType, RawIdentifier
+    from universal_contacts.schemas.identity import IdentifierType
 
     engine = _make_engine(db_path)
-    now = datetime.now(tz=UTC)
-
-    raw_id = RawIdentifier(
-        identifier_type=IdentifierType(id_type),
-        value=identifier,
-        source="cli",
-        observed_at=now,
-    )
-    canonical = engine.resolve(raw_id)
+    canonical = engine.resolve_value(identifier, IdentifierType(id_type))
     if canonical is None:
         if as_json:
             click.echo(_jdump({"identifier": identifier, "person": None}))
@@ -799,37 +804,9 @@ def show_person(
 ) -> None:
     """Show full detail for one person (by email, phone, or canonical ID prefix)."""
     import universal_contacts.storage as _storage
-    from universal_contacts.schemas.identity import IdentifierType, RawIdentifier
-
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
-    now = datetime.now(tz=UTC)
-
-    person = None
-    for id_type in ("email", "calendar_email"):
-        raw_id = RawIdentifier(
-            identifier_type=IdentifierType(id_type),
-            value=identifier,
-            source="cli",
-            observed_at=now,
-        )
-        canonical = engine.resolve(raw_id)
-        if canonical is not None:
-            person = engine.get_person(canonical)
-            break
-
-    if person is None:
-        rows = conn.execute(
-            "SELECT id FROM persons WHERE id LIKE ? LIMIT 2",
-            (identifier + "%",),
-        ).fetchall()
-        if len(rows) == 1:
-            from uuid import UUID
-
-            from universal_contacts.schemas.ids import CanonicalID
-
-            canonical = CanonicalID(value=UUID(rows[0][0]))
-            person = engine.get_person(canonical)
+    person = engine.find_person(identifier)
 
     if person is None:
         if as_json:
@@ -871,10 +848,10 @@ def show_person(
     if include_events:
         result["calendar_appearances"] = calendar_appearances
 
-    import universal_contacts.storage as _storage2
-
-    is_owner = _storage2.get_owner_id(conn) == cid_str
+    is_owner = _storage.get_owner_id(conn) == cid_str
+    facts = engine.get_owner_facts(cid_str)
     result["is_owner"] = is_owner
+    result["owner_facts"] = facts
 
     if as_json:
         click.echo(_jdump(result))
@@ -888,6 +865,12 @@ def show_person(
             click.echo("\n  Name variants:")
             for v in variants:
                 click.echo(f"    {v['variant']}  ({v['source']}, seen {v['observed_count']}x)")
+        if facts:
+            click.echo("\n  Owner facts:")
+            for fact in facts:
+                peer = fact["other_person_id"] if fact["person_id"] == cid_str else fact["person_id"]
+                detail = f" [{peer}]" if peer else ""
+                click.echo(f"    {fact['kind']} {fact['value'] or ''}{detail}".rstrip())
         if calendar_appearances:
             click.echo(f"\n  Calendar appearances ({len(calendar_appearances)} events):")
             for app in calendar_appearances:
@@ -1107,7 +1090,7 @@ def health(ctx: click.Context, as_json: bool) -> None:
     effective_path = db_path or data_dir.for_engine("people")
 
     engine = _make_engine(db_path)
-    eng_health = engine.health()
+    eng_health = engine.health(check_fts=True)
 
     # Per-source last_sync_at through the ONE typed engine accessor (F5). A read failure
     # raises loudly — never coerced to "never synced" (the prior bare except reached a
@@ -1129,6 +1112,8 @@ def health(ctx: click.Context, as_json: bool) -> None:
         "sources": sources_info,
     }
 
+    result.update(fts=eng_health.get("fts"), fts_available=eng_health.get("fts_available", False))
+
     if as_json:
         click.echo(_jdump(result, False))
     else:
@@ -1136,6 +1121,11 @@ def health(ctx: click.Context, as_json: bool) -> None:
         click.echo(f"  persons:        {result['person_count']}")
         click.echo(f"  pending review: {result['pending_candidates']}")
         click.echo(f"  db:             {effective_path}")
+        if result["fts"] is not None:
+            fts = result["fts"]
+            click.echo(f"  FTS: {fts['missing']} missing, {fts['surplus']} surplus, {fts['stale']} stale")
+        else:
+            click.echo("  FTS: unavailable")
         click.echo("  sources:")
         for s in sources_info:
             last = s["last_sync_at"] or "never synced"
@@ -1471,7 +1461,7 @@ def review_queue(ctx: click.Context, queue_type: str, db_path: str | None, as_js
         # Sphere-uncertain edges are owned by the relationship engine. The people CLI may
         # not open relationships.db itself (backplane-boundary-contract) — the composition
         # root supplies them name-resolved via ctx.obj['backplane']. When absent (standalone
-        # `people` console-script) the sphere queue is skipped with a hint to run under `roz`.
+        # `people` console-script) the sphere queue requires a host integration.
         backplane = ctx.obj.get("backplane") if ctx.obj else None
         if backplane is None:
             if queue_type == "sphere":
@@ -1488,7 +1478,7 @@ def review_queue(ctx: click.Context, queue_type: str, db_path: str | None, as_js
                         "b_canonical_id": item.source_id,
                         "name": item.subject_description,
                         "sphere": "",
-                        "sphere_confidence": item.roz_confidence,
+                        "sphere_confidence": item.engine_confidence,
                         "sphere_note": item.evidence_summary,
                     }
                 )
@@ -1687,6 +1677,7 @@ def history(canonical_id: str, db_path: str | None, as_json: bool) -> None:
 @cli.command("split")
 @click.argument("canonical_id")
 @click.argument("contact_ids", nargs=-1, required=True)
+@click.option("--identifier-rows", is_flag=True, help="Interpret arguments as identifier row IDs.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def split_cmd(
@@ -1694,6 +1685,7 @@ def split_cmd(
     contact_ids: tuple[str, ...],
     db_path: str | None,
     as_json: bool,
+    identifier_rows: bool,
 ) -> None:
     """Peel source contact IDs off a canonical into a new separate person.
 
@@ -1713,7 +1705,12 @@ def split_cmd(
     cid = _resolve_canonical(conn, canonical_id)
 
     try:
-        new_id = engine.split_person(cid, list(contact_ids))
+        if identifier_rows:
+            new_id, _ = engine.merge_persons_split_person(
+                cid, list(contact_ids), "Owner split", "cli", strict=True,
+            )
+        else:
+            new_id = engine.split_person(cid, list(contact_ids))
     except PersonNotFoundError:
         click.echo(f"No person found with canonical ID: {cid}", err=True)
         sys.exit(1)
@@ -1733,13 +1730,6 @@ def split_cmd(
     else:
         click.echo(f"Split off → new canonical [{new_id[:8]}…]")
         click.echo("Veto inserted — will not re-merge on rescore/sync")
-
-
-# NOTE: `universal-contacts set-owner` is owned by the backplane (roselyn.cli) — it is the ONLY path
-# that stamps a *user-confirmed* owner (explicit-owner-self-identification: durable
-# owner_source=user_confirmed + engine wiring + steward-issue resolution). The former
-# engine-level set-owner stamped an *inferred* owner, which no longer satisfies the gate, so it
-# was retired here to avoid a wrong-provenance shadow of the backplane command.
 
 
 # ── correct ───────────────────────────────────────────────────────────────────
@@ -1804,16 +1794,13 @@ def add_identifier_cmd(
     as_json: bool,
 ) -> None:
     """Add an identifier to a person."""
-    from universal_contacts.errors import PersonNotFoundError
-
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
     cid = _resolve_canonical(conn, person_id)
     try:
         correction_id = engine.add_identifier(cid, identifier_type, value, reason, source)
-    except PersonNotFoundError as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(1)
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
 
     if as_json:
         click.echo(_jdump({"correction_id": correction_id}))
@@ -1897,3 +1884,145 @@ def corrections_cmd(
         new_val = str(r.get("new_value") or "")[:18]
         created = str(r.get("created_at") or "")[:10]
         click.echo(f"{rid:<10}  {eid:<38}  {field:<18}  {new_val:<20}  {created:<12}")
+
+
+@cli.command("search")
+@click.argument("query")
+@click.option("--limit", type=click.IntRange(min=1), default=10, show_default=True)
+@click.option("--json", "as_json", is_flag=True)
+def search_people(query: str, limit: int, as_json: bool) -> None:
+    """Search by name, alias, or identifier."""
+    people = _make_engine().search(query, limit)
+    if as_json:
+        click.echo(_jdump([person.model_dump(mode="json") for person in people]))
+    else:
+        for person in people:
+            click.echo(f"{person.preferred_name} [{person.canonical_id}]")
+
+
+@cli.command("import")
+@click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--format", "format", type=click.Choice(["json", "csv", "vcard"]))
+@click.option("--source", default="file_import", show_default=True)
+def import_cmd(path: Path, format: ContactFormat | None, source: str) -> None:
+    """Import a CSV, JSON, or vCard file."""
+    if format is None:
+        format = {".json": "json", ".csv": "csv", ".vcf": "vcard", ".vcard": "vcard"}.get(
+            path.suffix.lower()
+        )
+    if format is None:
+        raise click.UsageError("Supply --format json, csv, or vcard for this file.")
+    engine = _make_engine()
+    try:
+        result = import_contacts(
+            engine, path.read_text(encoding="utf-8-sig"), format,
+            source=source, now=engine._get_now_dt(), default_phone_region=engine.default_phone_region,
+        )
+    except (OSError, UnicodeError, UniversalContactsError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(_jdump(result))
+
+
+@cli.command("export")
+@click.option("--format", "format", type=click.Choice(["json", "csv", "vcard"]),
+              default="json", show_default=True)
+def export_cmd(format: ContactFormat) -> None:
+    """Write active contacts to standard output."""
+    try:
+        result = export_contacts(_make_engine().get_all_known(), format)
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(result, nl=not result.endswith("\n"))
+
+
+@cli.command("set-owner")
+@click.argument("reference")
+@click.option("--confirm", is_flag=True, help="Confirm this change of owner.")
+def set_owner(reference: str, confirm: bool) -> None:
+    """Confirm an active canonical person as the owner."""
+    if not confirm:
+        raise click.UsageError("Use --confirm to set the owner.")
+    engine = _make_engine()
+    try:
+        canonical_id = CanonicalID(value=UUID(engine.require_person_id(reference)))
+        owner = engine.confirm_owner(canonical_id)
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(str(owner))
+
+
+@cli.command("whoami")
+@click.option("--json", "as_json", is_flag=True)
+def whoami(as_json: bool) -> None:
+    """Show the confirmed owner and any discovered owner candidates."""
+    engine = _make_engine()
+    owner = engine.get_confirmed_owner()
+    candidates = engine.get_owner_candidates()
+    result = {
+        "canonical_id": str(owner) if owner else None,
+        "candidates": [c.model_dump(mode="json") for c in candidates],
+    }
+    if as_json:
+        click.echo(_jdump(result))
+    elif owner:
+        click.echo(str(owner))
+    else:
+        click.echo("No confirmed owner.")
+        for candidate in candidates:
+            label = candidate.display_name or candidate.email or candidate.source
+            click.echo(f"  {label} [{candidate.canonical_id or candidate.email or candidate.source}]")
+
+
+@cli.command("assert")
+@click.argument("kind", type=click.Choice(["alias", "relationship", "not_same"]), required=False)
+@click.argument("reference", required=False)
+@click.option("--value", default="", help="Alias text or relationship label.")
+@click.option("--other", help="Second person's canonical ID, email, or phone.")
+@click.option("--db", "db_path", help="Override DB path.")
+@click.option("--since", hidden=True)
+@click.option("--limit", type=int, default=200, hidden=True)
+@click.option("--json", "as_json", is_flag=True)
+@click.pass_context
+def assert_fact_cmd(
+    ctx: click.Context, kind: str | None, reference: str | None, value: str, other: str | None,
+    db_path: str | None, since: str | None, limit: int, as_json: bool,
+) -> None:
+    """Record an explicit alias, relationship, or distinct-person fact."""
+    if kind is None and reference is None and not value and other is None:
+        ctx.invoke(assert_replay, db_path=db_path, since=since, limit=limit, as_json=as_json)
+        return
+    if kind is None or reference is None:
+        raise click.UsageError("Specify the fact kind and person.")
+    engine = _make_engine(db_path)
+    try:
+        correction_id = engine.assert_fact(
+            kind, engine.require_person_id(reference), value=value, source="cli",
+            other_person_id=engine.require_person_id(other) if other is not None else None,
+        )
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(_jdump({"correction_id": correction_id}) if as_json else correction_id)
+
+
+@cli.command("reindex")
+@click.option("--json", "as_json", is_flag=True)
+def reindex(as_json: bool) -> None:
+    """Repair the people search index from the canonical records."""
+    try:
+        count = _make_engine().reindex()
+    except (UniversalContactsError, sqlite3.Error) as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(_jdump({"indexed": count}) if as_json else f"Indexed {count} people.")
+
+
+@cli.command("mcp")
+def mcp_cmd() -> None:
+    """Start the MCP server over standard input and output."""
+    from universal_contacts.mcp_server import create_server
+
+    create_server(_make_engine()).run(transport="stdio")
+
+
+cli.add_command(show_person, "whois")
+cli.add_command(review_queue, "review")
+cli.add_command(reject, "veto")

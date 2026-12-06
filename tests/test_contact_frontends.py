@@ -1,0 +1,242 @@
+"""End-to-end CLI and MCP coverage against isolated contact stores."""
+
+import asyncio
+import json
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from mcp.shared.memory import create_connected_server_and_client_session
+
+from universal_contacts import storage
+from universal_contacts.cli import cli
+from universal_contacts.engine import PeopleEngine
+from universal_contacts.mcp_server import create_server
+from universal_contacts.schemas.identity import IdentifierType
+
+NOW = datetime(2026, 1, 1, tzinfo=UTC)
+
+
+def test_cli_files_lookup_and_owner_facts(tmp_path):
+    db = tmp_path / "people.db"
+    contacts = tmp_path / "contacts.csv"
+    contacts.write_text(
+        "name,email,phone\n"
+        "Liora Quillmere,liora@example.com,2222 0147\n"
+        "Nerel Plumwick,nerel@example.com,\n",
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+
+    def invoke(*args):
+        result = runner.invoke(cli, ["--db", str(db), "--phone-region", "CR", *args])
+        assert result.exit_code == 0, result.output or repr(result.exception)
+        return result.output
+
+    imported = json.loads(invoke("import", str(contacts), "--source", "sample"))
+    liora, nerel = imported["canonical_ids"]
+    assert json.loads(invoke("import", str(contacts), "--source", "sample")) == imported
+    assert json.loads(invoke("whois", "2222 0147", "--json"))["canonical_id"] == liora
+    invoke("set-owner", nerel, "--confirm")
+    assert json.loads(invoke("whoami", "--json"))["canonical_id"] == nerel
+    invoke("assert", "alias", liora, "--value", "Lio")
+    invoke("assert", "relationship", liora, "--value", "colleague")
+    invoke("assert", "not_same", liora, "--other", nerel)
+    found = json.loads(invoke("search", "Lio", "--json"))
+    assert [item["canonical_id"]["value"] for item in found] == [liora]
+    facts = json.loads(invoke("show", liora[:8], "--json"))["owner_facts"]
+    assert [entry["kind"] for entry in facts] == ["alias", "relationship", "not_same"]
+    exported = json.loads(invoke("export"))
+    assert exported[0] == {
+        "name": "Liora Quillmere",
+        "emails": ["liora@example.com"],
+        "phones": ["+50622220147"],
+    }
+    assert "Liora Quillmere,liora@example.com,+50622220147" in invoke("export", "--format", "csv")
+    assert json.loads(invoke("health", "--json"))["fts"] == {"missing": 0, "surplus": 0, "stale": 0}
+
+    roundtrip = tmp_path / "contacts.json"
+    roundtrip.write_text(json.dumps(exported), encoding="utf-8")
+    restored = runner.invoke(cli, ["--db", str(tmp_path / "restored.db"), "import", str(roundtrip)])
+    assert restored.exit_code == 0
+    assert json.loads(restored.output)["records_imported"] == 2
+
+
+def test_cli_reindex_repairs_fts_without_touching_canonical_rows(tmp_path):
+    db = tmp_path / "people.db"
+    engine = PeopleEngine(db_path=str(db), now=NOW)
+    engine.initialize()
+    timestamp = NOW.isoformat()
+    conn = engine._conn_or_raise()
+    with conn:
+        storage.create_person(conn, "stale", "Liora Quillmere", timestamp)
+        storage.create_person(conn, "missing", "Nerel Plumwick", timestamp)
+        storage.create_person(conn, "forgotten", "Silvi Marshfern", timestamp)
+        conn.execute("UPDATE persons SET forgotten_at = ? WHERE id = 'forgotten'", (timestamp,))
+        storage.update_fts(conn, "stale", "Old Name", "old", True)
+        storage.update_fts(conn, "orphan", "Orphan", "", True)
+        storage.update_fts(conn, "forgotten", "Silvi Marshfern", "", True)
+        conn.execute("INSERT INTO persons_fts VALUES ('stale', 'Old Name', 'old')")
+    before = conn.execute("SELECT * FROM persons ORDER BY id").fetchall()
+
+    runner = CliRunner()
+    health = runner.invoke(cli, ["--db", str(db), "health", "--json"])
+    assert health.exit_code == 0, health.output
+    assert json.loads(health.output)["fts"] == {"missing": 1, "surplus": 3, "stale": 1}
+    for _ in range(2):
+        repair = runner.invoke(cli, ["--db", str(db), "reindex", "--json"])
+        assert repair.exit_code == 0, repair.output
+        assert json.loads(repair.output) == {"indexed": 2}
+    assert conn.execute("SELECT * FROM persons ORDER BY id").fetchall() == before
+    assert engine.health(check_fts=True)["fts"] == {"missing": 0, "surplus": 0, "stale": 0}
+
+
+def test_macos_owner_scan_requires_opt_in(monkeypatch):
+    from universal_contacts.bootstrap.macos_reader import MacOSSignalReader
+
+    reads = []
+
+    def read(reader):
+        reads.append(reader)
+
+    monkeypatch.setattr(MacOSSignalReader, "read_accounts_db", read)
+    PeopleEngine(now=NOW).initialize()
+    assert not reads
+    PeopleEngine(now=NOW, scan_macos_identity=True).initialize()
+    assert len(reads) == 1
+
+
+def test_mcp_session_tools():
+    async def exercise():
+        engine = PeopleEngine(now=NOW, default_phone_region="CR")
+        engine.initialize()
+        server = create_server(engine)
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            tools = {tool.name: tool.annotations for tool in (await session.list_tools()).tools}
+            read = {
+                "search_people",
+                "get_person",
+                "whois",
+                "list_identifiers",
+                "list_candidates",
+                "explain_match",
+            }
+            write = {"merge", "split", "veto", "assert_fact", "set_owner", "import"}
+            assert set(tools) == read | write
+            for name, annotations in tools.items():
+                assert annotations.readOnlyHint == (name in read)
+                assert annotations.destructiveHint == (name in write)
+
+            async def call(name, **arguments):
+                result = await session.call_tool(name, arguments)
+                assert not result.isError, result.content
+                return result.structuredContent
+
+            imported = await call(
+                "import",
+                format="json",
+                content=json.dumps(
+                    [
+                        {
+                            "name": "Liora Quillmere",
+                            "emails": ["liora@example.com"],
+                            "phones": ["2222 0147"],
+                        },
+                        {"name": "Nerel Plumwick", "emails": ["nerel@example.com"]},
+                        {"name": "Silvi Marshfern", "emails": ["silvi@example.com"]},
+                    ]
+                ),
+            )
+            liora, nerel, silvi = imported["canonical_ids"]
+            assert (await call("whois", reference="2222 0147"))["person"]["canonical_id"][
+                "value"
+            ] == liora
+            assert engine.resolve_value("2222 0147", IdentifierType.phone_e164) is not None
+            await call("set_owner", reference=nerel)
+            await call("assert_fact", kind="alias", reference=liora, value="Lio")
+            await call("assert_fact", kind="relationship", reference=liora, value="colleague")
+            found = await call("get_person", reference=liora)
+            assert [fact["kind"] for fact in found["owner_facts"]] == ["alias", "relationship"]
+            assert len((await call("search_people", query="Lio"))["result"]) == 1
+
+            identifiers = (await call("list_identifiers", reference=liora))["result"]
+            phone = next(item for item in identifiers if item["identifier_type"] == "phone_e164")
+            split = await call("split", reference=liora, identifier_ids=[phone["id"]])
+            assert split["identifiers_moved"] == 1
+            split_id = split["canonical_id"]
+            assert storage.is_pair_vetoed(engine._conn_or_raise(), split_id, liora)
+
+            conn = engine._conn_or_raise()
+            with conn:
+                storage.insert_merge_candidate(
+                    conn, "reject", liora, silvi, 0.74, {}, NOW.isoformat()
+                )
+                storage.insert_merge_candidate(
+                    conn, "accept", liora, nerel, 0.77, {}, NOW.isoformat()
+                )
+            candidates = (await call("list_candidates"))["result"]
+            assert {row["id"] for row in candidates} == {"reject", "accept"}
+            explained = await call("explain_match", candidate_id="reject")
+            assert explained["score"] == 0.74 and explained["status"] == "pending"
+            assert (await call("veto", candidate_id="reject"))["status"] == "rejected"
+            assert (await call("merge", candidate_id="accept"))["canonical_id"] == nerel
+            assert storage.is_pair_vetoed(conn, nerel, silvi)
+            assert (await call("explain_match", candidate_id="accept"))["status"] == "accepted"
+            assert (await call("search_people", query="Lio"))["result"][0]["canonical_id"][
+                "value"
+            ] == nerel
+            assert any(
+                f["kind"] == "alias"
+                for f in (await call("get_person", reference=nerel))["owner_facts"]
+            )
+
+            replay = await call(
+                "import",
+                format="json",
+                content='[{"name":"Liora Quillmere","emails":["liora@example.com"],"phones":["2222 0147"]}]',
+            )
+            assert replay["canonical_ids"]
+            assert (
+                engine.resolve_value("2222 0147", IdentifierType.phone_e164)
+                != engine.get_confirmed_owner()
+            )
+
+    asyncio.run(exercise())
+
+
+def test_vcard_roundtrip_when_codec_is_installed(tmp_path):
+    pytest.importorskip("vobject")
+    contact = tmp_path / "sample.vcf"
+    contact.write_text(
+        "BEGIN:VCARD\nVERSION:3.0\nFN:Liora Quillmere\nN:Quillmere;Liora;;;\n"
+        "EMAIL:liora@example.com\nEND:VCARD\n",
+        encoding="utf-8",
+    )
+    runner = CliRunner()
+    prefix = ["--db", str(tmp_path / "people.db")]
+    result = runner.invoke(cli, [*prefix, "import", str(contact)])
+    assert result.exit_code == 0, result.output
+    output = runner.invoke(cli, [*prefix, "export", "--format", "vcard"])
+    assert output.exit_code == 0, output.output
+    assert "FN:Liora Quillmere" in output.output and "liora@example.com" in output.output
+
+
+def test_source_and_tests_use_generic_naming():
+    import re
+
+    project = Path(__file__).resolve().parents[1]
+    legacy = "r" + "oz"
+    pattern = re.compile(rf"(?i)(?:{legacy}elyn|(?<![a-z]){legacy}(?![a-z]))")
+    offenders = []
+    for directory in ("src", "tests"):
+        for path in (project / directory).rglob("*"):
+            if path.suffix not in {".py", ".json", ".md", ".toml"}:
+                continue
+            content = path.read_text(encoding="utf-8")
+            if path == project / "tests/test_legacy_database_import.py":
+                # The owner maintains this separate migration script at its established path.
+                content = content.replace(f'"import_{legacy}elyn.py"', "", 1)
+            if pattern.search(path.name) or pattern.search(content):
+                offenders.append(str(path.relative_to(project)))
+    assert not offenders

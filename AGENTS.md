@@ -2,9 +2,7 @@
 
 `universal_contacts` is an identity-resolution engine: it ingests identity signals
 from many sources and resolves them into canonical people, with a review queue and
-full merge provenance. It was extracted from Roselyn's `roz-people` package (source
-commit `d99c4032ddef0b32e7a6ace6e8bda10f5f6115d2`). Read `README.md` first for the
-mission, the honest current state, and the roadmap.
+full merge provenance. Read `README.md` for usage, supported adapters, and the roadmap.
 
 `CLAUDE.md` is a symlink to this file.
 
@@ -19,7 +17,9 @@ src/universal_contacts/
   normalization.py name_*.py classification.py   deterministic normalization
   enrichment.py        phone enrichment aggregation + cache
   llm_suggestion.py name_batch.py   LLM-assisted, candidate-only surfaces
-  cli.py               `universal-contacts` (click)
+  cli.py               `universal-contacts` (Click)
+  mcp_server.py        stdio MCP front end (official SDK)
+  file_contacts.py     CSV, JSON and optional vCard interchange
   bootstrap/           owner ground truth from the host OS
   providers/           apple_contacts.py; phone_enrichment/ (free + paid tiers)
   schemas/             vendored types, protocols, errors, db/config/secrets helpers
@@ -35,7 +35,7 @@ uv sync                    # --extra macos for the Apple Contacts connector
 uv run pytest -q           # unit + fixture tiers; must stay green and hermetic
 uv run pytest -q tests/test_scoring.py -k rare
 uv run python examples/quickstart.py
-uvx ruff check src tests --select F
+uv run ruff check
 ```
 
 Opt-in test tiers, all skipped by default (`tests/conftest.py`):
@@ -70,7 +70,9 @@ needs an explicit decision from the owner, not a quiet edit.
 5. **Owner facts win.** What the owner asserts — a correction, a confirmed owner
    identity, an entity-kind assertion, a rejection — outranks anything inferred from
    sources, heuristics, or a model, and is never overwritten by a later import. The
-   owner is exactly one canonical person and is never split.
+   owner is exactly one canonical person and is never split. Explicit aliases and
+   relationships use the append-only corrections store. Distinct-person assertions
+   also use the existing veto mechanisms.
 6. **No real personal data in the repo.** Not in source, comments, tests, fixtures,
    docs, or commit messages. Use `alice@example.com`, `*.example` domains, and
    `+1555…` numbers; invent rare names rather than borrowing real ones. Never
@@ -115,7 +117,7 @@ Do not add a default, a config flag that defaults on, or a convenience factory t
 wires these in. Sending a contact's phone number to a vendor is the owner's decision
 each time it is enabled.
 
-## Conventions carried over from Roselyn
+## Coding conventions
 
 - **Typed errors.** Raise a subclass of `UniversalContactsError`
   (`schemas/errors.py`, `errors.py`) — never bare `Exception`, `ValueError`, or
@@ -135,67 +137,25 @@ each time it is enabled.
   has an availability guard, test the available branch too.
 - **Every behaviour change gets a test**, and resolution changes get a determinism
   test (same input twice, identical output).
-- **Schema changes are additive and idempotent.** New columns go through
-  `BaseDB.add_column_if_missing`; every table is declared in
-  `PeopleDB.TABLE_CATEGORIES` (`tests/test_timestamp_contract.py` enforces it).
-  Existing databases must keep opening.
+- **Preserve the SQLite schema.** Existing databases and the migration importer
+  depend on the table, column, type, trigger and index definitions. Keep maintenance
+  operations like `reindex` transactional and limited to derived data.
 - **Runtime type checking is on.** `universal_contacts/__init__.py` installs beartype
   import hooks for the engine modules (not `schemas/` or `testing/`); annotations are
   enforced at call time, so keep them truthful.
 - Python ≥ 3.12, 100-column lines, `from __future__ import annotations`.
 
-Conventions that did **not** carry over: the OpenSpec workflow, the `roz dev check`
-gates, `RZI-…` and `E0…` rule numbers (they survive only as comments), encrypted
-stores, and vault-only secrets.
+## Prior art and adapters
 
-## First refactors (noticed during extraction)
+Research supported libraries before adding a dependency or designing a feature.
+Start plans and specs by naming what can be reused and what needs to be built.
+The CLI uses Click and the MCP server uses the official Python SDK. Add source
+adapters through the `IdentitySink` boundary. The file adapter uses Python CSV
+and JSON plus the optional `vcard` extra.
 
-Roughly in the order they unblock other work.
-
-1. **Make the owner bootstrap opt-in.** `PeopleEngine.initialize()` defaults to
-   `MacOSSignalReader` / `FamilySharingReader` / `ContactsMeProactiveReader`, so
-   merely opening a database scans the host for identity signals and writes owner
-   rows. Default to null readers; let the CLI or host app opt in. The CLI has no way
-   to disable it today.
-2. **Add `set-owner` / `whoami` to the CLI.** Roselyn's host app owned them; error
-   messages still point at `roz onboard` and `roz people set-owner`.
-3. **Purge Roselyn wording that users see.** macOS permission remediation strings
-   name Roselyn; `permission_probe.py` reads `ROZ_ATTRIBUTED_BUNDLE`; several
-   `fix_commands` name `roz …` commands; `DecisionItem.source_engine` is
-   `"roz-people"`. About 100 `roz` / `Roselyn` mentions remain in `src/`, mostly
-   comments and rule references.
-4. **Make source knowledge data, not code.** `_OWNER_SOURCE_PRIORITY`, the name-source
-   priority table in `enrichment.py`, and the `IdentifierType` enum all enumerate
-   Roselyn's sources. New connectors should not need engine edits.
-5. **Configurable phone region.** `normalize_phone_e164` defaults to `"US"` and
-   callers rarely pass a region. Thread a default region (and per-source hints)
-   through config; Costa Rica and the US are the first two targets.
-6. **Split the big modules.** `storage.py` (~4,900 lines), `engine.py` (~3,200),
-   `cli.py` (~1,900) and `resolution.py` (~1,600) each mix several concerns
-   (owner identity, directory, enrichment cache, projections, review).
-7. **Slim `schemas/`.** It still carries Roselyn platform concepts the engine barely
-   uses: table categories and completeness contracts, `ReaderTrace`, the provider
-   manifest and access-tier model (`providers.py`), `decisions.py`, `permissions.py`,
-   `work_ledger.py`, `source_config.py`. Keep the identity types and protocols;
-   fold or drop the rest. Class names `BaseDB`, `BaseEngine`, `Config` are
-   placeholders from a mechanical rename.
-8. **Restore two things the extraction removed, behind seams that already exist:**
-   at-rest encryption at `schemas.db.connect_user_store()`, and a keychain-backed
-   `SecretStore`. Structured (JSON) logging and tracing can return behind
-   `schemas/observability.py`.
-9. **A persistent `HealthSink`.** The steward ledger was not vendored; only
-   `NullHealthSink` and an in-memory test double exist, so stuck-candidate and
-   owner-conflict reports go nowhere by default.
-10. **Migrate off `nameparser.HumanName`.** `nameparser` 3.x removed it; the
-    dependency is pinned `<3` and the deprecation warning is filtered in pytest.
-11. **A general ingest format.** `IdentitySignal` is the right core, but there is no
-    file-level import (vCard, CSV, JSON lines) and no export of any kind. Do these
-    before adding live connectors.
-12. **Owner-fact layer.** Corrections, vetoes, and entity-kind assertions are three
-    separate mechanisms. Unify them into one durable assertion store that can also
-    carry identity facts ("these are the same person") and relationship labels.
-13. **Locale.** Nickname expansion is English-only and name-frequency tables are
-    US-only; rare-name logic therefore treats most non-US names as rare.
+Use synthetic records when verifying import, export, and MCP. Owner discovery on
+macOS is opt-in. Use `health --json` to inspect FTS consistency and `reindex` to
+repair derived rows.
 
 ## Working alongside other agents
 

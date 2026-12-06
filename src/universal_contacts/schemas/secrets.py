@@ -3,7 +3,7 @@
 Paid/remote enrichment providers never read credentials themselves: they receive a
 :class:`SecretStore` and ask it for a key by name at call time, self-disabling when
 the key is absent. The only built-in implementation is :class:`EnvSecretStore`
-(``UNIVERSAL_CONTACTS_SECRET_<KEY>`` environment variables). Roselyn's vault /
+(``UNIVERSAL_CONTACTS_SECRET_<KEY>`` environment variables). Vault and
 Keychain / agent-socket custody was intentionally NOT vendored — inject your own
 ``SecretStore`` for anything stronger.
 """

@@ -31,7 +31,6 @@ from universal_contacts.name_frequency import full_name_expected_count
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.name_utils import best_preferred_name
 from universal_contacts.normalization import normalize
-from universal_contacts.scoring import score_name_only_merge, score_soft_merge
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
     MERGE_TIER,
@@ -43,9 +42,13 @@ from universal_contacts.schemas.identity import (
 )
 from universal_contacts.schemas.ids import CanonicalID
 from universal_contacts.schemas.llm import LLMJudgment, call_llm_sync
-from universal_contacts.schemas.name_inference import EMAIL_FAMILY_IDENTIFIER_TYPES, LLM_NAME_INFERENCE_SOURCE
+from universal_contacts.schemas.name_inference import (
+    EMAIL_FAMILY_IDENTIFIER_TYPES,
+    LLM_NAME_INFERENCE_SOURCE,
+)
 from universal_contacts.schemas.phonetic import phonetic_key
 from universal_contacts.schemas.timestamps import iso_utc
+from universal_contacts.scoring import score_name_only_merge, score_soft_merge
 
 logger = logging.getLogger("universal_contacts")
 _GREETING_NAME_SOURCE = "inferred-from-greeting"
@@ -1097,7 +1100,7 @@ def process_signal(
     signal: IdentitySignal,
     auto_merge_threshold: float,
     now: str,
-    fts_available: bool = True,
+    fts_available: bool = False,
     relationship_context_reader: Any | None = None,
 ) -> str:
     """Main per-signal dispatch. Returns canonical_id string.
@@ -1184,7 +1187,7 @@ def process_signal(
             fts_available=fts_available,
         )
         if blocked_target is not None:
-            _record_name_variant(conn, blocked_target, signal, now)
+            _record_name_variant(conn, blocked_target, signal, now, fts_available=fts_available)
             return blocked_target
         if len(unique_hard) == 1:
             canonical_id_str = unique_hard[0]
@@ -1219,7 +1222,7 @@ def process_signal(
                 }
                 storage.append_candidate_evidence(conn, cand["id"], confirm_entry, 1.0)
                 storage.update_candidate_status(conn, cand["id"], "merged")
-        _record_name_variant(conn, canonical_id_str, signal, now)
+        _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
         return canonical_id_str
 
     # ── Soft-key lookups ───────────────────────────────
@@ -1276,7 +1279,7 @@ def process_signal(
                 breakdown["final_score"],
                 snapshot,
             )
-            _record_name_variant(conn, name_match_id, signal, now)
+            _record_name_variant(conn, name_match_id, signal, now, fts_available=fts_available)
             return name_match_id
 
         # ── Create new person ──────────────────────────
@@ -1315,7 +1318,7 @@ def process_signal(
             )
             # The queued candidate is adjudicated by the ledgered drain (run_deep_dive there)
             # — never inline: no model/network call may run inside this transaction.
-        _record_name_variant(conn, canonical_id_str, signal, now)
+        _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
         return canonical_id_str
 
     # ── Soft-key path ──────────────────────────────────
@@ -1329,7 +1332,7 @@ def process_signal(
         now,
         fts_available,
     )
-    _record_name_variant(conn, canonical_id_str, signal, now)
+    _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
     return canonical_id_str
 
 
@@ -1357,8 +1360,7 @@ def _create_person(
             signal.source,
             ident.observed_at.isoformat(),
         )
-    identifier_values = " ".join(norm_val for _, norm_val in normalized_pairs)
-    storage.update_fts(conn, person_id, preferred_name, identifier_values, fts_available)
+    storage.refresh_fts_for_person(conn, person_id, fts_available)
     return person_id
 
 
@@ -1403,6 +1405,8 @@ def _record_name_variant(
     canonical_id: str,
     signal: IdentitySignal,
     _now: str,
+    *,
+    fts_available: bool = False,
 ) -> None:
     """Record a typed display-name candidate in name_variants.
 
@@ -1442,6 +1446,7 @@ def _record_name_variant(
     if _is_greeting_name_candidate(signal):
         if _greeting_candidate_is_corroborated(conn, canonical_id, name):
             storage.update_preferred_name(conn, canonical_id, name)
+            storage.refresh_fts_for_person(conn, canonical_id, fts_available)
         return
 
     # Release/upgrade an opaque stub immediately (provider-auth-completeness-alarm, RZI-018).
@@ -1457,6 +1462,7 @@ def _record_name_variant(
         and not is_opaque_identity_name(name)
     ):
         storage.update_preferred_name(conn, canonical_id, name)
+        storage.refresh_fts_for_person(conn, canonical_id, fts_available)
         return
 
     # Release a DERIVED placeholder or a calendar-only label (behavioral GOLD-001/GOLD-021). The
@@ -1502,6 +1508,7 @@ def _record_name_variant(
         )
     ):
         storage.update_preferred_name(conn, canonical_id, name)
+        storage.refresh_fts_for_person(conn, canonical_id, fts_available)
         return
 
     # Conversely, a repeated Calendar attendee label cannot vote a Contacts-card name back down.
@@ -1533,6 +1540,7 @@ def _record_name_variant(
             )
             if new_count > current_count:
                 storage.update_preferred_name(conn, canonical_id, name)
+                storage.refresh_fts_for_person(conn, canonical_id, fts_available)
 
 
 def _is_greeting_name_candidate(signal: IdentitySignal) -> bool:

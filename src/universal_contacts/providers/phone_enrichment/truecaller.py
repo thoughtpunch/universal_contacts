@@ -34,7 +34,7 @@ class TruecallerProvider:
         access_tier=ProviderAccessTier.SIMPLE_AUTH,
         reads="crowd-sourced spam score and name via Truecaller (opt-in)",
         emits=["EnrichmentResult"],
-        requires=["user consent + TRUECALLER_API_KEY (in roz-vault)"],
+        requires=["user consent + TRUECALLER_API_KEY (via the secret store)"],
         self_identity_source="n/a — enrichment only runs for non-owner numbers",
     )
 

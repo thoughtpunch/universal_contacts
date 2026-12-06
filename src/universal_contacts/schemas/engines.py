@@ -1,4 +1,4 @@
-"""BaseEngine abstract base class for all Roselyn engines."""
+"""BaseEngine abstract base class for all Universal Contacts engines."""
 
 from __future__ import annotations
 
@@ -7,9 +7,9 @@ from typing import Any
 
 
 class BaseEngine(ABC):
-    """Abstract base class for all Roselyn engine packages.
+    """Abstract base class for all Universal Contacts engine packages.
 
-    Each engine package (roz-people, roz-calendar, etc.) extends this class.
+    Each engine package (universal-contacts, calendar adapters, etc.) extends this class.
     All engines must implement engine_name, initialize(), and health().
     """
 

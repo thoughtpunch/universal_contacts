@@ -1,4 +1,4 @@
-"""scripts/import_roselyn.py — lossless people.db import + live-only search index (synthetic data)."""
+"""Lossless import of an existing database and its live-person search index."""
 
 from __future__ import annotations
 
@@ -12,10 +12,10 @@ import pytest
 from universal_contacts import storage
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "import_roselyn.py"
-_spec = importlib.util.spec_from_file_location("import_roselyn", _SCRIPT)
+_spec = importlib.util.spec_from_file_location("previous_database_import", _SCRIPT)
 assert _spec and _spec.loader
-import_roselyn = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(import_roselyn)
+legacy_import = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(legacy_import)
 
 NOW = "2024-01-15T12:00:00+00:00"
 
@@ -49,7 +49,7 @@ def _source(tmp_path: Path) -> Path:
 @pytest.mark.fixture
 def test_import_is_lossless_and_indexes_live_persons_only(tmp_path: Path) -> None:
     dest = tmp_path / "out" / "people.db"
-    report = import_roselyn.import_people(_source(tmp_path), dest)
+    report = legacy_import.import_people(_source(tmp_path), dest)
     assert report["parity_ok"] is True
     assert report["fk_violations"] == 0
     assert report["integrity"] == "ok"
@@ -69,8 +69,8 @@ def test_import_is_lossless_and_indexes_live_persons_only(tmp_path: Path) -> Non
 @pytest.mark.fixture
 def test_import_is_deterministic(tmp_path: Path) -> None:
     src = _source(tmp_path)
-    a = import_roselyn.import_people(src, tmp_path / "a.db")
-    b = import_roselyn.import_people(src, tmp_path / "b.db")
+    a = legacy_import.import_people(src, tmp_path / "a.db")
+    b = legacy_import.import_people(src, tmp_path / "b.db")
     for r in (a, b):
         r.pop("dest")
     assert a == b
@@ -81,7 +81,7 @@ def test_import_refuses_to_overwrite(tmp_path: Path) -> None:
     dest = tmp_path / "people.db"
     dest.write_bytes(b"existing")
     with pytest.raises(click.ClickException, match="already exists"):
-        import_roselyn.import_people(_source(tmp_path), dest)
+        legacy_import.import_people(_source(tmp_path), dest)
     assert dest.read_bytes() == b"existing"
 
 
@@ -90,5 +90,5 @@ def test_import_refuses_encrypted_source(tmp_path: Path) -> None:
     src = tmp_path / "encrypted.db"
     src.write_bytes(b"\x8f" * 64)  # SQLCipher files have no plaintext SQLite header
     with pytest.raises(click.ClickException, match="not plaintext SQLite"):
-        import_roselyn.import_people(src, tmp_path / "out.db")
+        legacy_import.import_people(src, tmp_path / "out.db")
     assert not (tmp_path / "out.db").exists()

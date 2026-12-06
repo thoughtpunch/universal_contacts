@@ -55,7 +55,7 @@ def _patch_get_json(monkeypatch: pytest.MonkeyPatch, fake) -> None:  # type: ign
 
 
 @pytest.mark.unit
-def test_phone_enrichment_client_subclasses_rozhttpclient() -> None:
+def test_phone_enrichment_client_subclasses_retrying_http_client() -> None:
     assert issubclass(PhoneEnrichmentHTTPClient, RetryingHTTPClient)
     client = PhoneEnrichmentHTTPClient()
     assert isinstance(client, RetryingHTTPClient)

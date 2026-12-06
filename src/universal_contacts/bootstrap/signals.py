@@ -30,7 +30,7 @@ class HeldOwnerSignal:
     but "permission denied" MUST NOT collapse into the same bare None — the source exists and
     the owner can fix access. The reader emits this typed record instead; the owner-candidate
     builder aggregates them so the confirm surface can say "N accounts hidden — grant Full
-    Disk Access to Roselyn" with the exact remediation.
+    Disk Access to Universal Contacts" with the exact remediation.
     """
 
     source: str
@@ -81,3 +81,23 @@ class OwnerSignalReader(Protocol):
     def drain_held(self) -> list[HeldOwnerSignal]:
         """Permission-denied reads accumulated since the last drain (typed, never a bare None)."""
         ...
+
+
+class NullOwnerSignalReader:
+    """Represent an explicit absence of host identity sources."""
+
+    def read_accounts_db(self) -> None:
+        return None
+
+    read_mobileme_accounts = read_accounts_db
+    read_id_fullname = read_accounts_db
+    read_git_config = read_accounts_db
+    read_computer_name = read_accounts_db
+    read_ssh_key_comments = read_accounts_db
+    read_dscl_realname = read_accounts_db
+
+    def read_contacts_me(self, seed_emails: list[str]) -> None:
+        return None
+
+    def drain_held(self) -> list[HeldOwnerSignal]:
+        return []

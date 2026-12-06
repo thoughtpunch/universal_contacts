@@ -11,7 +11,7 @@ counts and shares — never row content, identifiers, or PII.
 
 Engines export `completeness_contracts()` beside their `storage.py` (an explicit
 empty-with-reason is allowed); the backplane aggregates them and the one evaluator backs
-`roz qa completeness`, the verify testrail, the nightly pass, and the `data_completeness`
+`completeness checks`, the verify testrail, the nightly pass, and the `data_completeness`
 readiness gate.
 """
 

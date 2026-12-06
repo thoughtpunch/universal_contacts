@@ -2,7 +2,7 @@
 
 DecisionItem is the canonical type for anything the owner needs to decide on --
 merge candidates, sphere uncertainty, obligation resolution, family roles, etc.
-It lives in roz-schemas because it crosses the backplane ↔ engine boundary.
+These models define the review contract between the engine and its host.
 """
 
 from __future__ import annotations
@@ -81,7 +81,7 @@ class DecisionItem(BaseModel):
     model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
 
     decision_type: DecisionType = Field(description="Category of decision required.")
-    source_engine: str = Field(description="Engine that produced this item, e.g. 'roz-people'.")
+    source_engine: str = Field(description="Engine that produced this item, e.g. 'universal-contacts'.")
     source_id: str = Field(
         description="Engine-local identifier for the item, e.g. merge candidate UUID."
     )
@@ -109,8 +109,8 @@ class DecisionItem(BaseModel):
     subject_description: str = Field(
         description="Human-readable description of the subject, e.g. 'Alex R (alex@example.com)'."
     )
-    roz_belief: str = Field(description="What Roz currently believes, in plain English.")
-    roz_confidence: Confidence = Field(description="Roz's confidence in the current belief.")
+    engine_belief: str = Field(description="What the engine currently believes, in plain English.")
+    engine_confidence: Confidence = Field(description="the engine's confidence in the current belief.")
     evidence_summary: str = Field(
         description="One or two sentence summary of the evidence behind the belief."
     )

@@ -68,7 +68,7 @@ class IdentitySignal(BaseModel):
         default=False,
         description=(
             "True when these identifiers belong to the owner — the human on whose behalf "
-            "Roselyn is authorized. Determined deterministically from the authorization "
+            "Universal Contacts is authorized. Determined deterministically from the authorization "
             "context (e.g. EKParticipant.isCurrentUser, gmail.users.getProfile, "
             "messages.sender=='self'). Never inferred."
         ),

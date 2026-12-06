@@ -53,7 +53,7 @@ def test_no_permission_process_yields_degraded_probes_not_satisfied(tmp_path, mo
 
     assert probes["accounts_db"].granted is False
     assert probes["accounts_db"].reason == "full_disk_access_denied"
-    assert "Roselyn" in (probes["accounts_db"].remediation or "")
+    assert "the app that launched the command" in (probes["accounts_db"].remediation or "")
     assert "Privacy_AllFilesAccess" in (probes["accounts_db"].deep_link or "")
     assert probes["messages_db"].granted is False
     assert probes["contacts"].granted is False
@@ -82,15 +82,15 @@ def test_granted_probes_come_from_real_reads(tmp_path, monkeypatch, fake_eventki
 
 def test_attribution_is_honest_python_cli_for_bare_process(monkeypatch) -> None:
     """A bare dev process attributes to python-cli — stated, never pretended (RZI-007)."""
-    monkeypatch.delenv("ROZ_ATTRIBUTED_BUNDLE", raising=False)
+    monkeypatch.delenv("UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE", raising=False)
     assert probes_attribution() == "python-cli"
 
 
 def test_attribution_reports_the_host_asserted_bundle(monkeypatch) -> None:
     """The spawning host (which KNOWS the bundle) asserts attribution — the child's own
-    NSBundle is always Python and can never say Roselyn (review finding 5)."""
-    monkeypatch.setenv("ROZ_ATTRIBUTED_BUNDLE", "ai.roselyn.beta")
-    assert probes_attribution() == "ai.roselyn.beta"
+    NSBundle is always Python and can never say Universal Contacts (review finding 5)."""
+    monkeypatch.setenv("UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE", "com.example.contacts")
+    assert probes_attribution() == "com.example.contacts"
 
 
 # ── first-run-permission-request-prompt: promptable classification + a real request path ──────────
@@ -101,8 +101,8 @@ def test_probes_carry_promptable_classification_and_manual_fda_copy(
 ) -> None:
     """Contacts/Calendar are promptable; Full Disk Access is not.
 
-    FDA's remediation is the followable manual-add copy (the '+', naming Roselyn.app), never the
-    impossible 'enable Roselyn'.
+    FDA's remediation is the followable manual-add copy (the '+', naming the app that launched the command), never the
+    impossible 'enable Universal Contacts'.
     """
     home = _fake_macos_home(tmp_path, with_dbs=False)
     monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: home))
@@ -122,10 +122,10 @@ def test_probes_carry_promptable_classification_and_manual_fda_copy(
     assert probes["accounts_db"].has_request_api is False
     assert probes["accounts_db"].requestable_now is False
     assert probes["messages_db"].has_request_api is False
-    # FDA copy is the manual-add flow, not "enable Roselyn".
+    # FDA copy is the manual-add flow, not "enable Universal Contacts".
     fda = probes["accounts_db"].remediation or ""
-    assert "click the +" in fda and "Roselyn.app" in fda
-    assert "enable Roselyn" not in fda
+    assert "click the +" in fda and "the app that launched the command" in fda
+    assert "enable Universal Contacts" not in fda
     # A never-asked promptable source offers the prompt, not a dead-end Settings instruction.
     assert probes["contacts"].reason == "contacts_not_determined"
     assert "permission prompt" in (probes["contacts"].remediation or "")
@@ -252,7 +252,7 @@ def test_packaged_promptable_granted_carries_stale_grant_diagnostic(
     is surfaced with the exact `tccutil reset` remediation — never silently relied on (RZI-007)."""
     home = _fake_macos_home(tmp_path, with_dbs=True)
     monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: home))
-    monkeypatch.setenv("ROZ_ATTRIBUTED_BUNDLE", "ai.roselyn.beta")
+    monkeypatch.setenv("UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE", "com.example.contacts")
     ok_contacts = MagicMock()
     ok_contacts.CNContactStore.authorizationStatusForEntityType_.return_value = 3
     fake_eventkit.EKEventStore.authorizationStatusForEntityType_.return_value = 3
@@ -263,9 +263,9 @@ def test_packaged_promptable_granted_carries_stale_grant_diagnostic(
     probes = {p.source: p for p in run_permission_probes()}
 
     diag = probes["contacts"].diagnostic or ""
-    assert "tccutil reset Contacts ai.roselyn.beta" in diag
+    assert "tccutil reset Contacts com.example.contacts" in diag
     assert "signed bundle" in diag
-    assert "tccutil reset Calendar ai.roselyn.beta" in (probes["calendar"].diagnostic or "")
+    assert "tccutil reset Calendar com.example.contacts" in (probes["calendar"].diagnostic or "")
     # FDA sources never carry the promptable diagnostic.
     assert probes["accounts_db"].diagnostic is None
 
@@ -277,7 +277,7 @@ def test_bare_dev_daemon_promptable_granted_has_no_diagnostic(
     attributed_to already states it, so no stale-grant diagnostic is attached."""
     home = _fake_macos_home(tmp_path, with_dbs=True)
     monkeypatch.setattr("pathlib.Path.home", staticmethod(lambda: home))
-    monkeypatch.delenv("ROZ_ATTRIBUTED_BUNDLE", raising=False)
+    monkeypatch.delenv("UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE", raising=False)
     ok_contacts = MagicMock()
     ok_contacts.CNContactStore.authorizationStatusForEntityType_.return_value = 3
     fake_eventkit.EKEventStore.authorizationStatusForEntityType_.return_value = 3

@@ -81,6 +81,9 @@ def test_exact_name_dupes_ignore_merged_away_twin(tmp_path) -> None:
 @pytest.mark.unit
 def test_update_fts_failure_is_logged_not_swallowed(caplog) -> None:
     conn = sqlite3.connect(":memory:")  # no persons_fts table → sqlite3.Error on write
-    with caplog.at_level(logging.WARNING, logger="universal_contacts"):
+    with (
+        caplog.at_level(logging.WARNING, logger="universal_contacts"),
+        pytest.raises(sqlite3.OperationalError, match="persons_fts"),
+    ):
         storage.update_fts(conn, "cid-1", "Name", "", fts_available=True)
     assert any(r.message == "fts_update_failed" for r in caplog.records), caplog.records

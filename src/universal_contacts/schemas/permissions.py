@@ -1,6 +1,6 @@
 """Typed OS-permission probe results (macos-permission-attribution).
 
-A `PermissionProbe` reports whether Roselyn can ACTUALLY read a permission-gated source —
+A `PermissionProbe` reports whether Universal Contacts can ACTUALLY read a permission-gated source —
 derived from a bounded real read, never an inferred status flag (RZI-018 fail-closed: the gate
 is the read itself, so a false ✓ is impossible). `attributed_to` names the identity macOS will
 attribute grants to (the signed bundle id under the packaged app; the honest "python-cli"
@@ -24,11 +24,11 @@ FDA_SETTINGS_DEEP_LINK = (
 )
 
 #: Remediation for a NON-promptable (Full Disk Access) source. macOS never auto-lists an app in the
-#: FDA pane and exposes no request API, so the user must add Roselyn by hand — "enable Roselyn" is
+#: FDA pane and exposes no request API, so the user must add Universal Contacts by hand — "enable Universal Contacts" is
 #: impossible copy for a list it is not yet in. Names the real "+" gesture (RZI-007 followable).
 FDA_MANUAL_ADD_REMEDIATION = (
     "Open System Settings → Privacy & Security → Full Disk Access, click the + button, and add "
-    "Roselyn.app — then re-check access."
+    "the app that launched the command — then re-check access."
 )
 
 
@@ -47,7 +47,7 @@ def promptable_stale_grant_diagnostic(source: str, attributed_bundle: str) -> st
     return (
         f"{entity} reads granted, but a background daemon cannot prove the grant belongs to the "
         f"signed bundle ({attributed_bundle}) — TCC may be resolving an inherited or stale grant. "
-        f"The signed app's own status is authoritative. If the prompt never appears under Roselyn, "
+        f"The signed app's own status is authoritative. If the prompt never appears under Universal Contacts, "
         f"clear a stale grant with `tccutil reset {entity} {attributed_bundle}` and relaunch."
     )
 
@@ -106,7 +106,7 @@ class PermissionProbe(BaseModel):
     )
     reason: str | None = Field(default=None, description="Typed denial reason when not granted.")
     remediation: str | None = Field(
-        default=None, description="Exact owner action when not granted (names Roselyn)."
+        default=None, description="Exact owner action when not granted (names Universal Contacts)."
     )
     deep_link: str | None = Field(
         default=None, description="OS settings deep-link for the fix, when one exists."

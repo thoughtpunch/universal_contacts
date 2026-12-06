@@ -130,7 +130,7 @@ def test_family_lookup_query_plan_is_index_backed() -> None:
 
 @pytest.mark.unit
 def test_lookup_uses_shared_family_constant() -> None:
-    """RZI-014: the equivalence class is the roz-schemas single home, not a local copy."""
+    """RZI-014: the equivalence class is the the shared schemas single home, not a local copy."""
     src = storage.lookup_identifier.__doc__ or ""
     assert "EMAIL_FAMILY_IDENTIFIER_TYPES" in src
     assert EMAIL_FAMILY_IDENTIFIER_TYPES == ("email", "slack_email", "zoom_email", "calendar_email")

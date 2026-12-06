@@ -61,7 +61,7 @@ _ORG_NAME_TOKENS: frozenset[str] = frozenset(
 )
 
 # Identifier types only real people carry — any of these present means "not automated"
-# for the phone-shortcode check (mirrors the roz-people CLI display heuristic).
+# for the phone-shortcode check (mirrors the universal-contacts CLI display heuristic).
 _REAL_PERSON_IDENTIFIER_TYPES: frozenset[IdentifierType] = frozenset(
     {
         IdentifierType.email,

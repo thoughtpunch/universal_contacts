@@ -1,4 +1,4 @@
-"""Error hierarchy (trimmed from Roselyn's catalog to the classes this package raises).
+"""Typed errors raised by the contact engine and its adapters.
 
 All errors extend UniversalContactsError. Engines and providers
 raise specific subclasses — never bare Exception, ValueError, or RuntimeError.
@@ -97,7 +97,7 @@ class OwnerNotConfirmedError(EngineError):
     Owner-scoped runs (sync / derive / perceive / project / brief / calendar / chat /
     query, and owner-scoped CLI commands) halt fail-closed with this error until the
     user confirms. The daemon still starts in activation-only mode so the user can
-    confirm via ``roz onboard`` / ``universal-contacts set-owner <id> --confirm``.
+    confirm via ``universal-contacts set-owner <id> --confirm`` / ``universal-contacts set-owner <id> --confirm``.
     """
 
     code = "OWNER_NOT_CONFIRMED"

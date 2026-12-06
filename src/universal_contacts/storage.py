@@ -393,8 +393,8 @@ def _migrate_directory_provider_qualified(conn: sqlite3.Connection) -> None:
             details={
                 "step": "directory_provider_qualified_migration",
                 "present_indexes": sorted(present),
-                "user_action": "Re-run the migration: restart the daemon (roz serve).",
-                "fix_commands": ["roz serve"],
+                "user_action": "Open the database again with universal-contacts health to retry.",
+                "fix_commands": ["universal-contacts health"],
             },
         )
 
@@ -458,7 +458,7 @@ def _migrate_identifier_ownership_intervals(conn: sqlite3.Connection) -> None:
                 "step": "identifier_ownership_migration",
                 "missing": sorted(missing),
                 "user_action": "Report this; the people store cannot enforce interval ownership.",
-                "fix_commands": ["roz people sync"],
+                "fix_commands": ["universal-contacts sync"],
             },
         )
 
@@ -2524,7 +2524,8 @@ def get_merge_candidate(
     candidate_id: str,
 ) -> dict[str, Any] | None:
     row = conn.execute(
-        """SELECT id, a_canonical_id, b_canonical_id, score, reasons, status, created_at
+        """SELECT id, a_canonical_id, b_canonical_id, score, reasons, status, created_at,
+                  evidence_log, re_evaluated_at, veto_reason
            FROM merge_candidates WHERE id = ?""",
         (candidate_id,),
     ).fetchone()
@@ -2538,6 +2539,9 @@ def get_merge_candidate(
         "reasons": json.loads(row[4]) if row[4] else {},
         "status": row[5],
         "created_at": row[6],
+        "evidence_log": json.loads(row[7]) if row[7] else [],
+        "re_evaluated_at": row[8],
+        "veto_reason": row[9],
     }
 
 
@@ -2783,6 +2787,76 @@ def is_pair_vetoed(
     return row is not None
 
 
+def person_pair_blocked(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
+    """Check both canonical and source-contact vetoes."""
+    return is_pair_vetoed(conn, a_id, b_id) or check_veto(
+        conn, get_apple_contact_ids(conn, a_id), get_apple_contact_ids(conn, b_id)
+    )
+
+
+def record_person_veto(
+    conn: sqlite3.Connection, a_id: str, b_id: str, reason: str, now: str
+) -> None:
+    """Protect a distinct-person assertion across canonical and source-record lookups."""
+    if not is_pair_vetoed(conn, a_id, b_id):
+        veto_pair(conn, a_id, b_id, reason, now)
+    for a_contact in get_apple_contact_ids(conn, a_id):
+        for b_contact in get_apple_contact_ids(conn, b_id):
+            insert_veto_pair(conn, a_contact, b_contact, now, reason)
+    invalidate_identity_projections_for_canonicals(conn, [a_id, b_id])
+
+
+def carry_person_vetoes(conn: sqlite3.Connection, winner: str, loser: str, now: str) -> None:
+    """Keep existing veto history and extend the loser’s exclusions to its survivor."""
+    rows = conn.execute(
+        "SELECT CASE WHEN a_canonical_id = ? THEN b_canonical_id ELSE a_canonical_id END, "
+        "reason FROM veto_pairs WHERE a_canonical_id = ? OR b_canonical_id = ?",
+        (loser, loser, loser),
+    ).fetchall()
+    for other, reason in rows:
+        if other != winner and not is_pair_vetoed(conn, winner, other):
+            veto_pair(conn, winner, other, reason, now)
+
+
+def find_live_person_id(conn: sqlite3.Connection, prefix: str) -> str | None:
+    """Resolve a literal UUID prefix among active records."""
+    prefix = prefix.lower()
+    if not prefix or any(char not in "0123456789abcdef-" for char in prefix):
+        return None
+    rows = conn.execute(
+        "SELECT id FROM persons WHERE id LIKE ? AND COALESCE(is_active, 1) = 1 "
+        "AND forgotten_at IS NULL LIMIT 2",
+        (prefix + "%",),
+    ).fetchall()
+    return str(rows[0][0]) if len(rows) == 1 else None
+
+
+def read_owner_facts(conn: sqlite3.Connection, person_id: str) -> list[dict[str, Any]]:
+    """Read assertions on this person and canonical IDs merged into them."""
+    rows = conn.execute(
+        """
+        WITH RECURSIVE lineage(id) AS (
+            SELECT ?
+            UNION
+            SELECT m.merged_from_canonical_id FROM merge_log m
+            JOIN lineage l ON m.merged_into_canonical_id = l.id
+            WHERE m.merge_type <> 'split'
+        )
+        SELECT correction_id, entity_canonical_id, entity_b_canonical_id, field, new_value,
+               reason, source, applied_at FROM corrections
+        WHERE correction_type = 'owner_fact'
+          AND (entity_canonical_id IN lineage OR entity_b_canonical_id IN lineage)
+        ORDER BY rowid
+        """,
+        (person_id,),
+    ).fetchall()
+    keys = (
+        "correction_id", "person_id", "other_person_id", "kind", "value",
+        "reason", "source", "applied_at",
+    )
+    return [dict(zip(keys, row, strict=True)) for row in rows]
+
+
 # ── FTS ───────────────────────────────────────────────────────────────────────
 
 
@@ -2797,20 +2871,62 @@ def update_fts(
     if not fts_available:
         return
     try:
-        existing = conn.execute(
-            "SELECT rowid FROM persons_fts WHERE canonical_id = ?",
-            (canonical_id,),
-        ).fetchone()
-        if existing:
-            conn.execute("DELETE FROM persons_fts WHERE rowid = ?", (existing[0],))
+        conn.execute("DELETE FROM persons_fts WHERE canonical_id = ?", (canonical_id,))
         conn.execute(
             "INSERT INTO persons_fts"
             " (canonical_id, preferred_name, identifier_values) VALUES (?, ?, ?)",
             (canonical_id, preferred_name, identifier_values),
         )
-    except sqlite3.Error as exc:
-        # Never silent (RZI-007): a person missing from the index is a visible search defect.
-        logger.warning("fts_update_failed", extra={"canonical_id": canonical_id, "error": str(exc)})
+    except sqlite3.Error:
+        logger.warning("fts_update_failed", extra={"canonical_id": canonical_id}, exc_info=True)
+        raise
+
+
+# Keep single-person updates, health inspection and full repair on the same composition.
+_FTS_PERSON_ROWS = """
+    SELECT p.id AS canonical_id, p.preferred_name,
+           COALESCE((
+               SELECT group_concat(normalized_value, ' ') FROM (
+                   SELECT normalized_value FROM identifiers
+                   WHERE canonical_id = p.id AND valid_until IS NULL ORDER BY seq
+               )
+           ), '') AS identifier_values
+    FROM persons p
+    WHERE COALESCE(p.is_active, 1) = 1 AND p.forgotten_at IS NULL
+"""
+
+
+def rebuild_persons_fts(conn: sqlite3.Connection) -> int:
+    """Replace derived FTS rows inside the caller's write transaction."""
+    conn.execute("DELETE FROM persons_fts")
+    cursor = conn.execute(
+        "INSERT INTO persons_fts(canonical_id, preferred_name, identifier_values) "
+        + _FTS_PERSON_ROWS
+    )
+    return cursor.rowcount
+
+
+def persons_fts_health(conn: sqlite3.Connection) -> dict[str, int]:
+    """Count missing people, surplus rows and rows with out-of-date content."""
+    row = conn.execute(
+        f"""
+        WITH expected AS ({_FTS_PERSON_ROWS}),
+        indexed AS (
+            SELECT f.canonical_id, count(*) AS row_count,
+                   sum(f.preferred_name IS e.preferred_name
+                       AND f.identifier_values IS e.identifier_values) AS current_rows
+            FROM persons_fts f LEFT JOIN expected e USING (canonical_id)
+            GROUP BY f.canonical_id
+        )
+        SELECT (SELECT count(*) FROM expected e LEFT JOIN indexed i USING (canonical_id)
+                WHERE i.row_count IS NULL),
+               (SELECT coalesce(sum(i.row_count - (e.canonical_id IS NOT NULL)), 0)
+                FROM indexed i LEFT JOIN expected e USING (canonical_id)),
+               (SELECT count(*) FROM expected e JOIN indexed i USING (canonical_id)
+                WHERE i.current_rows = 0)
+        """
+    ).fetchone()
+    return {"missing": row[0], "surplus": row[1], "stale": row[2]}
 
 
 def refresh_fts_for_person(
@@ -2823,25 +2939,18 @@ def refresh_fts_for_person(
     invisible while every email search fell to the LIKE fallback (2026-10-02)."""
     if not fts_available:
         return
-    person = get_person(conn, canonical_id)
-    if person is None:
+    row = conn.execute(_FTS_PERSON_ROWS + " AND p.id = ?", (canonical_id,)).fetchone()
+    if row is None:
+        delete_fts_for_person(conn, canonical_id, fts_available)
         return
-    values = conn.execute(
-        "SELECT group_concat(normalized_value, ' ') FROM identifiers WHERE canonical_id = ?",
-        (canonical_id,),
-    ).fetchone()
-    update_fts(conn, canonical_id, person["preferred_name"], str(values[0] or ""), fts_available)
+    update_fts(conn, canonical_id, row[1], row[2], fts_available)
 
 
 def delete_fts_for_person(conn: sqlite3.Connection, canonical_id: str, fts_available: bool) -> None:
     """Drop a merged-away/soft-deleted person's FTS row so it can never answer a search."""
     if not fts_available:
         return
-    try:
-        conn.execute("DELETE FROM persons_fts WHERE canonical_id = ?", (canonical_id,))
-    except sqlite3.Error as exc:
-        # Never silent (RZI-007): a stale index row is a visible defect, not a swallowed one.
-        logger.warning("fts_delete_failed", extra={"canonical_id": canonical_id, "error": str(exc)})
+    conn.execute("DELETE FROM persons_fts WHERE canonical_id = ?", (canonical_id,))
 
 
 # ── Diagnostic queries ────────────────────────────────────────────────────────

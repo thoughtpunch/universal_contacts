@@ -18,10 +18,13 @@ from universal_contacts.bootstrap.bootstrap import OwnerGroundTruthBootstrap
 from universal_contacts.bootstrap.signals import HeldOwnerSignal
 from universal_contacts.classification import classify_entity_kind
 from universal_contacts.errors import (
+    CandidateNotFoundError,
     IdentityProjectionVersionError,
+    InvalidSplitError,
     MergeError,
     NotForgottenError,
     OwnerCannotBeForgottenError,
+    PeopleError,
     PersonNotFoundError,
 )
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
@@ -29,11 +32,12 @@ from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
 from universal_contacts.schemas.errors import (
+    ConfigError,
     EngineNotReadyError,
     OwnerNotConfirmedError,
-    ConfigError,
 )
 from universal_contacts.schemas.evidence import IdentitySignal
+from universal_contacts.schemas.health import IssueSeverity, IssueType
 from universal_contacts.schemas.identity import (
     MERGE_TIER,
     EntityKind,
@@ -52,8 +56,8 @@ from universal_contacts.schemas.name_inference import (
 )
 from universal_contacts.schemas.observability import log_boundary
 from universal_contacts.schemas.owner_profile import OwnerCandidate
+from universal_contacts.schemas.phone import normalize_phone_e164, validate_phone_region
 from universal_contacts.schemas.protocols import HealthSink, NullHealthSink
-from universal_contacts.schemas.health import IssueSeverity, IssueType
 from universal_contacts.schemas.timestamps import iso_utc
 
 logger = logging.getLogger("universal_contacts")
@@ -127,6 +131,9 @@ class PeopleEngine(BaseEngine):
         health_sink: HealthSink | None = None,
         relationship_context_reader: Any | None = None,
         name_extractor: NameExtractor | None = None,
+        *,
+        scan_macos_identity: bool = False,
+        default_phone_region: str = "US",
     ) -> None:
         if not (0.0 < soft_merge_threshold <= 1.0):
             raise ConfigError(
@@ -134,6 +141,8 @@ class PeopleEngine(BaseEngine):
                 details={"soft_merge_threshold": soft_merge_threshold},
             )
         self._db_path = db_path
+        self.default_phone_region = validate_phone_region(default_phone_region)
+        self._scan_macos_identity = scan_macos_identity
         self._now = now
         self.soft_merge_threshold = soft_merge_threshold
         self._signal_reader = signal_reader
@@ -202,28 +211,13 @@ class PeopleEngine(BaseEngine):
             conn.execute("PRAGMA journal_mode = WAL")
             # The owner/family bootstrap below WRITES during init. Without a busy_timeout a write
             # racing a running daemon's write lock fails instantly ("database is locked") and
-            # crashes construction (QA smoketest: intermittent roz-briefing init traceback). Match
+            # crashes construction (QA smoketest: intermittent initialization traceback). Match
             # the read-path connection's 15s wait so concurrent init waits for the lock, not dies.
             conn.execute("PRAGMA busy_timeout = 15000")
             self._conn = conn
         conn = self._conn
 
         storage.create_tables(conn)
-
-        # Run owner + family bootstrap before FTS setup — guarantees owner is known
-        # before _ready = True so any caller can rely on get_owner_id() being set.
-        from universal_contacts.bootstrap.bootstrap import OwnerGroundTruthBootstrap
-        from universal_contacts.bootstrap.contacts_me_proactive import ContactsMeProactiveReader
-        from universal_contacts.bootstrap.family_sharing import FamilySharingReader
-        from universal_contacts.bootstrap.macos_reader import MacOSSignalReader
-
-        self._bootstrap = OwnerGroundTruthBootstrap(
-            signal_reader=self._signal_reader or MacOSSignalReader(),
-            family_reader=self._family_reader or FamilySharingReader(),
-            me_reader=self._me_reader or ContactsMeProactiveReader(),
-            now=datetime.now(tz=UTC) if self._now is None else self._now,
-        )
-        self._bootstrap.run(conn)
 
         # Try to create FTS5 virtual table for search
         try:
@@ -236,14 +230,65 @@ class PeopleEngine(BaseEngine):
                 )
             """)
             self._fts_available = True
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if "no such module: fts5" not in str(exc):
+                raise
             logger.warning("FTS5 not available in this SQLite build — falling back to LIKE search")
             self._fts_available = False
+
+        if self._scan_macos_identity or any(
+            reader is not None for reader in (self._signal_reader, self._family_reader, self._me_reader)
+        ):
+            self._bootstrap_owner(conn)
 
         conn.commit()
         self._ready = True
 
-    def health(self) -> dict[str, Any]:
+    def _bootstrap_owner(self, conn: sqlite3.Connection) -> None:
+        from universal_contacts.bootstrap.contacts_me_proactive import (
+            ContactsMeProactiveReader,
+            MeCardData,
+        )
+        from universal_contacts.bootstrap.family_sharing import FamilySharingReader
+        from universal_contacts.bootstrap.macos_reader import MacOSSignalReader
+        from universal_contacts.bootstrap.signals import NullOwnerSignalReader
+
+        class EmptyFamilyReader:
+            def read(self) -> list[Any]:
+                return []
+
+        class EmptyMeReader:
+            def read(self) -> MeCardData:
+                return MeCardData()
+
+        self._bootstrap = OwnerGroundTruthBootstrap(
+            signal_reader=self._signal_reader or (
+                MacOSSignalReader() if self._scan_macos_identity else NullOwnerSignalReader()
+            ),
+            family_reader=self._family_reader or (
+                FamilySharingReader() if self._scan_macos_identity else EmptyFamilyReader()
+            ),
+            me_reader=self._me_reader or (
+                ContactsMeProactiveReader() if self._scan_macos_identity else EmptyMeReader()
+            ),
+            now=self._get_now_dt(),
+        )
+        self._bootstrap.run(conn)
+        for stub in self._bootstrap.get_family_stubs():
+            storage.refresh_fts_for_person(conn, stub.canonical_id, self._fts_available)
+
+    def reindex(self) -> int:
+        """Rebuild the search index from the current people and identifier rows."""
+        if not self._fts_available:
+            raise PeopleError(
+                "This database connection does not support FTS5.",
+                details={"step": "reindex", "user_action": "Use a Python build with SQLite FTS5."},
+            )
+        conn = self._conn_or_raise()
+        with conn:
+            return storage.rebuild_persons_fts(conn)
+
+    def health(self, *, check_fts: bool = False) -> dict[str, Any]:
         """Return engine health status."""
         if not self._ready or self._conn is None:
             return {
@@ -257,10 +302,13 @@ class PeopleEngine(BaseEngine):
             conn = self._conn_or_raise()
             person_count = storage.count_persons(conn)
             pending_candidates = storage.count_pending_candidates(conn)
+            fts = storage.persons_fts_health(conn) if check_fts and self._fts_available else None
             return {
                 "engine": self.engine_name,
-                "status": "ready",
+                "status": "degraded" if fts and any(fts.values()) else "ready",
                 "detail": None,
+                "fts": fts,
+                "fts_available": self._fts_available,
                 "person_count": person_count,
                 "pending_candidates": pending_candidates,
             }
@@ -327,10 +375,10 @@ class PeopleEngine(BaseEngine):
                             "stored_version": int(version),
                             "supported_version": current_version,
                             "user_action": (
-                                "Update Roselyn, or rebuild identity projections from the "
+                                "Update Universal Contacts to a version that can read the "
                                 "durable candidate log."
                             ),
-                            "fix_commands": ["roz project --replay"],
+                            "fix_commands": [],
                         },
                     )
                 if (
@@ -448,7 +496,7 @@ class PeopleEngine(BaseEngine):
                         "step": "assert_identities",
                         "signal_index": idx,
                         "user_action": "Run the identity PROJECT beat and retry.",
-                        "fix_commands": ["roz project"],
+                        "fix_commands": [],
                     },
                 )
             results.append(CanonicalID(value=_uuid_from_str(canonical_str)))
@@ -662,7 +710,7 @@ class PeopleEngine(BaseEngine):
                 extra={
                     "step": "generate_merge_candidates",
                     "user_action": "Run `universal-contacts rescore` after fixing the people DB error.",
-                    "fix_commands": ["roz people rescore"],
+                    "fix_commands": ["universal-contacts rescore"],
                 },
             )
             raise
@@ -877,7 +925,7 @@ class PeopleEngine(BaseEngine):
     def get_owner_candidates(self) -> list[OwnerCandidate]:
         """Return the ranked owner candidates detected at bootstrap (highest first).
 
-        These pre-fill the confirmation choice surfaced by ``roz onboard`` / the admin
+        These pre-fill the confirmation choice surfaced by ``universal-contacts set-owner <id> --confirm`` / the admin
         owner panel. They NEVER establish the owner — only ``confirm_owner`` does.
         Empty when bootstrap has not run (engine not initialized) or no signals exist.
         """
@@ -926,10 +974,9 @@ class PeopleEngine(BaseEngine):
                 details={
                     "step": "owner_confirmation",
                     "user_action": (
-                        "Confirm your identity: run `roz onboard` (interactive, pick from "
-                        "detected candidates) or `universal-contacts set-owner <id> --confirm`."
+                        "Confirm your identity with `universal-contacts set-owner <id> --confirm`."
                     ),
-                    "fix_commands": ["roz onboard", "roz people set-owner <id> --confirm"],
+                    "fix_commands": ["universal-contacts set-owner <id> --confirm"],
                 },
             )
         return owner
@@ -949,8 +996,10 @@ class PeopleEngine(BaseEngine):
         """
         conn = self._conn_or_raise()
         now_str = (now or self._get_now_dt()).isoformat()
-        cid_str = self._resolve_owner_target(conn, target, now_str)
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cid_str = self._resolve_owner_target(conn, target, now_str)
+            storage.refresh_fts_for_person(conn, cid_str, self._fts_available)
             storage.set_owner(conn, cid_str, source="user_confirmed", confirmed_at=now_str)
         logger.info("owner_confirmed", extra={"canonical_id_prefix": cid_str[:8]})
         return CanonicalID(value=_uuid_from_str(cid_str))
@@ -964,26 +1013,26 @@ class PeopleEngine(BaseEngine):
         """Resolve a confirmation target to an existing/created canonical id."""
         if isinstance(target, CanonicalID):
             cid_str = str(target)
-            if storage.get_person(conn, cid_str) is None:
+            if not storage.is_live_person(conn, cid_str):
                 raise OwnerNotConfirmedError(
                     f"Cannot confirm owner: no person {cid_str[:8]} exists in people.db.",
                     details={
                         "user_action": (
                             "List detected candidates with `universal-contacts whoami`, then "
-                            "confirm one via `roz onboard`."
+                            "confirm one via `universal-contacts set-owner <id> --confirm`."
                         ),
-                        "fix_commands": ["roz people whoami", "roz onboard"],
+                        "fix_commands": ["universal-contacts whoami", "universal-contacts set-owner <id> --confirm"],
                     },
                 )
             return cid_str
 
         # OwnerCandidate: prefer an already-resolved canonical, else resolve/create by email.
-        if target.canonical_id and storage.get_person(conn, target.canonical_id) is not None:
+        if target.canonical_id and storage.is_live_person(conn, target.canonical_id):
             return target.canonical_id
         if target.email:
             norm_email = target.email.strip().lower()
             existing = storage.lookup_identifier(conn, "email", norm_email, as_of=now_str)
-            if existing is not None:
+            if existing is not None and storage.is_live_person(conn, existing):
                 return existing
             new_id = str(uuid.uuid4())
             storage.create_person(conn, new_id, target.display_name or target.email, now_str)
@@ -997,7 +1046,7 @@ class PeopleEngine(BaseEngine):
                 "user_action": (
                     "Confirm an explicit identity: `universal-contacts set-owner <id> --confirm`."
                 ),
-                "fix_commands": ["roz people set-owner <id> --confirm"],
+                "fix_commands": ["universal-contacts set-owner <id> --confirm"],
             },
         )
 
@@ -1053,6 +1102,92 @@ class PeopleEngine(BaseEngine):
         return result
 
     @log_boundary
+    def resolve_value(self, value: str, identifier_type: IdentifierType) -> CanonicalID | None:
+        """Resolve an input identifier using the configured region for local phone numbers."""
+        if identifier_type == IdentifierType.phone_e164:
+            phone = normalize_phone_e164(value, default_region=self.default_phone_region)
+            if phone is None:
+                return None
+            value = phone
+        return self.resolve(RawIdentifier(
+            identifier_type=identifier_type, value=value, source="lookup",
+            observed_at=self._get_now_dt(),
+        ))
+
+    def find_person(self, reference: str) -> PersonSummary | None:
+        """Look up an active person by email, phone, or an unambiguous UUID prefix."""
+        reference = reference.strip()
+        if not reference:
+            return None
+        if "@" in reference:
+            canonical = self.resolve_value(reference, IdentifierType.email)
+            if canonical is None:
+                canonical = self.resolve_value(reference, IdentifierType.calendar_email)
+        else:
+            match = storage.find_live_person_id(self._conn_or_raise(), reference)
+            canonical = CanonicalID(value=_uuid_from_str(match)) if match else None
+            if canonical is None:
+                canonical = self.resolve_value(reference, IdentifierType.phone_e164)
+        if canonical is None or self.is_forgotten(canonical):
+            return None
+        return self.get_active_person(canonical)
+
+    def require_person_id(self, reference: str) -> str:
+        person = self.find_person(reference)
+        if person is None:
+            raise PersonNotFoundError(
+                "No active person matches this reference.",
+                details={"step": "person_lookup", "user_action": "Use a full canonical ID."},
+            )
+        return str(person.canonical_id)
+
+    def explain_match(self, candidate_id: str) -> dict[str, Any]:
+        """Read a stored merge candidate's score, status, reasons and evidence."""
+        candidate = storage.get_merge_candidate(self._conn_or_raise(), candidate_id)
+        if candidate is None:
+            raise CandidateNotFoundError(
+                "No merge candidate matches this ID.",
+                details={"step": "explain_match", "user_action": "List merge candidates."},
+            )
+        return candidate
+
+    def assert_fact(
+        self, kind: str, person_id: str, *, value: str = "", other_person_id: str | None = None,
+        reason: str = "Explicit owner assertion", source: str = "owner",
+    ) -> str:
+        """Record an owner alias, relationship, or distinct-person assertion."""
+        value = value.strip()
+        if kind not in ("alias", "relationship", "not_same"):
+            raise PeopleError("Choose alias, relationship, or not_same.")
+        if kind == "alias" and (not value or other_person_id is not None):
+            raise PeopleError("An alias requires a value and one person.")
+        if kind == "relationship" and not value:
+            raise PeopleError("A relationship requires a label.")
+        if kind == "not_same" and (other_person_id is None or value):
+            raise PeopleError("A distinct-person assertion requires two people.")
+        conn = self._conn_or_raise()
+        now = self._get_now()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if kind == "relationship" and other_person_id is None:
+                other_person_id = str(self.require_confirmed_owner())
+            for key in (person_id, other_person_id):
+                if key is not None and not storage.is_live_person(conn, key):
+                    raise PersonNotFoundError("Owner facts require active people.")
+            if person_id == other_person_id:
+                raise PeopleError("An assertion between people requires two distinct IDs.")
+            if kind == "not_same":
+                storage.record_person_veto(conn, person_id, cast(str, other_person_id), reason, now)
+            return storage.write_correction(
+                conn, correction_type="owner_fact", entity_canonical_id=person_id,
+                entity_b_canonical_id=other_person_id, field=kind, new_value=value or None,
+                reason=reason, source=source, now=now,
+            )
+
+    def get_owner_facts(self, person_id: str) -> list[dict[str, Any]]:
+        """Return owner assertions involving this canonical person."""
+        return storage.read_owner_facts(self._conn_or_raise(), person_id)
+
     def get_person(self, canonical_id: CanonicalID) -> PersonSummary | None:
         """Look up a person by their canonical ID."""
         conn = self._conn_or_raise()
@@ -1329,7 +1464,10 @@ class PeopleEngine(BaseEngine):
         conn = self._conn_or_raise()
         now = self._get_now()
         with conn:
-            return merge_ops.split_person(conn, canonical_id, contact_ids_to_split_off, now)
+            new_id = merge_ops.split_person(conn, canonical_id, contact_ids_to_split_off, now)
+            storage.refresh_fts_for_person(conn, canonical_id, self._fts_available)
+            storage.refresh_fts_for_person(conn, new_id, self._fts_available)
+            return new_id
 
     # ── Merge review API ──────────────────────────────────────────────────────
 
@@ -1344,6 +1482,7 @@ class PeopleEngine(BaseEngine):
         conn = self._conn_or_raise()
         now = self._get_now()
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             winner_id = merge_ops.accept_merge(
                 conn,
                 candidate_id,
@@ -1364,6 +1503,7 @@ class PeopleEngine(BaseEngine):
         conn = self._conn_or_raise()
         now = self._get_now()
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             merge_ops.reject_merge(conn, candidate_id, now)
 
     def get_pending_candidates(self) -> list[dict[str, Any]]:
@@ -1418,6 +1558,7 @@ class PeopleEngine(BaseEngine):
         old_value = str(person.get(field, ""))
         with conn:
             storage.update_person_field(conn, person_id, field, value, now)
+            storage.refresh_fts_for_person(conn, person_id, self._fts_available)
             correction_id = storage.write_correction(
                 conn,
                 correction_type="identity",
@@ -1577,6 +1718,11 @@ class PeopleEngine(BaseEngine):
             )
         from universal_contacts.normalization import normalize
 
+        if identifier_type == IdentifierType.phone_e164:
+            parsed = normalize_phone_e164(identifier_value, default_region=self.default_phone_region)
+            if parsed is None:
+                raise PeopleError("Enter a phone number in the store's region or in E.164 format.")
+            identifier_value = parsed
         raw_ident = RawIdentifier(
             identifier_type=IdentifierType(identifier_type),
             value=identifier_value,
@@ -1594,6 +1740,7 @@ class PeopleEngine(BaseEngine):
                 source,
                 now,
             )
+            storage.refresh_fts_for_person(conn, person_id, self._fts_available)
             # NORMALIZED value in the audit row (see remove_identifier): an explicit add
             # supersedes any standing removal of the same identity key, latest-wins.
             correction_id = storage.write_correction(
@@ -1679,6 +1826,7 @@ class PeopleEngine(BaseEngine):
             )
         with conn:
             storage.update_preferred_name(conn, person_id, name)
+            storage.refresh_fts_for_person(conn, person_id, self._fts_available)
         logger.info("preferred_name_set", extra={"canonical_id_prefix": person_id[:8]})
 
     def _activate_directory_matches(
@@ -2666,6 +2814,14 @@ class PeopleEngine(BaseEngine):
             )
 
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if not all(storage.is_live_person(conn, cid) for cid in (person_id_a, person_id_b)):
+                raise PersonNotFoundError("Both people must be active to merge.")
+            if storage.get_owner_id(conn) == person_id_b:
+                raise MergeError("The owner must be the surviving person.")
+            if storage.person_pair_blocked(conn, person_id_a, person_id_b):
+                raise MergeError("An owner veto prohibits this merge.")
+            storage.carry_person_vetoes(conn, person_id_a, person_id_b, now)
             # Transfer all of B's identifiers to A (conflicts ignored — UNIQUE constraint)
             conn.execute(
                 "UPDATE OR IGNORE identifiers SET canonical_id = ? WHERE canonical_id = ?",
@@ -2728,6 +2884,8 @@ class PeopleEngine(BaseEngine):
         identifiers_to_move: list[str],
         reason: str,
         source: str,
+        *,
+        strict: bool = False,
     ) -> tuple[str, int]:
         """Split a person: create new canonical C, move specified identifier row IDs to C.
 
@@ -2764,6 +2922,17 @@ class PeopleEngine(BaseEngine):
             person_a["preferred_name"]
         )
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if storage.get_owner_id(conn) == canonical_id:
+                raise InvalidSplitError("The owner cannot be split.")
+            if not storage.is_live_person(conn, canonical_id):
+                raise PersonNotFoundError("Only an active person can be split.")
+            current_ids = {row["id"] for row in self.list_identifier_rows(canonical_id)}
+            requested = set(identifiers_to_move)
+            if strict and (not requested or not requested < current_ids):
+                raise InvalidSplitError("Select existing identifier rows and keep at least one.")
+            if not requested.intersection(current_ids):
+                return new_id, 0
             storage.create_person(conn, new_id, seed_name, now)
             for identifier_id in identifiers_to_move:
                 cur = conn.execute(
@@ -2771,6 +2940,13 @@ class PeopleEngine(BaseEngine):
                     (new_id, identifier_id, canonical_id),
                 )
                 moved += int(cur.rowcount)
+            storage.record_person_veto(conn, canonical_id, new_id, reason, now)
+            storage.refresh_fts_for_person(conn, canonical_id, self._fts_available)
+            storage.refresh_fts_for_person(conn, new_id, self._fts_available)
+            storage.insert_merge_log_row(
+                conn, canonical_id, new_id, reason, now, "split", 1.0,
+                storage.get_apple_contact_ids(conn, new_id),
+            )
             # Split rebinds identifiers — invalidate stored replay outcomes for the original
             # canonical so the next assertion re-resolves (identity-projection-replay-contract).
             storage.invalidate_identity_projections_for_canonicals(conn, [canonical_id])
@@ -2965,7 +3141,12 @@ class PeopleEngine(BaseEngine):
         (which already have status='rejected' from reject_merge()).
         Returns list[DecisionItem] from universal_contacts.schemas.decisions.
         """
-        from universal_contacts.schemas.decisions import DecisionItem, DecisionRef, DecisionRefKind, DecisionType
+        from universal_contacts.schemas.decisions import (
+            DecisionItem,
+            DecisionRef,
+            DecisionRefKind,
+            DecisionType,
+        )
 
         conn = self._conn_or_raise()
         candidates = storage.get_pending_candidates(conn)
@@ -2995,7 +3176,7 @@ class PeopleEngine(BaseEngine):
             items.append(
                 DecisionItem(
                     decision_type=DecisionType.merge_candidate,
-                    source_engine="roz-people",
+                    source_engine="universal-contacts",
                     source_id=cand_id,
                     # The candidate is the source/action target; the SUBJECTS are the two
                     # people in the pair — the candidate id is never a person subject.
@@ -3005,8 +3186,8 @@ class PeopleEngine(BaseEngine):
                         DecisionRef(kind=DecisionRefKind.person, id=str(c["b_canonical_id"])),
                     ],
                     subject_description=f"{name_a} / {name_b}",
-                    roz_belief="I think these are the same person",
-                    roz_confidence=min(1.0, max(0.0, score)),
+                    engine_belief="I think these are the same person",
+                    engine_confidence=min(1.0, max(0.0, score)),
                     evidence_summary=", ".join(reason_parts) if reason_parts else "Scored match",
                     available_actions=["confirm", "reject", "defer"],
                     priority=60,
@@ -3074,8 +3255,10 @@ class PeopleEngine(BaseEngine):
         phrase = '"' + query.replace('"', '""') + '"*'
         try:
             rows = conn.execute(
-                """SELECT canonical_id FROM persons_fts
+                """SELECT DISTINCT f.canonical_id, f.rank FROM persons_fts f
+                   JOIN persons p ON p.id = f.canonical_id
                    WHERE persons_fts MATCH ?
+                     AND COALESCE(p.is_active, 1) = 1 AND p.forgotten_at IS NULL
                    ORDER BY rank
                    LIMIT ?""",
                 (phrase, limit),
@@ -3119,14 +3302,27 @@ class PeopleEngine(BaseEngine):
         if len(results) >= limit:
             return results
         rows = conn.execute(
-            """SELECT nv.canonical_id, MAX(nv.observed_count) AS observed
-               FROM name_variants nv
-               JOIN persons p ON p.id = nv.canonical_id
-               WHERE LOWER(nv.variant) LIKE ?
-               GROUP BY nv.canonical_id
-               ORDER BY observed DESC, nv.canonical_id ASC
+            """WITH RECURSIVE owner_aliases(canonical_id, variant) AS (
+                   SELECT entity_canonical_id, new_value FROM corrections
+                   WHERE correction_type = 'owner_fact' AND field = 'alias'
+                     AND LOWER(new_value) LIKE ?
+                   UNION
+                   SELECT m.merged_into_canonical_id, a.variant FROM owner_aliases a
+                   JOIN merge_log m ON m.merged_from_canonical_id = a.canonical_id
+                   WHERE m.merge_type <> 'split'
+               ), names AS (
+                   SELECT canonical_id, variant, observed_count FROM name_variants
+                   UNION ALL
+                   SELECT canonical_id, variant, 1 FROM owner_aliases
+               )
+               SELECT n.canonical_id, MAX(n.observed_count) AS observed
+               FROM names n JOIN persons p ON p.id = n.canonical_id
+               WHERE LOWER(n.variant) LIKE ?
+                 AND COALESCE(p.is_active, 1) = 1 AND p.forgotten_at IS NULL
+               GROUP BY n.canonical_id
+               ORDER BY observed DESC, n.canonical_id ASC
                LIMIT ?""",
-            (f"%{text}%", limit),
+            (f"%{text}%", f"%{text}%", limit),
         ).fetchall()
         extra = [str(row[0]) for row in rows if str(row[0]) not in known]
         if not extra:

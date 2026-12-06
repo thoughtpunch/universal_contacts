@@ -1,4 +1,4 @@
-"""Roselyn shared HTTP client base class.
+"""Universal Contacts shared HTTP client base class.
 
 Every provider that makes outbound HTTP calls subclasses RetryingHTTPClient.
 No provider constructs httpx.Client directly.
@@ -67,7 +67,7 @@ class FileStoreError(ProviderError):
 
 
 class RetryingHTTPClient:
-    """Base class for all Roselyn outbound HTTP clients.
+    """Base class for all Universal Contacts outbound HTTP clients.
 
     Subclasses implement only _auth_headers() — OTel tracing, structured
     logging, retry, timeout, rate limiting, and correlation ID propagation

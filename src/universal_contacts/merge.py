@@ -117,10 +117,14 @@ def merge_persons(
         " ORDER BY created_at ASC, rowid ASC",
         canonical_ids,
     ).fetchall()
-    winner_id = str(rows[0][0])
-    losers = [str(row[0]) for row in rows[1:]]
+    owner_id = storage.get_owner_id(conn)
+    ordered = [str(row[0]) for row in rows]
+    winner_id = owner_id if owner_id in ordered else ordered[0]
+    losers = [cid for cid in ordered if cid != winner_id]
 
     for loser_id in losers:
+        storage.carry_person_vetoes(conn, winner_id, loser_id, now)
+        storage.delete_fts_for_person(conn, loser_id, fts_available)
         storage.repoint_identifiers(conn, loser_id, winner_id)
         # Keep the projection replay cache truthful through the merge: stored outcomes for the
         # absorbed canonical now answer with the winner (identity-projection-replay-contract).
@@ -170,7 +174,14 @@ def split_person(
             details={"canonical_id": canonical_id},
         )
 
+    if not storage.is_live_person(conn, canonical_id):
+        raise PersonNotFoundError("Only an active person can be split.")
+    if storage.get_owner_id(conn) == canonical_id:
+        raise InvalidSplitError("The owner cannot be split.")
+
     all_contact_ids = storage.get_apple_contact_ids(conn, canonical_id)
+    if not set(contact_ids_to_split_off).issubset(all_contact_ids):
+        raise InvalidSplitError("Select contact IDs on this person.")
     remaining = [c for c in all_contact_ids if c not in contact_ids_to_split_off]
     if not remaining:
         raise InvalidSplitError(
@@ -210,7 +221,7 @@ def split_person(
         snapshot,
     )
 
-    _insert_veto_pairs(conn, contact_ids_to_split_off, remaining, now, "post-split veto")
+    storage.record_person_veto(conn, canonical_id, new_id, "Post-split veto", now)
     return new_id
 
 
@@ -282,13 +293,17 @@ def accept_merge(
     b_canonical_id = candidate["b_canonical_id"]
     score = candidate["score"]
 
-    # Oldest person wins (same rule as hard-key merge)
+    if storage.person_pair_blocked(conn, a_canonical_id, b_canonical_id):
+        raise InvalidCandidateStateError("An owner veto prohibits this merge.")
+
     rows = conn.execute(
         "SELECT id, created_at FROM persons WHERE id IN (?, ?) ORDER BY created_at ASC, rowid ASC",
         (a_canonical_id, b_canonical_id),
     ).fetchall()
-    winner_id = str(rows[0][0])
-    loser_id = str(rows[1][0])
+    winner_id, loser_id = str(rows[0][0]), str(rows[1][0])
+    if storage.get_owner_id(conn) == loser_id:
+        winner_id, loser_id = loser_id, winner_id
+    storage.carry_person_vetoes(conn, winner_id, loser_id, now)
 
     winner_contacts = storage.get_apple_contact_ids(conn, winner_id)
     loser_contacts = storage.get_apple_contact_ids(conn, loser_id)
@@ -308,7 +323,9 @@ def accept_merge(
         score,
         snapshot,
     )
+    storage.delete_fts_for_person(conn, loser_id, fts_available)
     storage.delete_person(conn, loser_id)
+    storage.refresh_fts_for_person(conn, winner_id, fts_available)
     storage.update_candidate_status(conn, candidate_id, "accepted")
     storage.supersede_candidates_for(conn, loser_id)
     storage.touch_person(conn, winner_id, now)

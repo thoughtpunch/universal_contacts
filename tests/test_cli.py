@@ -1,4 +1,4 @@
-"""Unit tests for universal-cli conventions in roz-people CLI."""
+"""Unit tests for universal-cli conventions in universal-contacts CLI."""
 
 from __future__ import annotations
 

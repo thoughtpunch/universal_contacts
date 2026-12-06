@@ -1,4 +1,4 @@
-"""Runtime-checkable Protocol interfaces for the Roselyn platform.
+"""Runtime-checkable Protocol interfaces for the Universal Contacts platform.
 
 These protocols define the contracts between engines and providers.
 Engines accept these via injection — they never import concrete implementations.
@@ -245,7 +245,7 @@ class EvidenceSink(Protocol):
 
 @runtime_checkable
 class LLMProvider(Protocol):
-    """LLM inference interface. Implemented by roz-llm, injected into engines."""
+    """LLM inference interface. Implemented by a caller-supplied model provider."""
 
     @property
     def provider_name(self) -> str:
@@ -357,7 +357,7 @@ class PhoneEnrichmentSink(Protocol):
     """Write-only intake for phone-number enrichment. Implemented by PhoneEnrichmentEngine.
 
     Providers (chat / contacts) submit unknown numbers for enrichment through this
-    sink so they never need to import roz-people directly.
+    sink so they never need to import universal-contacts directly.
     """
 
     def enqueue_enrichment(

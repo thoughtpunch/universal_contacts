@@ -34,7 +34,7 @@ READER_TRACES: dict[str, ReaderTrace] = {
             "rows, no content"
         ),
         inclusion_predicate=(
-            "probes ONLY the owner's own OS stores to answer 'can Roselyn read this, as whom'; "
+            "probes ONLY the owner's own OS stores to answer 'can Universal Contacts read this, as whom'; "
             "no row is surfaced, stored, or ingested (RZI-017 untouched)"
         ),
         degraded_state=(
@@ -67,20 +67,20 @@ _CALENDAR_SETTINGS_DEEP_LINK = (
 )
 
 # For a promptable permission the user previously DENIED, the app IS already in the Privacy list, so
-# "enable Roselyn there" is followable now (unlike the notDetermined case, which must prompt).
+# "enable Universal Contacts there" is followable now (unlike the notDetermined case, which must prompt).
 _CONTACTS_DENIED_REMEDIATION = (
-    "Open System Settings → Privacy & Security → Contacts and enable Roselyn, then re-check access."
+    "Open System Settings → Privacy & Security → Contacts and enable Universal Contacts, then re-check access."
 )
 # notDetermined = never asked → the surface offers the request action (which pops the prompt).
 _CONTACTS_REQUESTABLE_REMEDIATION = (
-    "Grant Contacts access — Roselyn will show the macOS permission prompt."
+    "Grant Contacts access — Universal Contacts will show the macOS permission prompt."
 )
 _CALENDAR_DENIED_REMEDIATION = (
-    "Open System Settings → Privacy & Security → Calendars and enable Roselyn, then "
+    "Open System Settings → Privacy & Security → Calendars and enable Universal Contacts, then "
     "re-check access."
 )
 _CALENDAR_REQUESTABLE_REMEDIATION = (
-    "Grant Calendar access — Roselyn will show the macOS permission prompt."
+    "Grant Calendar access — Universal Contacts will show the macOS permission prompt."
 )
 
 
@@ -89,14 +89,14 @@ def probes_attribution() -> str:
 
     The daemon is always a separate child whose executable is the Python interpreter, so its own
     ``NSBundle.mainBundle()`` resolves to Python REGARDLESS of who spawned it (review finding 5) —
-    self-inspection can never say "Roselyn". Instead the SPAWNING HOST asserts the responsible
-    bundle: the Tauri shell sets ``ROZ_ATTRIBUTED_BUNDLE=<bundle id>`` on the child it supervises.
+    self-inspection can never say "Universal Contacts". Instead the SPAWNING HOST asserts the responsible
+    bundle: the Tauri shell sets ``UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE=<bundle id>`` on the child it supervises.
     Absent that assertion this is honestly "python-cli" (a bare dev CLI) — stated, never
     pretended (RZI-007). Note: TCC's responsible-process resolution is the authoritative
     mechanism; this field is the honest LABEL surfaced to the owner, and the real-mac signed-app
     verification of the mechanism itself is re-homed to mega-platform-shell-secure-distribution.
     """
-    asserted = os.environ.get("ROZ_ATTRIBUTED_BUNDLE", "").strip()
+    asserted = os.environ.get("UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE", "").strip()
     return asserted if asserted else "python-cli"
 
 

@@ -1,8 +1,8 @@
 """Phonetic key utility (E11a): Double-Metaphone primary+alternate, Soundex fallback.
 
-A pure, deterministic blocking key shared in ``roz-schemas`` so any package can generate
+A pure, deterministic blocking key shared in ``the shared schemas`` so any package can generate
 phonetic candidate pairs. This is a CANDIDATE-GENERATION signal ONLY — it never decides a
-merge (that gating lives in ``roz-people``). No I/O, no logging, no time, no DB.
+merge (that gating lives in ``universal-contacts``). No I/O, no logging, no time, no DB.
 """
 
 from __future__ import annotations

@@ -1,4 +1,4 @@
-"""Owner profile — durable facts about the person Roz works for."""
+"""Owner profile — durable facts about the person the engine works for."""
 
 from __future__ import annotations
 

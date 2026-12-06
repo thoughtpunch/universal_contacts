@@ -1,4 +1,4 @@
-"""Unit tests for enhanced roz people list command."""
+"""Unit tests for enhanced universal-contacts list command."""
 
 from __future__ import annotations
 

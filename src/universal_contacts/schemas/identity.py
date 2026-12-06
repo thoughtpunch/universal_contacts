@@ -287,7 +287,7 @@ class ForgetRecord(BaseModel):
     """One forgotten canonical identity — the shared forget/list read-model row (RZI-022).
 
     The single typed shape deserialized by product Settings, the cockpit `forgotten` route, and
-    `roz forget list` (RZI-008 parity / RZI-012 one read-model). ``label`` is a display-safe
+    `the forgotten-person listing` (RZI-008 parity / RZI-012 one read-model). ``label`` is a display-safe
     string (preferred name, else an opaque "Someone from example.com"-style label) — never a raw
     identifier. Aggregate + display-safe only; no PII dump.
     """

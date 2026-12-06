@@ -1,4 +1,4 @@
-"""Name cleaning, validation, and email-prefix inference for roz-people.
+"""Name cleaning, validation, and email-prefix inference for universal-contacts.
 
 The deterministic implementation lives in ``universal_contacts.schemas.name_utils``. This module
 re-exports the public API and preserves the ``infer_name_from_email(email, llm=None)``

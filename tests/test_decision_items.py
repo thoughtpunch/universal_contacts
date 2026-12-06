@@ -49,7 +49,7 @@ def test_queued_merge_candidate_returns_decision_item() -> None:
     assert len(items) == 1
     item = items[0]
     assert item.decision_type == DecisionType.merge_candidate
-    assert item.source_engine == "roz-people"
+    assert item.source_engine == "universal-contacts"
     assert item.source_id == cand_id
     assert "Alice" in item.subject_description
 

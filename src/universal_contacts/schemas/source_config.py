@@ -1,6 +1,6 @@
 """Universal owner source-configuration model (RZI-017 configured-source single ingress).
 
-One canonical home for "which sources may Roselyn read?" across every provider — *access ≠
+One canonical home for "which sources may Universal Contacts read?" across every provider — *access ≠
 ownership*. A provider's access (an OS permission, EventKit visibility/writability, a valid token,
 a readable local DB) grants only the right to *discover* sources; ingest is separate and gated by
 ``require_source_configured``.

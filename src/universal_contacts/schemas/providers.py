@@ -27,7 +27,7 @@ class ProviderType(StrEnum):
 class ProviderAccessTier(int, Enum):
     """Privacy Cascade: the minimum access tier required to read from a source.
 
-    Roselyn always tries the lowest available tier first and escalates only when
+    Universal Contacts always tries the lowest available tier first and escalates only when
     blocked. This is a trade-off scale, not a simple better/worse ranking:
 
     Lower tiers (0-2): more private, free, offline-capable — but potentially fragile.
@@ -63,19 +63,19 @@ class ProviderAccessTier(int, Enum):
 
     ONE_TIME_EXPORT = 2
     # User downloads their own data from the platform (GDPR export, Takeout, CSV).
-    # No OAuth, no API keys, no ongoing network. Roselyn reads the file.
+    # No OAuth, no API keys, no ongoing network. Universal Contacts reads the file.
     # Not a live sync — must be re-exported manually for updates.
     # Examples: LinkedIn connections CSV, Google Takeout mbox, Apple Health export.
 
     SIMPLE_AUTH = 3
     # API key, personal access token, or IMAP App Password.
-    # Online at sync time, but no OAuth app registration needed for Roselyn.
-    # User generates a token in platform settings and pastes it into Roselyn.
+    # Online at sync time, but no OAuth app registration needed for Universal Contacts.
+    # User generates a token in platform settings and pastes it into Universal Contacts.
     # Examples: Linear API key, Jira API token, Gmail IMAP + App Password, GitHub PAT.
 
     OAUTH_USER = 4
     # OAuth 2.0 PKCE flow, user-delegated scopes.
-    # Online, requires Roselyn to have a registered client ID with the platform.
+    # Online, requires Universal Contacts to have a registered client ID with the platform.
     # User approves scopes in a browser; no IT admin involvement for standard scopes.
     # Examples: Gmail API, Google Calendar API, Slack user token, Zoom OAuth.
 
@@ -108,7 +108,7 @@ class ProviderAccessTier(int, Enum):
 
     @property
     def requires_oauth_registration(self) -> bool:
-        """True if Roselyn must have a registered OAuth client ID for this platform."""
+        """True if Universal Contacts must have a registered OAuth client ID for this platform."""
         return self >= ProviderAccessTier.OAUTH_USER
 
     @property
@@ -208,7 +208,7 @@ class ProviderHealth(BaseModel):
         default=None,
         description=(
             "Human-readable fix instruction"
-            " (e.g. 'System Settings -> Privacy -> Full Disk Access -> enable Roselyn')."
+            " (e.g. 'System Settings -> Privacy -> Full Disk Access -> enable Universal Contacts')."
         ),
     )
     error_code: str | None = Field(
@@ -284,7 +284,7 @@ class ProviderManifest(BaseModel):
         default=None,
         description=(
             "The exact copy-pasteable command the owner runs to repair an auth gap for this "
-            "provider (e.g. 'roz vault set SLACK_TOKEN <xoxp-...>'). Must name a real command."
+            "provider (e.g. 'set UNIVERSAL_CONTACTS_SECRET_SLACK_TOKEN'). Must name a real command."
         ),
     )
     self_identity_source: str = Field(

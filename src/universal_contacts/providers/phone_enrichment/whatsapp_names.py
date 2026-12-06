@@ -15,7 +15,7 @@ from universal_contacts.schemas.providers import ProviderAccessTier, ProviderMan
 #: Direct source-DB read declarations (RZI-012 traceability; enforced by E032).
 READER_TRACES: dict[str, ReaderTrace] = {
     "whatsapp_name_enrichment": ReaderTrace(
-        read_model_owner="roz-people phone-enrichment (WhatsApp pushname/group-member names)",
+        read_model_owner="universal-contacts phone-enrichment (WhatsApp pushname/group-member names)",
         read_shape="one display-name row per queried phone JID (pushname or contact name)",
         inclusion_predicate=(
             "single-identifier lookups for non-owner phone identities under enrichment; "
