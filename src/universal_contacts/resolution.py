@@ -31,7 +31,7 @@ import universal_contacts.merge as merge_ops
 from universal_contacts import matching, storage
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.name_utils import best_preferred_name
-from universal_contacts.normalization import normalize
+from universal_contacts.normalization import is_usable_key, normalize
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
     MERGE_TIER,
@@ -1143,9 +1143,21 @@ def process_signal(
        producer and can only ever reach the review queue.
     5. After resolving canonical, extract and record name variant.
     """
+    observed_pairs = [(ident, normalize_identifier(ident)) for ident in signal.identifiers]
+    # The shared ingest boundary: a malformed value (an "email" that is not an address, a
+    # filler account id) is neither looked up nor attached. The observation stays, as
+    # evidence, in the append-only candidate log this signal was just written to.
     normalized_pairs: list[tuple[RawIdentifier, str]] = [
-        (ident, normalize_identifier(ident)) for ident in signal.identifiers
+        (ident, norm_val)
+        for ident, norm_val in observed_pairs
+        if is_usable_key(ident.identifier_type.value, norm_val)
     ]
+    if len(normalized_pairs) != len(observed_pairs):
+        held = [i.identifier_type.value for i, v in observed_pairs if (i, v) not in normalized_pairs]
+        logger.info(
+            "malformed_identifiers_held",
+            extra={"count": len(held), "identifier_types": sorted(set(held)), "source": signal.source},
+        )
 
     hard_pairs = [(i, v) for i, v in normalized_pairs if MERGE_TIER[i.identifier_type] == "hard"]
     soft_pairs = [(i, v) for i, v in normalized_pairs if MERGE_TIER[i.identifier_type] == "soft"]

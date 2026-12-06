@@ -30,7 +30,7 @@ from universal_contacts.errors import (
     PersonNotFoundError,
 )
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
-from universal_contacts.normalization import normalize, normalize_email
+from universal_contacts.normalization import is_usable_key, normalize, normalize_email
 from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
@@ -479,11 +479,18 @@ class PeopleEngine(BaseEngine):
         # thousands of encrypted-commit barriers. Resolution stays per-signal and deterministic;
         # only the commit grain changes.
         frequency_cache = resolution.FrequencyCache()
+        # An exact repeat inside one batch is the same observation: it resolves once. Without
+        # this, a record with no usable identifier would mint one person per repeat.
+        batch_outcomes: dict[str, str] = {}
         for chunk_start in range(0, len(miss_indices), PROJECTION_COMMIT_BATCH):
             chunk = miss_indices[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             extracted = [(idx, self._trigger_name_extraction(signals[idx])) for idx in chunk]
             with conn:
                 for idx, signal in extracted:
+                    repeat_of = None if signal.is_self else batch_outcomes.get(digests[idx])
+                    if repeat_of is not None:
+                        resolved[idx] = repeat_of
+                        continue
                     finding_id = storage.append_identity_candidate_finding(conn, signal, emitted_at)
                     canonical_id_str = resolution.process_signal(
                         conn,
@@ -509,6 +516,7 @@ class PeopleEngine(BaseEngine):
                         projection_version=current_version,
                     )
                     resolved[idx] = canonical_id_str
+                    batch_outcomes[digests[idx]] = canonical_id_str
         if miss_indices:
             with conn:
                 self._generate_merge_candidates_or_raise(conn, emitted_at)
@@ -1962,6 +1970,16 @@ class PeopleEngine(BaseEngine):
             observed_at=self._get_now_dt(),
         )
         norm_val = normalize(raw_ident)
+        if not is_usable_key(str(identifier_type), norm_val):
+            raise PeopleError(
+                "That value is not a usable identifier of this type. Nothing was changed.",
+                details={
+                    "step": "add_identifier",
+                    "identifier_type": str(identifier_type),
+                    "user_action": "Check the value for typos (an email needs a full "
+                    "address such as name@example.com) and try again.",
+                },
+            )
         holder = storage.open_identifier_holder(conn, identifier_type, norm_val)
         if holder is not None and holder != person_id:
             raise IdentifierConflictError(

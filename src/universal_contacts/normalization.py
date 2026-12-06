@@ -29,6 +29,28 @@ EMAIL_FAMILY_TYPES: frozenset[IdentifierType] = frozenset(
 _EMAIL_FAMILY_VALUES = frozenset(member.value for member in EMAIL_FAMILY_TYPES)
 
 
+# One "@", a non-empty local part, and a dotted domain with no empty label or whitespace.
+_EMAIL_KEY_RE = re.compile(r"[^@\s]+@[^@\s.]+(\.[^@\s.]+)+")
+
+# Fillers a source writes when it has no value. None of them identifies anyone.
+_PLACEHOLDER_KEYS = frozenset(
+    {"unknown", "none", "null", "nil", "n/a", "na", "undefined", "-", "?"}
+)
+
+
+def is_usable_key(identifier_type: str, normalized: str) -> bool:
+    """Whether a normalized value is fit to be an identity key at all.
+
+    The shared ingest and lookup boundary: a value that fails here is neither looked up nor
+    attached, whatever its declared type — a provider that sends ``email="unknown"`` for
+    every sender it could not read has not observed one shared mailbox. An email-family key
+    must be a well-formed address; every other key must be a real value, not a filler.
+    """
+    if identifier_type in _EMAIL_FAMILY_VALUES:
+        return _EMAIL_KEY_RE.fullmatch(normalized) is not None
+    return bool(normalized.strip()) and normalized.strip().lower() not in _PLACEHOLDER_KEYS
+
+
 def current_key(identifier_type: str, stored_key: str) -> str:
     """A stored normalized key as today's normalizer writes it.
 

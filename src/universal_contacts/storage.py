@@ -17,7 +17,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
-from universal_contacts.normalization import current_key, normalize_email
+from universal_contacts.normalization import current_key, is_usable_key, normalize_email
 from universal_contacts.schemas.db import BaseDB, TableCategory
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.evidence import IdentitySignal
@@ -1853,7 +1853,12 @@ def lookup_identifier(
     the ONE lookup seam. The value resolves only when every family match agrees on one canonical
     id; a cross-family divergence fails closed to no-match (never an arbitrary winner) and is
     surfaced by the write-path merge-candidate machinery.
+
+    A value that is not a usable key (``normalization.is_usable_key`` — a malformed address,
+    a filler such as "unknown") holds nobody: a legacy row that stores one never answers.
     """
+    if not is_usable_key(identifier_type, normalized_value):
+        return None
     if identifier_type in EMAIL_FAMILY_IDENTIFIER_TYPES:
         placeholders = ",".join("?" for _ in EMAIL_FAMILY_IDENTIFIER_TYPES)
         rows = conn.execute(
@@ -1916,8 +1921,10 @@ def lookup_email_any_type(
     containing the supplied instant match (time-sliced-identifier-ownership).
 
     Returns a list because the same normalized_value can live under different types
-    for different canonical IDs (split-record case). Callers merge all returned IDs.
+    for different canonical IDs (split-record case). A malformed address matches nobody.
     """
+    if not is_usable_key("email", normalized_email):
+        return []
     rows = conn.execute(
         f"""SELECT DISTINCT canonical_id FROM identifiers
             WHERE identifier_type IN ({",".join("?" * len(_EMAIL_IDENTIFIER_TYPES))})
