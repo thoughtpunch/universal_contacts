@@ -5,8 +5,11 @@ Synthetic data only; real engines throughout.
 
 from __future__ import annotations
 
+from uuid import UUID
+
 import pytest
 from merge_undo_support import (
+    LATER,
     NOW,
     add,
     assert_one,
@@ -17,6 +20,9 @@ from merge_undo_support import (
     signal,
     undo,
 )
+
+from universal_contacts import storage
+from universal_contacts.schemas.ids import CanonicalID
 
 NOW_ISO = NOW.isoformat()
 
@@ -63,8 +69,6 @@ def test_merge_undo_veto_and_name_carry_writes_stamp_the_injected_clock():
 
 
 def _vetoed(engine, a: str, b: str) -> bool:
-    from universal_contacts import storage
-
     return storage.get_veto_pair(conn(engine), a, b) is not None
 
 
@@ -111,8 +115,6 @@ def test_undo_keeps_a_carried_veto_another_standing_merge_still_supports():
 @pytest.mark.unit
 def test_store_from_before_veto_origins_marks_only_merge_carried_vetoes():
     """The additive ``veto_pairs.origin`` migration: carried rows are recognised, others kept."""
-    from universal_contacts import storage
-
     engine = make_engine()
     keep = add(engine, "Odalys Brenmark", ["odalys@example.com"])
     gone = add(engine, "Odalis Brenmark", ["odalis@example.org"])
@@ -208,7 +210,6 @@ def test_projection_reset_keeps_every_merge_event_veto_and_snapshot():
 def test_cli_rebuild_keeps_merge_events_undos_and_vetoes(tmp_path):
     from click.testing import CliRunner
 
-    from universal_contacts import storage
     from universal_contacts.cli import cli
 
     db = str(tmp_path / "people.db")
@@ -230,3 +231,122 @@ def test_cli_rebuild_keeps_merge_events_undos_and_vetoes(tmp_path):
     assert storage.count_persons(c) == 0
     assert c.execute("SELECT COUNT(*) FROM identity_projection_state").fetchone()[0] == 0
     assert c.execute("SELECT merge_type FROM merge_log ORDER BY seq DESC").fetchone()[0] == "rebuild"
+
+
+# ── Finding 7: vetoes and owner facts survive a projection rebuild ───────────────
+
+
+def _holder(engine, email: str) -> str:
+    holder = storage.open_identifier_holder(conn(engine), "email", email)
+    assert holder is not None, email
+    return holder
+
+
+@pytest.mark.unit
+def test_undo_veto_between_cardless_records_survives_a_projection_rebuild():
+    engine = make_engine()
+    first = add(engine, "Zed Quill", ["zed@example.com"])
+    add(engine, "Zedekiah Quill", ["zedekiah@example.org"])
+    linking = signal(
+        "Zed Quill", emails=("zed@example.com", "zedekiah@example.org"), source="crm_export"
+    )
+    assert assert_one(engine, linking) == first  # automatic hard-key merge
+    undo(engine, engine.list_merges(first)[0]["event_id"], reason="Cousins")
+
+    engine.project_identities(reset=True)
+
+    # The replay minted new records and met the same linking signal again.
+    new_first, new_second = _holder(engine, "zed@example.com"), _holder(engine, "zedekiah@example.org")
+    assert new_first != new_second, "the rebuild re-merged a pair the owner separated"
+    c = conn(engine)
+    assert storage.is_pair_vetoed(c, new_first, new_second)
+    # The veto is bound to the rebuilt records, reason included.
+    standing = storage.get_veto_pair(c, new_first, new_second)
+    assert standing is not None and "Cousins" in standing["reason"]
+    assert assert_one(engine, linking) in (new_first, new_second)
+    assert _holder(engine, "zed@example.com") != _holder(engine, "zedekiah@example.org")
+    # A second rebuild is no different.
+    engine.project_identities(reset=True)
+    assert _holder(engine, "zed@example.com") != _holder(engine, "zedekiah@example.org")
+
+
+@pytest.mark.unit
+def test_owner_distinct_person_fact_survives_a_projection_rebuild():
+    from universal_contacts.same_person import preview_merge
+
+    engine = make_engine()
+    a = add(engine, "Perrin Aldous", ["perrin@example.com"])
+    b = add(engine, "Perrin Aldous", [], ["+15550100142"])
+    engine.assert_fact("not_same", a, other_person_id=b, reason="Father and son")
+    # A later source claims both the address and the number for one record.
+    linking = signal("Perrin Aldous", emails=("perrin@example.com",), phones=("+15550100142",))
+    assert_one(engine, linking)
+
+    engine.project_identities(reset=True)
+
+    c = conn(engine)
+    new_a = _holder(engine, "perrin@example.com")
+    new_b = storage.open_identifier_holder(c, "phone_e164", "+15550100142")
+    assert new_b is not None and new_a != new_b
+    assert storage.person_pair_blocked(c, new_a, new_b)
+    refused = preview_merge(engine, new_a, new_b)
+    assert refused["blocked"] and refused["confirmation_token"] is None
+    assert "Father and son" in storage.pair_veto_reasons(c, new_a, new_b)
+
+
+@pytest.mark.unit
+def test_confirmed_owner_stays_confirmed_through_a_projection_rebuild():
+    engine = make_engine()
+    owner = assert_one(engine, signal("Ada Quorn", emails=("ada@example.com",)))
+    engine.confirm_owner(CanonicalID(value=UUID(owner)), NOW)
+    assert engine.get_owner_source() == "user_confirmed"
+
+    engine.project_identities(reset=True)
+
+    rebuilt = _holder(engine, "ada@example.com")
+    assert rebuilt != owner
+    assert str(engine.get_confirmed_owner()) == rebuilt
+    assert storage.get_owner_confirmation(conn(engine)) == (rebuilt, NOW_ISO)
+
+
+@pytest.mark.unit
+def test_confirmed_owner_with_nothing_to_replay_is_reported_not_guessed(caplog):
+    engine = make_engine()
+    c = conn(engine)
+    with c:
+        storage.create_person(c, "11111111-1111-4111-8111-111111111111", "Solo Owner", NOW_ISO)
+        storage.set_owner(
+            c, "11111111-1111-4111-8111-111111111111", source="user_confirmed", confirmed_at=NOW_ISO
+        )
+    add(engine, "Someone Else", ["someone@example.com"])
+
+    with caplog.at_level("WARNING", logger="universal_contacts"):
+        engine.project_identities(reset=True)
+
+    # No record holds the confirmed owner's keys, so nobody is silently promoted.
+    assert engine.get_confirmed_owner() is None
+    (record,) = [r for r in caplog.records if r.message == "owner_decisions_rebound_after_rebuild"]
+    assert record.confirmed_owner_rebound is False
+
+
+@pytest.mark.unit
+def test_rebinding_key_vetoes_reports_what_it_could_not_bind():
+    engine = make_engine()
+    a = add(engine, "Linnea Vasko", ["linnea@example.com", "l.vasko@example.org"])
+    b = add(engine, "Linnea Vaskó", ["linnea.v@example.net"])
+    c = conn(engine)
+    with c:
+        storage.record_key_veto(c, a, b, "Namesakes", NOW_ISO)
+        storage.insert_veto_pair(
+            c, "key:email:linnea@example.com", "key:email:nobody@example.com", NOW_ISO, "gone"
+        )
+        storage.insert_veto_pair(
+            c, "key:email:linnea@example.com", "key:email:l.vasko@example.org", NOW_ISO, "one"
+        )
+        assert storage.is_pair_vetoed(c, b, a) and not storage.get_veto_pair(c, a, b)
+        counts = storage.rebind_key_vetoes(c, LATER.isoformat())
+
+    # Two key pairs name the same two people: one canonical veto, written once.
+    assert counts == {"bound": 1, "unbound": 1, "same_person": 1}
+    assert storage.get_veto_pair(c, a, b) == {"reason": "Namesakes", "vetoed_at": NOW_ISO}
+    assert storage.pair_veto_reasons(c, a, b) == ["Namesakes"]

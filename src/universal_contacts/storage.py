@@ -914,6 +914,15 @@ def get_owner_id(conn: sqlite3.Connection) -> str | None:
     return row[0] if row else None
 
 
+def get_owner_confirmation(conn: sqlite3.Connection) -> tuple[str, str | None] | None:
+    """``(canonical_id, confirmed_at)`` of the user-confirmed owner, or ``None``."""
+    row = conn.execute(
+        "SELECT id, owner_confirmed_at FROM persons "
+        "WHERE is_owner = 1 AND owner_source = 'user_confirmed' LIMIT 1"
+    ).fetchone()
+    return (str(row[0]), row[1]) if row is not None else None
+
+
 def get_owner_source(conn: sqlite3.Connection) -> str | None:
     """Return the owner row's provenance ('user_confirmed' / 'inferred' /
     'inferred_legacy'), or None if no owner is stamped."""
@@ -1147,7 +1156,10 @@ def list_identity_candidate_findings(
     )
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY icf.emitted_at ASC, icf.id ASC"
+    # Append order: within one ``emitted_at`` (a batch shares its clock) the insertion order
+    # decides, as it did live. Ordering by the content-hash ID instead would replay a signal
+    # that links two records before the signals that created them.
+    sql += " ORDER BY icf.emitted_at ASC, icf.rowid ASC"
     rows = conn.execute(sql, params).fetchall()
     return [
         {
@@ -3024,12 +3036,14 @@ def veto_pair(
     now: str,
     *,
     origin: str | None = None,
+    vetoed_at: str | None = None,
 ) -> None:
     """Insert canonical-ordering veto into veto_pairs; mark any pending candidates as vetoed.
 
     ``origin`` stays ``None`` for a veto asserted on this pair (it replaces a carried one and
     is never removed by an undo); a merge passes :data:`VETO_ORIGIN_MERGE` for a veto it
-    carries over from the absorbed person.
+    carries over from the absorbed person. ``vetoed_at`` defaults to ``now``; a rebuild
+    re-binding an earlier decision passes the time the decision was made.
     """
     min_id, max_id = sorted((a_canonical_id, b_canonical_id))
     stamp = now  # the operation's injected time, never the wall clock
@@ -3037,7 +3051,7 @@ def veto_pair(
         "INSERT OR REPLACE INTO veto_pairs"
         " (a_canonical_id, b_canonical_id, vetoed_at, reason, created_at, updated_at, origin)"
         " VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (min_id, max_id, now, reason, stamp, stamp, origin),
+        (min_id, max_id, vetoed_at or now, reason, stamp, stamp, origin),
     )
     conn.execute(
         """UPDATE merge_candidates
@@ -3052,13 +3066,106 @@ def is_pair_vetoed(
     a_canonical_id: str,
     b_canonical_id: str,
 ) -> bool:
-    """Return True if the canonical pair is in veto_pairs (canonical ordering)."""
+    """True if the owner declared this pair distinct.
+
+    Either the canonical pair is in ``veto_pairs``, or the two people hold identity keys a
+    distinct-person decision was bound to (:func:`record_key_veto`). The second form is what
+    keeps a decision standing when a projection rebuild re-creates both people under new
+    canonical IDs: the keys are the same, so the replay cannot merge them automatically.
+    """
     min_id, max_id = sorted((a_canonical_id, b_canonical_id))
     row = conn.execute(
         "SELECT 1 FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?",
         (min_id, max_id),
     ).fetchone()
-    return row is not None
+    return row is not None or bool(key_veto_reasons(conn, min_id, max_id, limit=1))
+
+
+# ── Key-bound vetoes (survive a projection rebuild) ───────────────────────────
+#
+# ``veto_pairs`` names canonical IDs, and a projection rebuild mints new ones. A distinct-person
+# decision is therefore also bound to stable evidence: every identity key one side holds against
+# every identity key the other holds, stored in ``merge_veto`` as ``key:<type>:<normalized>``
+# source items (address-book cards keep their own bare card-ID rows). Shared attributes (an
+# employer, a title, a web page) identify nobody and are never used as keys.
+
+_VETO_KEY_PREFIX = "key:"
+_VETO_KEY_SQL = (
+    "'" + _VETO_KEY_PREFIX + "' || CASE WHEN {x}.identifier_type IN ("
+    + ", ".join(f"'{name}'" for name in EMAIL_FAMILY_IDENTIFIER_TYPES)
+    + ") THEN 'email' ELSE {x}.identifier_type END || ':' || {x}.normalized_value"
+)
+_VETO_KEY_ROWS_SQL = (
+    "{x}.valid_until IS NULL AND {x}.identifier_type NOT IN "
+    "('apple_contact_id', 'org', 'job_title', 'department', 'url')"
+)
+
+
+def veto_keys(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
+    """The identity keys a distinct-person decision about this person is bound to."""
+    rows = conn.execute(
+        f"SELECT DISTINCT {_VETO_KEY_SQL.format(x='i')} FROM identifiers i "
+        f"WHERE i.canonical_id = ? AND {_VETO_KEY_ROWS_SQL.format(x='i')} ORDER BY 1",
+        (canonical_id,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def record_key_veto(conn: sqlite3.Connection, a_id: str, b_id: str, reason: str, now: str) -> None:
+    """Bind a distinct-person decision to the identity keys each side holds right now."""
+    b_keys = veto_keys(conn, b_id)
+    for a_key in veto_keys(conn, a_id):
+        for b_key in b_keys:
+            insert_veto_pair(conn, a_key, b_key, now, reason)
+
+
+def key_veto_reasons(
+    conn: sqlite3.Connection, a_id: str, b_id: str, *, limit: int = -1
+) -> list[str]:
+    """Reasons of the key-bound vetoes standing between these two people (either direction)."""
+    sql = (
+        "SELECT v.reason FROM identifiers x "
+        f"JOIN merge_veto v ON v.a_source_item_id = {_VETO_KEY_SQL.format(x='x')} "
+        f"JOIN identifiers y ON v.b_source_item_id = {_VETO_KEY_SQL.format(x='y')} "
+        f"WHERE x.canonical_id = ? AND y.canonical_id = ? AND {_VETO_KEY_ROWS_SQL.format(x='x')} "
+        f"AND {_VETO_KEY_ROWS_SQL.format(x='y')} ORDER BY v.seq LIMIT ?"
+    )
+    reasons: list[str] = []
+    for first, second in ((a_id, b_id), (b_id, a_id)):
+        reasons.extend(str(row[0] or "rejected") for row in conn.execute(sql, (first, second, limit)))
+    return reasons
+
+
+def rebind_key_vetoes(conn: sqlite3.Connection, now: str) -> dict[str, int]:
+    """After a projection rebuild: put each key-bound veto back on the people who hold its keys.
+
+    Returns counts: ``bound`` (a canonical veto was written for the rebuilt pair), ``unbound``
+    (a key has no holder now, so there is nobody to bind it to yet; the key-bound veto still
+    applies whenever one appears) and ``same_person`` (both keys ended up on one record, so the
+    decision could not be honoured by the replay and needs the owner).
+    """
+    counts = {"bound": 0, "unbound": 0, "same_person": 0}
+    rows = conn.execute(
+        "SELECT a_source_item_id, b_source_item_id, vetoed_at, reason FROM merge_veto "
+        "WHERE a_source_item_id LIKE ? ORDER BY seq",
+        (_VETO_KEY_PREFIX + "%",),
+    ).fetchall()
+    for a_key, b_key, vetoed_at, reason in rows:
+        holders = [
+            open_identifier_holder(conn, *str(key)[len(_VETO_KEY_PREFIX) :].split(":", 1))
+            for key in (a_key, b_key)
+        ]
+        a_holder, b_holder = holders
+        if a_holder is None or b_holder is None:
+            counts["unbound"] += 1
+        elif a_holder == b_holder:
+            counts["same_person"] += 1
+        elif get_veto_pair(conn, a_holder, b_holder) is None:
+            veto_pair(
+                conn, a_holder, b_holder, str(reason or "rejected"), now, vetoed_at=str(vetoed_at)
+            )
+            counts["bound"] += 1
+    return counts
 
 
 def person_pair_blocked(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
@@ -3081,6 +3188,7 @@ def record_person_veto(
     for a_contact in get_apple_contact_ids(conn, a_id):
         for b_contact in get_apple_contact_ids(conn, b_id):
             insert_veto_pair(conn, a_contact, b_contact, now, reason)
+    record_key_veto(conn, a_id, b_id, reason, now)
     invalidate_identity_projections_for_canonicals(conn, [a_id, b_id])
 
 
@@ -3134,6 +3242,7 @@ def pair_veto_reasons(conn: sqlite3.Connection, a_id: str, b_id: str) -> list[st
                     (a_card, b_card, b_card, a_card),
                 )
             )
+    reasons.extend(key_veto_reasons(conn, a_id, b_id))
     return list(dict.fromkeys(reasons))
 
 

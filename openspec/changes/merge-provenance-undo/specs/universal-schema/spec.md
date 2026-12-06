@@ -12,6 +12,7 @@ The store SHALL record every merge, split, and merge undo in `merge_log` with en
 #### Scenario: Source-item and canonical-level veto ledgers
 - **WHEN** a merge candidate is rejected, a person is split, a merge is undone, or a shared hard identifier is quarantined
 - **THEN** `merge_veto` stores source-item barriers (`seq`, `a_source_item_id`, `b_source_item_id`, `vetoed_at`, `reason`, `created_at`, `updated_at`, `UNIQUE(a_source_item_id, b_source_item_id)`)
+- **AND** a distinct-person decision (a rejected candidate, a split, an undone merge, an owner `not_same` fact) is also bound in `merge_veto` to the identity keys each side holds, one row per pair of keys with source items of the form `key:<identifier type>:<normalized value>` (the email family shares the type `email`; employer, title, department and web-page attributes are never keys), so the decision does not depend on canonical IDs
 - **AND** `veto_pairs` stores canonical-level barriers (`a_canonical_id`, `b_canonical_id`, `vetoed_at`, `reason`, `created_at`, `updated_at`, `PRIMARY KEY (a_canonical_id, b_canonical_id)`)
 - **AND** `veto_pairs.origin` (nullable, added by an additive migration) is `merge` for a veto that stands on a person only because a merge carried it over from a record they absorbed, and `NULL` for a veto asserted on the pair itself; undoing a merge removes only a `merge` veto that no other standing merge into the same person still supports
 
@@ -29,4 +30,6 @@ The store SHALL persist raw asserted signals in `identity_candidate_findings`, t
 - **AND** it deletes nothing from `merge_log`: every merge, split and undo event and every snapshot stays, and one marker event (`merge_type = 'rebuild'`, `source = 'rebuild'`, `merged_from_canonical_id = merged_into_canonical_id = '*'`) is appended
 - **AND** an event with a smaller `seq` than the newest marker names records as they were before the rebuild; it is listed with `superseded_by_rebuild`, is never undoable (`preview_undo` reports `superseded_by_rebuild`), and merges the replay re-derives are appended after the marker as new events
 - **AND** the CLI `rebuild` command clears the same derived tables through the same operation and deletes no merge event, veto or correction
+- **AND** the replay treats two records holding the two sides of a key-bound veto as vetoed, so it never merges them automatically; after the replay each key-bound veto is written back to `veto_pairs` for the rebuilt records, and a user-confirmed owner stays `user_confirmed` on the rebuilt record that holds the owner's identity keys
+- **AND** findings replay in append order (`emitted_at`, then insertion order)
 - **AND** durable logs and owner ledgers (`identity_candidate_findings`, `corrections`, `merge_veto`, `veto_pairs`, `entity_kind_assertions`, `directory_cards`, `directory_identifiers`, `sync_state`, `phone_enrichment`, `family_candidate_suggestions`) remain intact

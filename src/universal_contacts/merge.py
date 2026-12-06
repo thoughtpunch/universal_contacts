@@ -678,6 +678,14 @@ def reject_merge(
         f"rejected merge candidate {candidate_id}",
         now,
     )
+    # Bound to each side's identity keys too, so the rejection outlives a projection rebuild.
+    storage.record_key_veto(
+        conn,
+        candidate["a_canonical_id"],
+        candidate["b_canonical_id"],
+        f"rejected merge candidate {candidate_id}",
+        now,
+    )
     storage.update_candidate_status(conn, candidate_id, "rejected")
 
 

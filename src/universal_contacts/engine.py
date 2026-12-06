@@ -603,7 +603,9 @@ class PeopleEngine(BaseEngine):
         are not changed; this only changes timing and replayability.
         """
         now_str = (now or self._get_now_dt()).isoformat()
+        confirmed_owner: tuple[str | None, set[str]] | None = None
         if reset:
+            confirmed_owner = self._confirmed_owner_binding()
             self._append_owner_projection_seed(now_str)
             self.flush_identity_projection(now_str)
 
@@ -612,6 +614,8 @@ class PeopleEngine(BaseEngine):
             now=now_str,
             include_projected=reset,
         )
+        if reset:
+            self._rebind_owner_decisions(confirmed_owner, now_str)
         # Stamp the entity-kind facet (classifier + durable owner assertions) on the freshly
         # projected persons. Runs on every beat — including a reset rebuild — so an owner
         # person↔service reclassification survives recompute (pre-launch-daily-report-trust).
@@ -641,6 +645,49 @@ class PeopleEngine(BaseEngine):
             storage.reset_identity_projection(
                 conn, now=now or self._get_now(), fts_available=self._fts_available
             )
+
+    def _confirmed_owner_binding(self) -> tuple[str | None, set[str]] | None:
+        """The confirmed owner's ``(confirmed_at, identity keys)`` before a rebuild, if any."""
+        conn = self._conn_or_raise()
+        confirmation = storage.get_owner_confirmation(conn)
+        if confirmation is None:
+            return None
+        owner_id, confirmed_at = confirmation
+        return confirmed_at, set(storage.veto_keys(conn, owner_id))
+
+    def _rebind_owner_decisions(
+        self, confirmed_owner: tuple[str | None, set[str]] | None, now: str
+    ) -> None:
+        """Put the owner's decisions back on the records a rebuild re-created (owner facts win).
+
+        The replay minted new canonical IDs. Distinct-person decisions were bound to identity
+        keys and already held during the replay; here they get their canonical veto rows back.
+        A confirmed owner stays confirmed on the rebuilt record that holds the owner's keys.
+        """
+        conn = self._conn_or_raise()
+        with conn:
+            vetoes = storage.rebind_key_vetoes(conn, now)
+            owner_rebound = False
+            if confirmed_owner is not None:
+                confirmed_at, keys = confirmed_owner
+                new_owner = storage.get_owner_id(conn)
+                if new_owner is not None and keys & set(storage.veto_keys(conn, new_owner)):
+                    storage.set_owner(
+                        conn, new_owner, source="user_confirmed", confirmed_at=confirmed_at
+                    )
+                    owner_rebound = True
+        log = logger.warning if vetoes["same_person"] or (
+            confirmed_owner is not None and not owner_rebound
+        ) else logger.info
+        log(
+            "owner_decisions_rebound_after_rebuild",
+            extra={
+                "vetoes_bound": vetoes["bound"],
+                "vetoes_without_holder": vetoes["unbound"],
+                "vetoes_on_one_record": vetoes["same_person"],
+                "confirmed_owner_rebound": owner_rebound if confirmed_owner is not None else None,
+            },
+        )
 
     def _project_identity_candidates(
         self,
