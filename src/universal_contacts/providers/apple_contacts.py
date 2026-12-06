@@ -20,7 +20,11 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
-from universal_contacts.schemas.directory import DirectoryCard, DirectoryIdentifier, DirectoryRelation
+from universal_contacts.schemas.directory import (
+    DirectoryCard,
+    DirectoryIdentifier,
+    DirectoryRelation,
+)
 from universal_contacts.schemas.errors import ProviderAuthError, ProviderUnavailableError
 from universal_contacts.schemas.evidence import EvidenceType, IdentitySignal, RelationshipEvidence
 from universal_contacts.schemas.identity import IdentifierType, IdentityName, RawIdentifier

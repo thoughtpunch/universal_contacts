@@ -51,7 +51,7 @@ _LINE_TYPE_MAP: dict[int, str] = {
 }
 
 #: Trailing signature after an en/em/hyphen dash: "Thanks, - Dr. Smith" / "- Jane Doe"
-_DASH_SIGNATURE = re.compile(r"[–—-]\s*([A-Z][A-Za-z0-9.'&\- ]{1,60})\s*$")  # noqa: RUF001 — intentionally matches en/em dashes
+_DASH_SIGNATURE = re.compile(r"[–—-]\s*([A-Z][A-Za-z0-9.'&\- ]{1,60})\s*$")
 #: "Sent from John" / "Regards, Jane Doe" / "Thanks, Bob"
 _LEADIN_SIGNATURE = re.compile(
     r"^(?:Sent from|Regards,?|Best,?|Thanks,?|Cheers,?)\s+([A-Z][A-Za-z0-9.'&\- ]{1,60})\s*$"
