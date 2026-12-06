@@ -13,7 +13,7 @@ import re
 import sqlite3
 import typing
 import uuid
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
@@ -2050,6 +2050,24 @@ def upsert_name_variant(
     return row[0] if row else 1
 
 
+def open_identifier_holder(
+    conn: sqlite3.Connection, identifier_type: str, normalized_value: str
+) -> str | None:
+    """Canonical ID currently holding this identity key (email family counts as one key)."""
+    types = (
+        tuple(EMAIL_FAMILY_IDENTIFIER_TYPES)
+        if identifier_type in EMAIL_FAMILY_IDENTIFIER_TYPES
+        else (identifier_type,)
+    )
+    row = conn.execute(
+        "SELECT canonical_id FROM identifiers "
+        f"WHERE identifier_type IN ({','.join('?' * len(types))}) "
+        "AND normalized_value = ? AND valid_until IS NULL LIMIT 1",
+        (*types, normalized_value),
+    ).fetchone()
+    return str(row[0]) if row else None
+
+
 def carry_name_variants(conn: sqlite3.Connection, winner: str, loser: str) -> None:
     """Keep every name the absorbed person was known by searchable on the survivor."""
     stamp = _PEOPLE_DB.now_stamp()
@@ -2870,6 +2888,15 @@ _NAME_KEYS_CTE = """
 """
 
 
+def _fold(value: str | None) -> str | None:
+    return value.strip().casefold() if value is not None else None
+
+
+def _register_fold(conn: sqlite3.Connection) -> None:
+    """SQLite's LOWER() folds ASCII only; name matching needs full Unicode case folding."""
+    conn.create_function("uc_fold", 1, _fold, deterministic=True)
+
+
 def find_live_ids_by_name_variant(
     conn: sqlite3.Connection, text: str, *, exact: bool, limit: int
 ) -> list[str]:
@@ -2878,34 +2905,37 @@ def find_live_ids_by_name_variant(
     ``exact`` compares case-insensitively for equality; otherwise substring. Aliases follow the
     merge log to the surviving person. Ordered by how often the variant was observed.
     """
-    key = text.strip().lower()
+    key = _fold(text)
     if not key:
         return []
-    op, arg = ("=", key) if exact else ("LIKE", f"%{key}%")
+    _register_fold(conn)
+    # instr(), not LIKE: '%' and '_' in a name are literal characters, not wildcards.
+    match = "uc_fold(n.variant) = ?" if exact else "instr(uc_fold(n.variant), ?) > 0"
     rows = conn.execute(
         _NAME_KEYS_CTE
         + f"""
         SELECT n.canonical_id, MAX(n.observed_count) AS observed
         FROM names n JOIN persons p ON p.id = n.canonical_id
-        WHERE LOWER(TRIM(n.variant)) {op} ?
+        WHERE {match}
           AND {_live_person_sql()}
         GROUP BY n.canonical_id
         ORDER BY observed DESC, n.canonical_id ASC
         LIMIT ?""",
-        (arg, limit),
+        (key, limit),
     ).fetchall()
     return [str(row[0]) for row in rows]
 
 
 def find_live_ids_by_exact_name(conn: sqlite3.Connection, name: str, limit: int = 25) -> list[str]:
     """Live people whose preferred name, a name variant, or an owner alias equals ``name``."""
-    key = name.strip().lower()
+    key = _fold(name)
     if not key:
         return []
+    _register_fold(conn)
     by_name = [
         str(row[0])
         for row in conn.execute(
-            f"SELECT p.id FROM persons p WHERE LOWER(TRIM(p.preferred_name)) = ? "
+            f"SELECT p.id FROM persons p WHERE uc_fold(p.preferred_name) = ? "
             f"AND {_live_person_sql()} ORDER BY p.created_at, p.id LIMIT ?",
             (key, limit),
         )
@@ -3039,65 +3069,45 @@ def delete_fts_for_person(conn: sqlite3.Connection, canonical_id: str, fts_avail
 # ── Diagnostic queries ────────────────────────────────────────────────────────
 
 
-def find_email_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Return groups of canonical IDs that share the same normalized email value.
+def _identifier_collisions(
+    conn: sqlite3.Connection, identifier_types: Collection[str]
+) -> list[dict[str, Any]]:
+    """Live people currently holding the same normalized identifier, grouped per value.
 
-    Groups by normalized_value across all email-like identifier types so that
-    e.g. 'email' under person A and 'calendar_email' under person B with the same
-    address are correctly detected as a collision. (The UNIQUE constraint on
-    (identifier_type, normalized_value) prevents the same type+value appearing
-    under two IDs, but different types can share the same normalized_value.)
+    Only OPEN tenures count: a number someone gave up last year is not shared evidence today.
+    Built row by row (no GROUP_CONCAT), so names containing commas and people sharing a name
+    keep their own entries, aligned with their IDs.
     """
+    types = tuple(identifier_types)
     rows = conn.execute(
         f"""
-        SELECT i.normalized_value,
-               GROUP_CONCAT(DISTINCT i.canonical_id) AS canonical_ids,
-               GROUP_CONCAT(DISTINCT p.preferred_name) AS preferred_names
-        FROM identifiers i
-        JOIN persons p ON p.id = i.canonical_id
-        WHERE i.identifier_type IN ('email', 'calendar_email')
+        SELECT i.normalized_value, i.canonical_id, p.preferred_name
+        FROM identifiers i JOIN persons p ON p.id = i.canonical_id
+        WHERE i.identifier_type IN ({",".join("?" * len(types))})
+          AND i.valid_until IS NULL
           AND {_live_person_sql()}
-        GROUP BY i.normalized_value
-        HAVING COUNT(DISTINCT i.canonical_id) > 1
-        ORDER BY i.normalized_value
+        ORDER BY i.normalized_value, p.created_at, p.id
         """,
+        types,
     ).fetchall()
-    result = []
-    for r in rows:
-        ids = r[1].split(",")
-        names = r[2].split(",")
-        result.append({"value": r[0], "canonical_ids": ids, "preferred_names": names})
-    return result
+    groups: dict[str, dict[str, str]] = {}
+    for value, canonical_id, name in rows:
+        groups.setdefault(str(value), {}).setdefault(str(canonical_id), str(name or ""))
+    return [
+        {"value": value, "canonical_ids": list(members), "preferred_names": list(members.values())}
+        for value, members in groups.items()
+        if len(members) > 1
+    ]
+
+
+def find_email_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    """People sharing an email address under any email-family identifier type."""
+    return _identifier_collisions(conn, EMAIL_FAMILY_IDENTIFIER_TYPES)
 
 
 def find_phone_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-    """Return groups of canonical IDs that share the same normalized phone number.
-
-    Note: the UNIQUE(identifier_type, normalized_value) constraint prevents the
-    same phone_e164 from being stored under two canonical IDs via normal ingest.
-    This function catches any violations introduced by direct DB manipulation or
-    future schema changes that relax the constraint.
-    """
-    rows = conn.execute(
-        f"""
-        SELECT i.normalized_value,
-               GROUP_CONCAT(DISTINCT i.canonical_id) AS canonical_ids,
-               GROUP_CONCAT(DISTINCT p.preferred_name) AS preferred_names
-        FROM identifiers i
-        JOIN persons p ON p.id = i.canonical_id
-        WHERE i.identifier_type = 'phone_e164'
-          AND {_live_person_sql()}
-        GROUP BY i.normalized_value
-        HAVING COUNT(DISTINCT i.canonical_id) > 1
-        ORDER BY i.normalized_value
-        """,
-    ).fetchall()
-    result = []
-    for r in rows:
-        ids = r[1].split(",")
-        names = r[2].split(",")
-        result.append({"value": r[0], "canonical_ids": ids, "preferred_names": names})
-    return result
+    """People sharing a phone number."""
+    return _identifier_collisions(conn, ("phone_e164",))
 
 
 def find_exact_name_dupes(conn: sqlite3.Connection) -> list[dict[str, Any]]:

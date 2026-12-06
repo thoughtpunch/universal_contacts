@@ -305,6 +305,7 @@ def accept_merge(
     if storage.get_owner_id(conn) == loser_id:
         winner_id, loser_id = loser_id, winner_id
     storage.carry_person_vetoes(conn, winner_id, loser_id, now)
+    storage.carry_name_variants(conn, winner_id, loser_id)
 
     winner_contacts = storage.get_apple_contact_ids(conn, winner_id)
     loser_contacts = storage.get_apple_contact_ids(conn, loser_id)
