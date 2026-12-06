@@ -605,8 +605,7 @@ class PeopleEngine(BaseEngine):
         now_str = (now or self._get_now_dt()).isoformat()
         if reset:
             self._append_owner_projection_seed(now_str)
-            with self._conn_or_raise() as conn:
-                storage.reset_identity_projection(conn, fts_available=self._fts_available)
+            self.flush_identity_projection(now_str)
 
         projected = self._project_identity_candidates(
             finding_ids=None,
@@ -629,6 +628,19 @@ class PeopleEngine(BaseEngine):
             "identity_candidates_processed": projected,
             "person_count": storage.count_persons(conn),
         }
+
+    def flush_identity_projection(self, now: str | None = None) -> None:
+        """Clear the rebuildable identity tables; keep every ledger.
+
+        People, identifiers, name variants, review candidates and the replay cache are derived
+        and are removed. Merge history (every event, undo and snapshot), vetoes, corrections
+        and the candidate log are provenance and stay; one ``rebuild`` marker event is appended
+        to the merge log.
+        """
+        with self._conn_or_raise() as conn:
+            storage.reset_identity_projection(
+                conn, now=now or self._get_now(), fts_available=self._fts_available
+            )
 
     def _project_identity_candidates(
         self,

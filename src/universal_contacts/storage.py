@@ -1380,17 +1380,31 @@ def identity_projection_replay_stats(conn: sqlite3.Connection) -> dict[str, Any]
     }
 
 
-def reset_identity_projection(conn: sqlite3.Connection, *, fts_available: bool) -> None:
-    """Clear rebuildable identity projections while retaining the candidate log.
+def reset_identity_projection(
+    conn: sqlite3.Connection, *, now: str, fts_available: bool
+) -> None:
+    """Clear rebuildable identity projections while retaining every ledger.
 
-    ``merge_log`` is provenance: only merge events the replay re-derives are removed. Owner
-    merges, owner-accepted candidates, splits, undo events and any merge an undo refers to
-    (with their snapshots) are kept.
+    ``merge_log`` is provenance and is never deleted from: every merge, split and undo event
+    stays, with its snapshot, as do the vetoes and corrections. One ``rebuild`` marker event
+    is appended instead. Events before the marker name people as they were before the rebuild
+    (a replay mints new records), so they are history: listed, never undoable, and reported
+    as ``superseded_by_rebuild``. Merges a replay re-derives are appended after the marker.
     """
     conn.execute("DELETE FROM identity_projection_state")
     conn.execute("DELETE FROM identifiers")
     conn.execute("DELETE FROM name_variants")
-    conn.execute(DELETE_DERIVED_MERGE_EVENTS_SQL)
+    insert_merge_log_row(
+        conn,
+        REBUILD_MARKER_ID,
+        REBUILD_MARKER_ID,
+        "identity projection rebuilt; earlier events name the records as they were before",
+        now,
+        "rebuild",
+        None,
+        None,
+        source="rebuild",
+    )
     conn.execute("DELETE FROM soft_match_log")
     conn.execute("DELETE FROM merge_candidates")
     conn.execute("DELETE FROM persons")
@@ -1944,27 +1958,26 @@ def lookup_email_any_type(
 # ── Merge log ─────────────────────────────────────────────────────────────────
 
 
-#: Merge events a projection replay re-derives from the candidate log. Everything else in
-#: ``merge_log`` is owner-authored provenance and survives ``reset_identity_projection``:
-#: owner merges, candidates a person accepted, splits, undo events, and any merge an undo
-#: event points at (its snapshot is what the undo restored from).
-DELETE_DERIVED_MERGE_EVENTS_SQL = """
-    DELETE FROM merge_log
-    WHERE COALESCE(merge_type, '') NOT IN ('owner_correction', 'split', 'undo')
-      AND (
-            source = 'auto' OR source LIKE 'import:%'
-            OR (source IS NULL AND (
-                    COALESCE(merge_type, '') IN ('hard', 'name_only', 'owner_fold')
-                    OR merged_from_canonical_id = 'incoming'))
-          )
-      AND seq NOT IN (SELECT undoes_seq FROM merge_log WHERE undoes_seq IS NOT NULL)
-"""
+#: ``merged_from`` / ``merged_into`` of a ``rebuild`` marker event: it names no person.
+REBUILD_MARKER_ID = "*"
 
 #: A forward merge that still stands: not a split, not an undo row, and not undone.
 ACTIVE_MERGE_SQL = (
-    "COALESCE({m}.merge_type, '') NOT IN ('split', 'undo') "
+    "COALESCE({m}.merge_type, '') NOT IN ('split', 'undo', 'rebuild') "
     "AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = {m}.seq)"
 )
+
+
+def latest_rebuild_seq(conn: sqlite3.Connection) -> int:
+    """``seq`` of the newest ``rebuild`` marker (0 when the store was never rebuilt).
+
+    A merge event with a smaller ``seq`` was recorded against records a rebuild has since
+    re-created under new canonical IDs.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) FROM merge_log WHERE merge_type = 'rebuild'"
+    ).fetchone()
+    return int(row[0])
 
 
 def insert_merge_log_row(
@@ -2067,7 +2080,7 @@ def list_merge_events(
     if canonical_id is None:
         rows = conn.execute(
             f"SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m "
-            "WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo') "
+            "WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild') "
             "ORDER BY m.seq DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -2082,7 +2095,7 @@ def list_merge_events(
                 WHERE {ACTIVE_MERGE_SQL.format(m="m")}
             )
             SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m
-            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild')
               AND (m.merged_into_canonical_id IN lineage
                    OR m.merged_from_canonical_id IN lineage)
             ORDER BY m.seq DESC LIMIT ?""",
@@ -3149,7 +3162,7 @@ _NAME_KEYS_CTE = """
         UNION
         SELECT m.merged_into_canonical_id, a.variant FROM owner_aliases a
         JOIN merge_log m ON m.merged_from_canonical_id = a.canonical_id
-        WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+        WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild')
           AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)
     ), names AS (
         SELECT canonical_id, variant, observed_count FROM name_variants
@@ -3224,7 +3237,7 @@ def read_owner_facts(conn: sqlite3.Connection, person_id: str) -> list[dict[str,
             UNION
             SELECT m.merged_from_canonical_id FROM merge_log m
             JOIN lineage l ON m.merged_into_canonical_id = l.id
-            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild')
               AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)
         )
         SELECT correction_id, entity_canonical_id, entity_b_canonical_id, field, new_value,

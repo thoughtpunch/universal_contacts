@@ -229,14 +229,21 @@ def _reopens(
     )
 
 
-def _evaluate(conn: sqlite3.Connection, event_id: str) -> _Evaluation:
-    """Read the event and decide whether it can be undone exactly, right now."""
+def _evaluate(
+    conn: sqlite3.Connection, event_id: str, rebuild_seq: int | None = None
+) -> _Evaluation:
+    """Read the event and decide whether it can be undone exactly, right now.
+
+    ``rebuild_seq`` is :func:`storage.latest_rebuild_seq`, for a caller evaluating many events.
+    """
     event = _load_event(conn, event_id)
+    if rebuild_seq is None:
+        rebuild_seq = storage.latest_rebuild_seq(conn)
 
     def blocked(*conflicts: dict[str, Any]) -> _Evaluation:
         return _Evaluation(event, list(conflicts), None)
 
-    if (event["merge_type"] or "") in ("split", "undo"):
+    if (event["merge_type"] or "") in ("split", "undo", "rebuild"):
         return blocked(
             _conflict(
                 "not_a_merge",
@@ -252,6 +259,16 @@ def _evaluate(conn: sqlite3.Connection, event_id: str) -> _Evaluation:
                 "This merge was already undone.",
                 "Nothing to do. To merge the two again, preview the merge with the veto override.",
                 undone_by_event_id=undone_by["event_id"],
+            )
+        )
+    if int(event["seq"]) < rebuild_seq:
+        return blocked(
+            _conflict(
+                "superseded_by_rebuild",
+                "This merge was recorded before the store was rebuilt; the records it names "
+                "were re-created since.",
+                "It is kept as history. List current merges with `universal-contacts merges`; "
+                + _SPLIT_ACTION,
             )
         )
     if event["pre_merge_snapshot_json"] is None or event["snapshot_version"] != 1:
@@ -517,8 +534,9 @@ def undo_merge(
 def history_rows(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
     """One person's raw ``merge_log`` history (merges, splits, undos) plus undo status."""
     rows = storage.get_merge_history_for_canonical(conn, canonical_id)
+    rebuild_seq = storage.latest_rebuild_seq(conn)
     for row in rows:
-        row["can_undo"] = _evaluate(conn, str(row["event_id"])).plan is not None
+        row["can_undo"] = _evaluate(conn, str(row["event_id"]), rebuild_seq).plan is not None
     return rows
 
 
@@ -536,6 +554,7 @@ def list_merges(
         conn,
         [str(e[key]) for e in events for key in ("merged_into_canonical_id", "merged_from_canonical_id")],
     )
+    rebuild_seq = storage.latest_rebuild_seq(conn)
     merges: list[dict[str, Any]] = []
     for event in events:
         survivor_id = str(event["merged_into_canonical_id"])
@@ -559,7 +578,8 @@ def list_merges(
                 },
                 "identifiers_moved_count": _moved_count(event),
                 "undone_by_event_id": undone_by["event_id"] if undone_by else None,
-                "can_undo": _evaluate(conn, str(event["event_id"])).plan is not None,
+                "superseded_by_rebuild": int(event["seq"]) < rebuild_seq,
+                "can_undo": _evaluate(conn, str(event["event_id"]), rebuild_seq).plan is not None,
             }
         )
     return merges

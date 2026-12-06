@@ -13,6 +13,7 @@ from merge_undo_support import (
     conn,
     make_engine,
     merge,
+    merge_events,
     signal,
     undo,
 )
@@ -132,3 +133,100 @@ def test_store_from_before_veto_origins_marks_only_merge_carried_vetoes():
     undo(engine, event_id)
     assert not _vetoed(engine, keep, stranger)
     assert _vetoed(engine, keep, bystander) and _vetoed(engine, gone, stranger)
+
+
+# ── Finding 8: no rebuild path deletes merge provenance ──────────────────────────
+
+
+def _ledger(engine) -> dict[str, list[tuple]]:
+    """Every provenance row a rebuild must keep, exactly as stored."""
+    c = conn(engine)
+    return {
+        table: [tuple(row) for row in c.execute(f"SELECT * FROM {table} ORDER BY rowid")]
+        for table in ("merge_log", "merge_veto", "veto_pairs", "corrections")
+    }
+
+
+def _history(engine) -> tuple[str, str, str]:
+    """An owner merge, a standing automatic merge and an undone automatic merge."""
+    a = assert_one(engine, signal("Hollis Tarn", emails=("hollis@example.com",), cards=("c-h1",)))
+    b = assert_one(engine, signal("Hollis Tarne", emails=("tarne@example.com",), cards=("c-h2",)))
+    owner_event = merge(engine, a, b)["merge_event_id"]
+    c_id = add(engine, "Sundra Pell", ["sundra@example.com"])
+    add(engine, "S. Pell", [], ["+15550100166"])
+    add(engine, "Sundra Pell", ["sundra@example.com"], ["+15550100166"])  # automatic merge
+    auto_event = engine.list_merges(c_id)[0]["event_id"]
+    e = assert_one(engine, signal("Orrin Vale", emails=("orrin@example.com",), cards=("c-o1",)))
+    assert_one(engine, signal("O. Vale", phones=("+15550100177",), cards=("c-o2",)))
+    add(engine, "Orrin Vale", ["orrin@example.com"], ["+15550100177"])  # automatic merge
+    undone_event = engine.list_merges(e)[0]["event_id"]
+    undo(engine, undone_event)
+    return owner_event, auto_event, undone_event
+
+
+def _assert_ledger_kept(before: dict[str, list[tuple]], after: dict[str, list[tuple]]) -> None:
+    for table, rows in before.items():
+        assert after[table][: len(rows)] == rows, f"{table} lost or rewrote history"
+
+
+@pytest.mark.unit
+def test_projection_reset_keeps_every_merge_event_veto_and_snapshot():
+    engine = make_engine()
+    owner_event, auto_event, undone_event = _history(engine)
+    before = _ledger(engine)
+    assert before["merge_veto"], "the undo recorded a source-record veto"
+
+    engine.project_identities(reset=True)
+
+    after = _ledger(engine)
+    _assert_ledger_kept(before, after)
+    events = {m["event_id"]: m for m in engine.list_merges(limit=100)}
+    # Every merge recorded before the rebuild is still listed, marked as belonging to the
+    # store as it was before the rebuild; the replay's own merges come after the marker.
+    for event_id in (owner_event, auto_event, undone_event):
+        assert events[event_id]["superseded_by_rebuild"] is True
+        assert events[event_id]["can_undo"] is False
+        (conflict,) = engine.preview_undo(event_id)["conflicts"][:1]
+        assert conflict["code"] in ("already_undone", "superseded_by_rebuild")
+    assert engine.preview_undo(owner_event)["conflicts"][0]["code"] == "superseded_by_rebuild"
+    rederived = [m for m in events.values() if not m["superseded_by_rebuild"]]
+    assert rederived and {m["merge_type"] for m in rederived} == {"hard"}
+    added = merge_events(engine)[len(before["merge_log"]) :]
+    assert [e["merge_type"] for e in added][:1] == ["rebuild"]
+    assert [e["merge_type"] for e in added].count("rebuild") == 1
+    # A correction never points at a missing event.
+    c = conn(engine)
+    dangling = c.execute(
+        "SELECT COUNT(*) FROM corrections WHERE correction_type = 'undo_merge' AND ("
+        "old_value NOT IN (SELECT event_id FROM merge_log) "
+        "OR new_value NOT IN (SELECT event_id FROM merge_log))"
+    ).fetchone()[0]
+    assert dangling == 0
+
+
+@pytest.mark.unit
+def test_cli_rebuild_keeps_merge_events_undos_and_vetoes(tmp_path):
+    from click.testing import CliRunner
+
+    from universal_contacts import storage
+    from universal_contacts.cli import cli
+
+    db = str(tmp_path / "people.db")
+    engine = make_engine(db)
+    _history(engine)
+    before = _ledger(engine)
+    conn(engine).commit()
+
+    result = CliRunner().invoke(cli, ["rebuild", "--yes", "--db", db])
+
+    assert result.exit_code == 0, result.output
+    assert "Merge history, vetoes and corrections were kept." in result.output
+    after = _ledger(engine)
+    _assert_ledger_kept(before, after)
+    assert after["merge_veto"] == before["merge_veto"]
+    assert after["veto_pairs"] == before["veto_pairs"]
+    assert after["corrections"] == before["corrections"]
+    c = conn(engine)
+    assert storage.count_persons(c) == 0
+    assert c.execute("SELECT COUNT(*) FROM identity_projection_state").fetchone()[0] == 0
+    assert c.execute("SELECT merge_type FROM merge_log ORDER BY seq DESC").fetchone()[0] == "rebuild"

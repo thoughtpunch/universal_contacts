@@ -200,7 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_merge_log_from
 
 - `idx_merge_log_undoes_seq` enforces at the SQLite layer that no merge event can be undone twice, even under concurrent writers.
 - `merge_log` remains `TableCategory.LOG_APPEND` and strictly append-only (no `UPDATE`/`DELETE` on merge events after insert; legacy `event_id` backfill runs once during migration).
-- `reset_identity_projection` must NOT delete `merge_log` (preserving Invariant 3).
+- `reset_identity_projection` must NOT delete from `merge_log` (preserving Invariant 3); it appends a `rebuild` marker event instead.
 
 ---
 
@@ -212,13 +212,13 @@ this change keeps it through a reset (AGENTS.md invariant 3). The rebuild then h
 replayed merges with retained events. Decide before apply: keep all events, or keep only owner
 merges and undos and re-derive automatic ones.
 
-**Implemented pending the owner's answer (the conservative option):** a reset never deletes an
-owner merge, a candidate a person accepted, a split, an undo event, a merge an undo refers to,
-or their snapshots. It deletes only merge events the replay re-derives (automatic hard, name-only
-and soft merges, owner folds). A retained event names canonical IDs from before the reset; the
-replay mints new ones, so a retained event is history and `preview_undo` reports it as blocked
-(`survivor_not_live` / `absorbed_missing`). Replaying owner merges onto rebuilt records is not
-part of this change.
+**Implemented (keep all events; hardening after review):** neither a projection reset nor the CLI
+`rebuild` deletes anything from `merge_log`, `merge_veto`, `veto_pairs` or `corrections`. A reset
+appends one `rebuild` marker event. Every event before the newest marker names canonical IDs from
+before the rebuild (the replay mints new ones), so it is history: listed with
+`superseded_by_rebuild`, and `preview_undo` reports it as blocked (`superseded_by_rebuild`).
+Merges the replay re-derives are appended after the marker as new events. Replaying owner merges
+onto rebuilt records is not part of this change.
 
 ## Test plan
 1. **Unified provenance across all 4 merge paths**: Execute (a) `same_person.confirm_merge`, (b) `accept_merge`, (c) automatic hard-key merge via `assert_identities`, and (d) `_apply_owner_projection` fold; verify each soft-deletes the absorbed row (no hard delete), records `event_id`, `source`, `reason`, `confirmation_token`, `snapshot_version=1`, and a valid `MergeSnapshot`.

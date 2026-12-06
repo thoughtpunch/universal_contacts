@@ -155,8 +155,6 @@ def _resolve_canonical(conn: object, prefix: str) -> str:
     return cast(str, rows[0][0])
 
 
-import contextlib
-
 from universal_contacts.providers import REGISTRY as _PEOPLE_REGISTRY
 
 _PEOPLE_SOURCE_CHOICES = [*list(_PEOPLE_REGISTRY.keys()), "all"]
@@ -1519,9 +1517,10 @@ def rescore(db_path: str | None, as_json: bool) -> None:
 @click.option("--yes", "confirmed", is_flag=True, default=False, help="Skip confirmation prompt.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 def rebuild(confirmed: bool, db_path: str | None) -> None:
-    """Flush all person data and prepare for a clean re-sync.
+    """Flush derived person data and prepare for a clean re-sync.
 
-    Deletes all persons, identifiers, merge history, and candidates.
+    Deletes all persons, identifiers, name variants and review candidates. Merge history
+    (every merge, undo and snapshot), vetoes and corrections are kept: they are provenance.
     Run 'universal-contacts sync' after to rebuild from sources.
     """
     import universal_contacts.storage as _storage
@@ -1534,34 +1533,21 @@ def rebuild(confirmed: bool, db_path: str | None) -> None:
 
     if not confirmed:
         click.echo(
-            f"This will delete {person_count} persons and {identifier_count} identifiers "
-            f"and ALL merge history.",
+            f"This will delete {person_count} persons and {identifier_count} identifiers. "
+            f"Merge history, vetoes and corrections are kept.",
         )
         answer = click.prompt("Type 'yes' to continue", default="no")
         if answer.strip().lower() != "yes":
             click.echo("Aborted.")
             return
 
-    with conn:
-        # Delete in FK-safe order
-        for table in (
-            "merge_candidates",
-            "soft_match_log",
-            "merge_log",
-            "name_variants",
-            "merge_veto",
-            "identifiers",
-            "persons",
-        ):
-            conn.execute(f"DELETE FROM {table}")
-
-        # Clear FTS if available (table may not exist on older DBs)
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("DELETE FROM persons_fts")
-
+    engine.flush_identity_projection()
     conn.execute("VACUUM")
 
-    click.echo(f"Flushed {person_count} persons, {identifier_count} identifiers.")
+    click.echo(
+        f"Flushed {person_count} persons, {identifier_count} identifiers. "
+        "Merge history, vetoes and corrections were kept."
+    )
     click.echo("Run 'universal-contacts sync' to rebuild from sources.")
 
 
