@@ -1,4 +1,10 @@
-"""Expose the contact engine over the official SDK's stdio transport."""
+"""Expose the contact engine to MCP clients (official SDK, stdio transport).
+
+Every contact operation an agent needs is here: look up, add, merge (owner-confirmed), find and
+review duplicates, split, assert owner facts, import and export. Read tools are annotated
+read-only; write tools are annotated destructive so clients can ask the user first. A person
+reference may be a canonical ID, an email, a phone number, or an exact name or alias.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +15,16 @@ from mcp.server.fastmcp import FastMCP
 from mcp.types import ToolAnnotations
 
 from universal_contacts.engine import PeopleEngine
-from universal_contacts.file_contacts import ContactFormat, import_contacts
+from universal_contacts.errors import PersonNotFoundError
+from universal_contacts.file_contacts import (
+    ContactFormat,
+    ContactRecord,
+    export_contacts,
+    import_contacts,
+    ingest_records,
+)
+from universal_contacts.same_person import confirm_merge, preview_merge
+from universal_contacts.schemas.identity import IdentifierType
 from universal_contacts.schemas.ids import CanonicalID
 
 _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
@@ -30,9 +45,10 @@ def create_server(engine: PeopleEngine) -> FastMCP:
 
     @server.tool(annotations=_READ)
     def get_person(reference: str) -> dict[str, Any]:
-        """Look up a person by canonical ID, unambiguous ID prefix, email, or phone."""
-        person = engine.find_person(reference)
-        if person is None:
+        """Look up one person by canonical ID, email, phone, or exact name or alias."""
+        try:
+            person = engine.resolve_reference(reference)
+        except PersonNotFoundError:
             return {"person": None}
         return {
             "person": person.model_dump(mode="json"),
@@ -55,6 +71,81 @@ def create_server(engine: PeopleEngine) -> FastMCP:
     def explain_match(candidate_id: str) -> dict[str, Any]:
         """Read the stored evidence and decision status for an existing merge candidate."""
         return engine.explain_match(candidate_id)
+
+    @server.tool(annotations=_READ)
+    def find_duplicates(include_similar_names: bool = False) -> list[dict[str, Any]]:
+        """Find likely duplicate people: shared email, shared phone, identical name.
+
+        ``include_similar_names`` adds a slower similar-name pass. Use propose_merge on a pair.
+        """
+        return engine.find_duplicate_groups(fuzzy=include_similar_names)
+
+    @server.tool(annotations=_READ)
+    def propose_merge(person_a: str, person_b: str) -> dict[str, Any]:
+        """Preview merging two people the user says are the same. Writes nothing.
+
+        Show the returned summary to the user. If they agree, call merge_people with the same two
+        references and the returned confirmation_token. ``blocked`` explains a refused merge.
+        """
+        return preview_merge(engine, person_a, person_b)
+
+    @server.tool(annotations=_DESTRUCTIVE)
+    def merge_people(person_a: str, person_b: str, confirmation_token: str) -> dict[str, Any]:
+        """Merge two people after the user confirmed the propose_merge preview.
+
+        Refuses if either record changed since the preview; preview again in that case.
+        """
+        return confirm_merge(engine, person_a, person_b, confirmation_token, source="mcp")
+
+    @server.tool(annotations=_DESTRUCTIVE)
+    def add_contact(
+        name: str = "",
+        emails: list[str] | None = None,
+        phones: list[str] | None = None,
+        source: str = "mcp",
+    ) -> dict[str, Any]:
+        """Add a contact. It is matched like an import: a known email or phone joins that person."""
+        record = ContactRecord(name=name, emails=emails or [], phones=phones or [])
+        result = ingest_records(
+            engine,
+            [record],
+            source=source,
+            now=engine._get_now_dt(),
+            default_phone_region=engine.default_phone_region,
+        )
+        return {"canonical_id": result["canonical_ids"][0]}
+
+    @server.tool(annotations=_DESTRUCTIVE)
+    def add_identifier(person: str, identifier_type: IdentifierType, value: str) -> dict[str, str]:
+        """Attach an identifier (email, phone_e164, whatsapp_jid, slack_uid, ...) to a person."""
+        return {
+            "correction_id": engine.add_identifier(
+                engine.require_person_id(person), identifier_type, value, "Added via MCP", "mcp"
+            )
+        }
+
+    @server.tool(annotations=_DESTRUCTIVE)
+    def remove_identifier(person: str, identifier_id: str) -> dict[str, str]:
+        """Detach one identifier row (see list_identifiers) from a person."""
+        return {
+            "correction_id": engine.remove_identifier(
+                engine.require_person_id(person), identifier_id, "Removed via MCP", "mcp"
+            )
+        }
+
+    @server.tool(annotations=_DESTRUCTIVE)
+    def rename_person(person: str, name: str) -> dict[str, str]:
+        """Set a person's preferred name. The old name stays searchable as a variant."""
+        return {
+            "correction_id": engine.correct_person(
+                engine.require_person_id(person), "preferred_name", name, "Renamed via MCP", "mcp"
+            )
+        }
+
+    @server.tool(annotations=_READ)
+    def export(format: ContactFormat = "json") -> str:
+        """Export every active person as JSON, CSV, or vCard text."""
+        return export_contacts(engine.get_all_known(), format)
 
     @server.tool(annotations=_DESTRUCTIVE)
     def merge(candidate_id: str) -> dict[str, str]:

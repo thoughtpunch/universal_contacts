@@ -905,105 +905,7 @@ def show_person(
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def dupes(fuzzy: bool, db_path: str | None, as_json: bool) -> None:
     """Surface potential duplicate person records grouped by detection facet."""
-    import difflib
-
-    import universal_contacts.storage as _storage
-
-    engine = _make_engine(db_path)
-    conn = engine._conn_or_raise()
-
-    def _member(cid: str, name: str) -> dict[str, Any]:
-        """Build a member dict with canonical_id, name, and key identifiers."""
-        idents = _storage.get_identifiers_for_canonical(conn, cid)
-        emails = [
-            {"value": i["value"], "source": i["source"]}
-            for i in idents
-            if "email" in i["identifier_type"]
-        ]
-        phones = [
-            {"value": i["value"], "source": i["source"]}
-            for i in idents
-            if i["identifier_type"] == "phone_e164"
-        ]
-        sources = sorted({i["source"] for i in idents})
-        return {
-            "canonical_id": cid,
-            "preferred_name": name,
-            "emails": emails,
-            "phones": phones,
-            "sources": sources,
-        }
-
-    groups: list[dict[str, Any]] = []
-
-    # HIGH: email collisions (same normalized email under different canonical IDs via different
-    # types)
-    for hit in _storage.find_email_collisions(conn):
-        groups.append(
-            {
-                "facet": "email_collision",
-                "confidence": "HIGH",
-                "match_value": hit["value"],
-                "members": [
-                    _member(cid, name)
-                    for cid, name in zip(hit["canonical_ids"], hit["preferred_names"], strict=False)
-                ],
-            }
-        )
-
-    # HIGH: phone collisions
-    for hit in _storage.find_phone_collisions(conn):
-        groups.append(
-            {
-                "facet": "phone_collision",
-                "confidence": "HIGH",
-                "match_value": hit["value"],
-                "members": [
-                    _member(cid, name)
-                    for cid, name in zip(hit["canonical_ids"], hit["preferred_names"], strict=False)
-                ],
-            }
-        )
-
-    # MEDIUM: exact name match (different canonical IDs, same case-folded preferred_name)
-    for hit in _storage.find_exact_name_dupes(conn):
-        members = []
-        for cid in hit["canonical_ids"]:
-            row = conn.execute("SELECT preferred_name FROM persons WHERE id = ?", (cid,)).fetchone()
-            members.append(_member(cid, row[0] if row else cid))
-        groups.append(
-            {
-                "facet": "exact_name",
-                "confidence": "MEDIUM",
-                "match_value": hit["preferred_name"],
-                "members": members,
-            }
-        )
-
-    # LOW: fuzzy name similarity (opt-in via --fuzzy)
-    if fuzzy:
-        all_persons = _storage.get_all_persons(conn)
-        names = [(r["id"], r["preferred_name"]) for r in all_persons]
-        seen: set[frozenset[str]] = set()
-        for i, (id_a, name_a) in enumerate(names):
-            for id_b, name_b in names[i + 1 :]:
-                pair = frozenset({id_a, id_b})
-                if pair in seen:
-                    continue
-                ratio = difflib.SequenceMatcher(None, name_a.lower(), name_b.lower()).ratio()
-                if ratio >= 0.85:
-                    seen.add(pair)
-                    groups.append(
-                        {
-                            "facet": "name_similarity",
-                            "confidence": "LOW",
-                            "match_value": f"{ratio:.2f} similarity",
-                            "members": [
-                                _member(id_a, name_a),
-                                _member(id_b, name_b),
-                            ],
-                        }
-                    )
+    groups = _make_engine(db_path).find_duplicate_groups(fuzzy=fuzzy)
 
     if as_json:
         click.echo(_jdump(groups))
@@ -1933,6 +1835,40 @@ def export_cmd(format: ContactFormat) -> None:
     except UniversalContactsError as exc:
         raise click.ClickException(str(exc)) from exc
     click.echo(result, nl=not result.endswith("\n"))
+
+
+@cli.command("same-person")
+@click.argument("person_a")
+@click.argument("person_b")
+@click.option("--yes", is_flag=True, help="Merge without asking (scripts).")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def same_person_cmd(person_a: str, person_b: str, yes: bool, as_json: bool) -> None:
+    """Merge two people you know are the same, after showing what will happen.
+
+    PERSON_A and PERSON_B may be a canonical ID, email, phone, or exact name or alias.
+    """
+    from universal_contacts.same_person import confirm_merge, preview_merge
+
+    engine = _make_engine()
+    try:
+        preview = preview_merge(engine, person_a, person_b)
+        if preview["blocked"]:
+            raise click.ClickException(f"Not merged: {preview['blocked']}")
+        if not as_json:
+            click.echo(preview["summary"])
+            for role in ("keep", "merge"):
+                person = preview[role]
+                click.echo(f"  {role + ':':<6} {person['preferred_name']}  [{person['canonical_id']}]")
+            for identifier in preview["identifiers_moving"]:
+                click.echo(f"    moves: {identifier}")
+        if not yes and not click.confirm("Merge them?", default=False):
+            raise click.ClickException("Not merged.")
+        result = confirm_merge(
+            engine, person_a, person_b, preview["confirmation_token"], source="cli"
+        )
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(_jdump(result) if as_json else f"Merged into {result['canonical_id']}")
 
 
 @cli.command("set-owner")

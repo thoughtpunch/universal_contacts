@@ -93,14 +93,31 @@ def import_contacts(
     default_phone_region: str,
 ) -> dict[str, object]:
     """Validate the file before writing, then ingest one signal per contact."""
-    source = source.strip()
-    if not source:
-        raise PeopleError("Import source must be nonempty.")
     try:
         records = _read_records(content, format)
     except (ValueError, csv.Error, ValidationError) as exc:
         raise PeopleError("Could not parse the contact data.") from exc
+    return ingest_records(
+        sink, records, source=source, now=now, default_phone_region=default_phone_region
+    )
 
+
+def ingest_records(
+    sink: IdentitySink,
+    records: list[ContactRecord],
+    *,
+    source: str,
+    now: datetime,
+    default_phone_region: str,
+) -> dict[str, object]:
+    """Validate every record before writing anything, then ingest one signal per contact.
+
+    The single gate for contacts entering the store (file import and single adds alike): an
+    invalid email, an unparseable phone, or a record with neither rejects the whole batch.
+    """
+    source = source.strip()
+    if not source:
+        raise PeopleError("Import source must be nonempty.")
     signals = []
     for index, record in enumerate(records, start=1):
         values: list[tuple[IdentifierType, str]] = []

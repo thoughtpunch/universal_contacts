@@ -121,8 +121,23 @@ def test_mcp_session_tools():
                 "list_identifiers",
                 "list_candidates",
                 "explain_match",
+                "find_duplicates",
+                "propose_merge",
+                "export",
             }
-            write = {"merge", "split", "veto", "assert_fact", "set_owner", "import"}
+            write = {
+                "merge",
+                "split",
+                "veto",
+                "assert_fact",
+                "set_owner",
+                "import",
+                "merge_people",
+                "add_contact",
+                "add_identifier",
+                "remove_identifier",
+                "rename_person",
+            }
             assert set(tools) == read | write
             for name, annotations in tools.items():
                 assert annotations.readOnlyHint == (name in read)
