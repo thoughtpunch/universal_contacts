@@ -23,6 +23,14 @@ class InvalidCandidateStateError(PeopleError):
     """Raised when accept_merge or reject_merge is called on a non-pending candidate."""
 
 
+class AmbiguousReferenceError(PeopleError):
+    """Raised when a name or alias matches several live people; ``details["candidates"]``."""
+
+
+class MergeConfirmationError(PeopleError):
+    """Raised when a confirmed merge no longer matches its preview (the records changed)."""
+
+
 class MergeError(PeopleError):
     """Raised when a merge_persons operation is invalid (e.g. A==B or A is already merged-away)."""
 

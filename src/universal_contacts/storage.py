@@ -2050,6 +2050,24 @@ def upsert_name_variant(
     return row[0] if row else 1
 
 
+def carry_name_variants(conn: sqlite3.Connection, winner: str, loser: str) -> None:
+    """Keep every name the absorbed person was known by searchable on the survivor."""
+    stamp = _PEOPLE_DB.now_stamp()
+    conn.execute(
+        """INSERT INTO name_variants
+               (canonical_id, variant, source, observed_count, created_at, updated_at)
+           SELECT ?, variant, source, observed_count, created_at, ? FROM name_variants
+           WHERE canonical_id = ?
+           UNION ALL
+           SELECT ?, preferred_name, 'merge', 1, ?, ? FROM persons
+           WHERE id = ? AND TRIM(COALESCE(preferred_name, '')) <> ''
+           ON CONFLICT(canonical_id, variant) DO UPDATE SET
+               observed_count = observed_count + excluded.observed_count,
+               updated_at = excluded.updated_at""",
+        (winner, stamp, loser, winner, stamp, stamp, loser),
+    )
+
+
 def get_name_variants(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
     """Return all name variants ordered by observed_count DESC."""
     rows = conn.execute(
@@ -2818,10 +2836,15 @@ def carry_person_vetoes(conn: sqlite3.Connection, winner: str, loser: str, now: 
             veto_pair(conn, winner, other, reason, now)
 
 
+#: Shortest canonical-ID prefix accepted as a reference: one full UUID block. Shorter hex strings
+#: are ordinary words ("Ada", "Abe", "Ed") and must never resolve to a random person.
+MIN_ID_PREFIX = 8
+
+
 def find_live_person_id(conn: sqlite3.Connection, prefix: str) -> str | None:
-    """Resolve a literal UUID prefix among active records."""
+    """Resolve a literal UUID prefix (at least one full block) among active records."""
     prefix = prefix.lower()
-    if not prefix or any(char not in "0123456789abcdef-" for char in prefix):
+    if len(prefix) < MIN_ID_PREFIX or any(char not in "0123456789abcdef-" for char in prefix):
         return None
     rows = conn.execute(
         "SELECT id FROM persons WHERE id LIKE ? AND COALESCE(is_active, 1) = 1 "
@@ -2829,6 +2852,66 @@ def find_live_person_id(conn: sqlite3.Connection, prefix: str) -> str | None:
         (prefix + "%",),
     ).fetchall()
     return str(rows[0][0]) if len(rows) == 1 else None
+
+
+_NAME_KEYS_CTE = """
+    WITH RECURSIVE owner_aliases(canonical_id, variant) AS (
+        SELECT entity_canonical_id, new_value FROM corrections
+        WHERE correction_type = 'owner_fact' AND field = 'alias'
+        UNION
+        SELECT m.merged_into_canonical_id, a.variant FROM owner_aliases a
+        JOIN merge_log m ON m.merged_from_canonical_id = a.canonical_id
+        WHERE m.merge_type <> 'split'
+    ), names AS (
+        SELECT canonical_id, variant, observed_count FROM name_variants
+        UNION ALL
+        SELECT canonical_id, variant, 1 FROM owner_aliases
+    )
+"""
+
+
+def find_live_ids_by_name_variant(
+    conn: sqlite3.Connection, text: str, *, exact: bool, limit: int
+) -> list[str]:
+    """Live people whose observed name variants or owner aliases match ``text``.
+
+    ``exact`` compares case-insensitively for equality; otherwise substring. Aliases follow the
+    merge log to the surviving person. Ordered by how often the variant was observed.
+    """
+    key = text.strip().lower()
+    if not key:
+        return []
+    op, arg = ("=", key) if exact else ("LIKE", f"%{key}%")
+    rows = conn.execute(
+        _NAME_KEYS_CTE
+        + f"""
+        SELECT n.canonical_id, MAX(n.observed_count) AS observed
+        FROM names n JOIN persons p ON p.id = n.canonical_id
+        WHERE LOWER(TRIM(n.variant)) {op} ?
+          AND {_live_person_sql()}
+        GROUP BY n.canonical_id
+        ORDER BY observed DESC, n.canonical_id ASC
+        LIMIT ?""",
+        (arg, limit),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def find_live_ids_by_exact_name(conn: sqlite3.Connection, name: str, limit: int = 25) -> list[str]:
+    """Live people whose preferred name, a name variant, or an owner alias equals ``name``."""
+    key = name.strip().lower()
+    if not key:
+        return []
+    by_name = [
+        str(row[0])
+        for row in conn.execute(
+            f"SELECT p.id FROM persons p WHERE LOWER(TRIM(p.preferred_name)) = ? "
+            f"AND {_live_person_sql()} ORDER BY p.created_at, p.id LIMIT ?",
+            (key, limit),
+        )
+    ]
+    by_variant = find_live_ids_by_name_variant(conn, key, exact=True, limit=limit)
+    return list(dict.fromkeys([*by_name, *by_variant]))[:limit]
 
 
 def read_owner_facts(conn: sqlite3.Connection, person_id: str) -> list[dict[str, Any]]:

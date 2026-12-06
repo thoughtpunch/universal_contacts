@@ -124,6 +124,7 @@ def merge_persons(
 
     for loser_id in losers:
         storage.carry_person_vetoes(conn, winner_id, loser_id, now)
+        storage.carry_name_variants(conn, winner_id, loser_id)
         storage.delete_fts_for_person(conn, loser_id, fts_available)
         storage.repoint_identifiers(conn, loser_id, winner_id)
         # Keep the projection replay cache truthful through the merge: stored outcomes for the

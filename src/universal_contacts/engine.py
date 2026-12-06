@@ -18,6 +18,7 @@ from universal_contacts.bootstrap.bootstrap import OwnerGroundTruthBootstrap
 from universal_contacts.bootstrap.signals import HeldOwnerSignal
 from universal_contacts.classification import classify_entity_kind
 from universal_contacts.errors import (
+    AmbiguousReferenceError,
     CandidateNotFoundError,
     IdentityProjectionVersionError,
     InvalidSplitError,
@@ -1133,13 +1134,138 @@ class PeopleEngine(BaseEngine):
         return self.get_active_person(canonical)
 
     def require_person_id(self, reference: str) -> str:
+        return str(self.resolve_reference(reference).canonical_id)
+
+    def resolve_reference(self, reference: str) -> PersonSummary:
+        """Resolve how a person or agent names someone to exactly one live person.
+
+        Tries a canonical ID (or a prefix of at least one full block), an email, or a phone first,
+        then an exact (case-insensitive) preferred name, observed name variant, or owner alias.
+        Never guesses: zero matches raises ``PersonNotFoundError``; several raise
+        ``AmbiguousReferenceError`` listing the candidates so the caller can pick one.
+        """
         person = self.find_person(reference)
-        if person is None:
+        if person is not None:
+            return person
+        conn = self._conn_or_raise()
+        ids = storage.find_live_ids_by_exact_name(conn, reference)
+        matches = self._summaries_for_ids(conn, ids)
+        forgotten = storage.get_forgotten_ids(conn)
+        matches = [m for m in matches if str(m.canonical_id.value) not in forgotten]
+        if len(matches) == 1:
+            return matches[0]
+        if not matches:
             raise PersonNotFoundError(
                 "No active person matches this reference.",
-                details={"step": "person_lookup", "user_action": "Use a full canonical ID."},
+                details={
+                    "step": "person_lookup",
+                    "user_action": "Search for the person, then use their canonical ID, email, "
+                    "or phone.",
+                },
             )
-        return str(person.canonical_id)
+        raise AmbiguousReferenceError(
+            f"{len(matches)} people match this name.",
+            details={
+                "step": "person_lookup",
+                "user_action": "Pick one of the candidates by canonical ID.",
+                "candidates": [
+                    {
+                        "canonical_id": str(m.canonical_id),
+                        "preferred_name": m.preferred_name,
+                        "identifiers": [i.value for i in m.identifiers][:5],
+                    }
+                    for m in matches
+                ],
+            },
+        )
+
+    #: Similar-name pass threshold (0-100 normalized Indel similarity, rapidfuzz ``fuzz.ratio``).
+    SIMILAR_NAME_CUTOFF = 85.0
+
+    def find_duplicate_groups(self, *, fuzzy: bool = False) -> list[dict[str, Any]]:
+        """Group live people that look like duplicates, strongest evidence first.
+
+        HIGH: a shared email or phone across two canonical people. MEDIUM: an identical
+        preferred name. LOW (``fuzzy`` only): similar names. Read-only: merging is the owner's
+        decision (see ``same_person.preview_merge``).
+        """
+        conn = self._conn_or_raise()
+
+        def member(cid: str, name: str) -> dict[str, Any]:
+            idents = storage.get_identifiers_for_canonical(conn, cid)
+            return {
+                "canonical_id": cid,
+                "preferred_name": name,
+                "emails": [
+                    {"value": i["value"], "source": i["source"]}
+                    for i in idents
+                    if "email" in i["identifier_type"]
+                ],
+                "phones": [
+                    {"value": i["value"], "source": i["source"]}
+                    for i in idents
+                    if i["identifier_type"] == "phone_e164"
+                ],
+                "sources": sorted({i["source"] for i in idents}),
+            }
+
+        groups: list[dict[str, Any]] = []
+        for facet, finder in (
+            ("email_collision", storage.find_email_collisions),
+            ("phone_collision", storage.find_phone_collisions),
+        ):
+            for hit in finder(conn):
+                groups.append(
+                    {
+                        "facet": facet,
+                        "confidence": "HIGH",
+                        "match_value": hit["value"],
+                        "members": [
+                            member(cid, name)
+                            for cid, name in zip(
+                                hit["canonical_ids"], hit["preferred_names"], strict=False
+                            )
+                        ],
+                    }
+                )
+        names = {p["id"]: p["preferred_name"] for p in storage.get_all_persons(conn)}
+        for hit in storage.find_exact_name_dupes(conn):
+            groups.append(
+                {
+                    "facet": "exact_name",
+                    "confidence": "MEDIUM",
+                    "match_value": hit["preferred_name"],
+                    "members": [member(cid, names.get(cid, cid)) for cid in hit["canonical_ids"]],
+                }
+            )
+        if fuzzy:
+            from rapidfuzz import fuzz, process
+
+            ids = list(names)
+            keys = [names[cid].lower() for cid in ids]
+            for i, key in enumerate(keys):
+                for _match, score, offset in process.extract(
+                    key,
+                    keys[i + 1 :],
+                    scorer=fuzz.ratio,
+                    score_cutoff=self.SIMILAR_NAME_CUTOFF,
+                    limit=None,
+                ):
+                    j = i + 1 + offset
+                    if keys[j] == key:
+                        continue  # identical names are already the exact_name facet
+                    groups.append(
+                        {
+                            "facet": "name_similarity",
+                            "confidence": "LOW",
+                            "match_value": f"{score / 100:.2f} similarity",
+                            "members": [
+                                member(ids[i], names[ids[i]]),
+                                member(ids[j], names[ids[j]]),
+                            ],
+                        }
+                    )
+        return groups
 
     def explain_match(self, candidate_id: str) -> dict[str, Any]:
         """Read a stored merge candidate's score, status, reasons and evidence."""
@@ -2822,6 +2948,7 @@ class PeopleEngine(BaseEngine):
             if storage.person_pair_blocked(conn, person_id_a, person_id_b):
                 raise MergeError("An owner veto prohibits this merge.")
             storage.carry_person_vetoes(conn, person_id_a, person_id_b, now)
+            storage.carry_name_variants(conn, person_id_a, person_id_b)
             # Transfer all of B's identifiers to A (conflicts ignored — UNIQUE constraint)
             conn.execute(
                 "UPDATE OR IGNORE identifiers SET canonical_id = ? WHERE canonical_id = ?",
@@ -2854,6 +2981,13 @@ class PeopleEngine(BaseEngine):
                 "owner_correction",
                 1.0,
                 storage.get_apple_contact_ids(conn, person_id_a),
+            )
+            # The owner just answered this pair's own review question through another door;
+            # record it as merged before the soft delete retires B's other open questions.
+            conn.execute(
+                "UPDATE merge_candidates SET status = 'merged' WHERE canonical_pair_key = ? "
+                "AND status IN ('pending', 'asked')",
+                (storage.canonical_pair_key(person_id_a, person_id_b),),
             )
             # Soft-delete B
             storage.soft_delete_person(conn, person_id_b, person_id_a, now)
@@ -3301,30 +3435,8 @@ class PeopleEngine(BaseEngine):
         known = {str(summary.canonical_id.value) for summary in results}
         if len(results) >= limit:
             return results
-        rows = conn.execute(
-            """WITH RECURSIVE owner_aliases(canonical_id, variant) AS (
-                   SELECT entity_canonical_id, new_value FROM corrections
-                   WHERE correction_type = 'owner_fact' AND field = 'alias'
-                     AND LOWER(new_value) LIKE ?
-                   UNION
-                   SELECT m.merged_into_canonical_id, a.variant FROM owner_aliases a
-                   JOIN merge_log m ON m.merged_from_canonical_id = a.canonical_id
-                   WHERE m.merge_type <> 'split'
-               ), names AS (
-                   SELECT canonical_id, variant, observed_count FROM name_variants
-                   UNION ALL
-                   SELECT canonical_id, variant, 1 FROM owner_aliases
-               )
-               SELECT n.canonical_id, MAX(n.observed_count) AS observed
-               FROM names n JOIN persons p ON p.id = n.canonical_id
-               WHERE LOWER(n.variant) LIKE ?
-                 AND COALESCE(p.is_active, 1) = 1 AND p.forgotten_at IS NULL
-               GROUP BY n.canonical_id
-               ORDER BY observed DESC, n.canonical_id ASC
-               LIMIT ?""",
-            (f"%{text}%", f"%{text}%", limit),
-        ).fetchall()
-        extra = [str(row[0]) for row in rows if str(row[0]) not in known]
+        rows = storage.find_live_ids_by_name_variant(conn, text, exact=False, limit=limit)
+        extra = [cid for cid in rows if cid not in known]
         if not extra:
             return results
         return [*results, *self._summaries_for_ids(conn, extra)][:limit]
