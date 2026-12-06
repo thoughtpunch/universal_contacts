@@ -346,12 +346,12 @@ def test_coverage_text_and_backplane_residuals(tmp_path: Path) -> None:
     text = _run(["--db", db, "coverage"])
     assert text.exit_code == 0, text.output
     out = text.output
-    assert "identity coverage / cobertura de identidad:" in out
+    assert "identity coverage:" in out
     assert "  total:       1" in out
-    assert "named ratio / ratio con nombre:" in out
-    assert "identity review / revisión de identidad:" in out
-    assert "identity residuals / residuales de identidad:" in out
-    assert "WhatsApp group-as-speaker / grupo como remitente: None" in out
+    assert "named ratio:" in out
+    assert "identity review:" in out
+    assert "identity residuals:" in out
+    assert "group chat recorded as a speaker: None" in out
 
     js = _run(["--db", db, "coverage", "--json"], obj={"backplane": _CoverageBackplane()})
     assert js.exit_code == 0, js.output
@@ -370,7 +370,7 @@ def test_name_poor_text_empty_and_rows(tmp_path: Path) -> None:
     db, conn = _store(tmp_path)
     empty = _run(["--db", db, "name-poor"])
     assert empty.exit_code == 0
-    assert "No name-poor identity rows. / No hay identidades sin nombre." in empty.output
+    assert "No name-poor identity rows." in empty.output
 
     _p(conn, ID_A, "+15555550108")
     _i(conn, ID_A, "phone_e164", "+15555550108")
@@ -378,9 +378,9 @@ def test_name_poor_text_empty_and_rows(tmp_path: Path) -> None:
     conn.commit()
     result = _run(["--db", db, "name-poor"])
     assert result.exit_code == 0, result.output
-    assert "identity-label worklist rows / filas pendientes de etiqueta:" in result.output
+    assert "identity-label worklist rows:" in result.output
     assert f"[{ID_A}]" in result.output
-    assert "source/fuente=" in result.output and "types/tipos=" in result.output
+    assert "source=" in result.output and "types=" in result.output
 
 
 # ── re-enrich / renormalize / repair ────────────────────────────────────────
@@ -410,13 +410,15 @@ def test_renormalize_phones_text_reports_cross_person_conflicts(tmp_path: Path) 
     result = _run(["--db", db, "renormalize-phones"])
     assert result.exit_code == 0, result.output
     out = result.output
-    assert "phone re-normalization — dry-run (use --confirm to apply):" in out
+    assert "phone re-normalization — dry-run (use --yes to apply):" in out
+    assert "Tip: snapshot first with: sqlite3 " in out and ".backup " in out
     assert "  scanned:              2" in out
     assert "  cross-person splits:  1" in out
     assert "note: cross-person splits share one number across two canonicals" in out
 
-    applied = _run(["--db", db, "renormalize-phones", "--confirm"])
+    applied = _run(["--db", db, "renormalize-phones", "--yes"])
     assert "phone re-normalization — applied:" in applied.output
+    assert "Tip: snapshot" not in applied.output
 
 
 @pytest.mark.unit
@@ -436,7 +438,8 @@ def test_repair_title_names_text(tmp_path: Path) -> None:
     db, _ = _store(tmp_path)
     dry = _run(["--db", db, "repair-title-names"])
     assert dry.exit_code == 0, dry.output
-    assert "title-name pollution repair — dry-run (use --confirm to apply):" in dry.output
+    assert "title-name pollution repair — dry-run (use --yes to apply):" in dry.output
+    assert "Tip: snapshot first with: sqlite3 " in dry.output
     assert "  title variants found:       0" in dry.output
     assert "  merge candidates rejected:  0" in dry.output
     applied = _run(["--db", db, "repair-title-names", "--confirm"])
@@ -511,18 +514,18 @@ def test_review_queue_sphere_only_with_and_without_backplane(tmp_path: Path) -> 
     assert "Sphere review needs the relationship graph." in missing.output
     assert "No items pending review." in missing.output
 
-    text = _run(["review", "--db", db, "--type", "sphere"], obj={"backplane": _SphereBackplane()})
+    text = _run(["review-queue", "--db", db, "--type", "sphere"], obj={"backplane": _SphereBackplane()})
     assert text.exit_code == 0, text.output
     assert "Merge candidates" not in text.output
     assert "Sphere-uncertain edges (1):" in text.output
     assert "Edge With Calloway" in text.output
     assert "0.42   mixed work/family signal" in text.output
 
-    both = _run(["review", "--db", db], obj={"backplane": _SphereBackplane()})
+    both = _run(["review-queue", "--db", db], obj={"backplane": _SphereBackplane()})
     assert "Merge candidates (1):" in both.output
     assert "Sphere-uncertain edges (1):" in both.output
     # 'all' without a backplane stays quiet about the sphere queue
-    quiet = _run(["review", "--db", db])
+    quiet = _run(["review-queue", "--db", db])
     assert "Sphere review needs" not in quiet.output
 
 

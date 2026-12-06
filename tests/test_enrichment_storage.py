@@ -341,7 +341,7 @@ def test_coverage_cli_reads_live_db(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_coverage_cli_text_is_bilingual(tmp_path: Path) -> None:
+def test_coverage_cli_text_is_plain_english(tmp_path: Path) -> None:
     db_path = tmp_path / "people.db"
     engine = PeopleEngine(db_path=str(db_path), now=NOW)
     engine.initialize()
@@ -350,9 +350,10 @@ def test_coverage_cli_text_is_bilingual(tmp_path: Path) -> None:
     result = CliRunner().invoke(cli, ["--db", str(db_path), "coverage"])
 
     assert result.exit_code == 0, result.output
-    assert "identity coverage / cobertura de identidad" in result.output
-    assert "name-poor / sin nombre" in result.output
-    assert "named ratio / ratio con nombre" in result.output
-    assert "identity review / revisión de identidad" in result.output
-    assert "pending merge candidates / fusiones pendientes" in result.output
-    assert "identity residuals / residuales de identidad" in result.output
+    assert "identity coverage:" in result.output
+    assert "name-poor " in result.output
+    assert "named ratio:" in result.output
+    assert "identity review:" in result.output
+    assert "pending merge candidates:" in result.output
+    assert "identity residuals:" in result.output
+    assert " / " not in result.output  # one language

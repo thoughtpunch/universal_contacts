@@ -233,36 +233,41 @@ def test_mcp_propose_then_merge_people_and_the_other_new_tools():
             dupes = (await call("find_duplicates", include_similar_names=True))["result"]
             assert any(g["facet"] == "name_similarity" for g in dupes)
 
-            preview = await call("propose_merge", person_a="Dav Orlen", person_b="Davin Orlen")
+            preview = await call(
+                "propose_merge", reference_a="Dav Orlen", reference_b="Davin Orlen"
+            )
             assert "into 'Dav Orlen'" in preview["summary"]
             assert "changed since the preview" in await fails(
                 "merge_people",
-                person_a="Dav Orlen",
-                person_b="Davin Orlen",
+                reference_a="Dav Orlen",
+                reference_b="Davin Orlen",
                 confirmation_token="wrong",
             )
             merged = await call(
                 "merge_people",
-                person_a="Dav Orlen",
-                person_b="Davin Orlen",
+                reference_a="Dav Orlen",
+                reference_b="Davin Orlen",
                 confirmation_token=preview["confirmation_token"],
             )
             assert merged["canonical_id"] == dan["canonical_id"]
             person = (await call("get_person", reference="davin@example.org"))["person"]
             assert person["canonical_id"]["value"] == dan["canonical_id"]
-            assert (await call("get_person", reference="Nobody"))["person"] is None
+            missing = await fails("get_person", reference="Nobody")
+            assert '"code": "PERSON_NOT_FOUND_ERROR"' in missing
 
             added = await call(
                 "add_identifier",
-                person="Dav Orlen",
+                reference="Dav Orlen",
                 identifier_type="phone_e164",
                 value="+15550100777",
             )
             assert added["correction_id"]
             rows = (await call("list_identifiers", reference="Dav Orlen"))["result"]
             phone = next(r for r in rows if r["identifier_type"] == "phone_e164")
-            await call("remove_identifier", person="Dav Orlen", identifier_id=str(phone["id"]))
-            await call("rename_person", person="Dav Orlen", name="Davin Orlen")
+            await call(
+                "remove_identifier", reference="Dav Orlen", identifier_row_id=phone["row_id"]
+            )
+            await call("rename_person", reference="Dav Orlen", name="Davin Orlen")
             exported = json.loads((await call("export", format="json"))["result"])
             assert exported == [
                 {
