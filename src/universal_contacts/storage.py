@@ -17,7 +17,12 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
-from universal_contacts.normalization import current_key, is_usable_key, normalize_email
+from universal_contacts.normalization import (
+    current_key,
+    is_usable_key,
+    normalize,
+    normalize_email,
+)
 from universal_contacts.schemas.db import BaseDB, TableCategory
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.evidence import IdentitySignal
@@ -29,6 +34,7 @@ from universal_contacts.schemas.name_inference import (
     name_candidate_fingerprint,
 )
 from universal_contacts.schemas.phone import normalize_phone_e164
+from universal_contacts.schemas.timestamps import iso_utc
 
 logger = logging.getLogger("universal_contacts.storage")
 
@@ -1161,7 +1167,11 @@ def list_identity_candidate_findings(
 # Resolver/projection logic version (identity-projection-replay-contract). Bump this ONLY when a
 # resolver/projection change can alter the canonical outcome for an unchanged input signal —
 # a version mismatch is the single automatic reprocess trigger for already-projected findings.
-IDENTITY_PROJECTION_VERSION = 1
+#
+# 2: ambiguous hard matches no longer merge, malformed values are not keys, the email family
+#    shares one normalizer, and a sliced value's digest is bound to the as-of tenure (the
+#    date-only form let two same-day observations either side of a transfer share an outcome).
+IDENTITY_PROJECTION_VERSION = 2
 
 
 def identity_signal_input_digest(
@@ -1175,23 +1185,26 @@ def identity_signal_input_digest(
     semantic content at a later time MUST digest identically or the replay cache never hits.
 
     Time-sliced exception: for a value whose ownership has provably changed hands
-    (``value_has_sliced_ownership``), the observation's DAY became output-determining — the
-    same address observed in June and in August resolves to different people, so those two
-    observations must never share a digest (the June outcome would replay for the August
-    signal). Un-sliced values keep the stamp-free digest, so ordinary re-sync replay is
-    untouched. ``conn=None`` (no store in scope) keeps the stamp-free form.
+    (``value_has_sliced_ownership``), WHEN it was observed became output-determining — the
+    same address resolves to different people either side of the transfer, even within one
+    day. The digest is therefore bound to the tenure the observation falls in (that
+    interval's bounds, or none), so two observations share an outcome only when the same
+    holder answers for both. The value is probed under its lookup key (``normalize``), so an
+    alias spelling of a transferred mailbox is caught too. Un-sliced values keep the
+    stamp-free digest, so ordinary re-sync replay is untouched. ``conn=None`` (no store in
+    scope) keeps the stamp-free form.
     """
     from universal_contacts.schemas.work_ledger import compute_semantic_input_digest
 
     payload = signal.model_dump(mode="json")
     payload.pop("observed_at", None)
-    for identifier in payload.get("identifiers", []):
-        observed = identifier.pop("observed_at", None)
-        if conn is not None and observed:
-            raw = str(identifier.get("value", "")).strip().lower()
-            id_type = str(identifier.get("identifier_type", ""))
-            if raw and value_has_sliced_ownership(conn, id_type, raw):
-                identifier["observed_day"] = str(observed)[:10]
+    for raw, identifier in zip(signal.identifiers, payload["identifiers"], strict=True):
+        identifier.pop("observed_at")
+        if conn is None:
+            continue
+        id_type, key = raw.identifier_type.value, normalize(raw)
+        if value_has_sliced_ownership(conn, id_type, key):
+            identifier["tenure"] = tenure_at(conn, id_type, key, iso_utc(raw.observed_at))
     return compute_semantic_input_digest(payload)
 
 
@@ -1884,6 +1897,28 @@ def lookup_identifier(
         (identifier_type, normalized_value, as_of, as_of),
     ).fetchone()
     return row[0] if row else None
+
+
+def tenure_at(
+    conn: sqlite3.Connection, identifier_type: str, normalized_value: str, as_of: str
+) -> list[list[str | None]]:
+    """Bounds ``[valid_from, valid_until]`` of every ownership interval containing ``as_of``.
+
+    Empty when nobody held the value at that instant. Email-family types collapse like the
+    lookup seam. This is the identity of "which tenure an observation falls in".
+    """
+    types = (
+        EMAIL_FAMILY_IDENTIFIER_TYPES
+        if identifier_type in EMAIL_FAMILY_IDENTIFIER_TYPES
+        else (identifier_type,)
+    )
+    rows = conn.execute(
+        "SELECT DISTINCT valid_from, valid_until FROM identifiers "
+        f"WHERE identifier_type IN ({_marks(len(types))}) AND normalized_value = ? "
+        f"AND {_AS_OF_PREDICATE} ORDER BY valid_from, valid_until",
+        (*types, normalized_value, as_of, as_of),
+    ).fetchall()
+    return [[row[0], row[1]] for row in rows]
 
 
 def lookup_opaque_name_stubs(conn: sqlite3.Connection, raw_value: str) -> list[str]:
