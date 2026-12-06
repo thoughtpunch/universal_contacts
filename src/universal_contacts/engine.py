@@ -1712,11 +1712,14 @@ class PeopleEngine(BaseEngine):
         *,
         source: str = "owner",
         confirmation_token: str | None = None,
+        precondition: Callable[[], None] | None = None,
     ) -> CanonicalID:
         """Accept a pending merge candidate, execute the merge, and return the winner.
 
         ``source`` (``cli``, ``mcp``, …) and the confirmation token, if the caller previewed
-        the merge, are recorded on the merge event.
+        the merge, are recorded on the merge event. ``precondition`` runs under the write
+        lock before anything is read or written (a caller re-validates its token there); if
+        it raises, nothing is merged.
 
         Raises:
             CandidateNotFoundError: candidate_id does not exist.
@@ -1727,6 +1730,8 @@ class PeopleEngine(BaseEngine):
         now = self._get_now()
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if precondition is not None:
+                precondition()
             winner_id = merge_ops.accept_merge(
                 conn,
                 candidate_id,

@@ -21,9 +21,9 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from datetime import UTC, datetime
 from typing import Any
 
+from universal_contacts import merge as merge_ops
 from universal_contacts import storage
 from universal_contacts.engine import PeopleEngine
 from universal_contacts.errors import MergeConfirmationError, MergeError
@@ -70,25 +70,13 @@ def _merge_state(
     }
 
 
-def _created(value: object) -> datetime:
-    stamp = datetime.fromisoformat(str(value))
-    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
-
-
 def _survivor_first(
     engine: PeopleEngine, a: PersonSummary, b: PersonSummary
 ) -> tuple[PersonSummary, PersonSummary]:
-    conn = engine._conn_or_raise()
-    owner = storage.get_owner_id(conn)
+    # The same rule the merge itself applies (owner, else the older record).
     a_id, b_id = str(a.canonical_id), str(b.canonical_id)
-    if owner in (a_id, b_id):
-        return (a, b) if owner == a_id else (b, a)
-    # Oldest record survives. Timestamps are compared as instants, not as text.
-    rows = conn.execute(
-        "SELECT id, created_at, rowid FROM persons WHERE id IN (?, ?)", (a_id, b_id)
-    ).fetchall()
-    oldest = min(rows, key=lambda row: (_created(row[1]), row[2]))
-    return (a, b) if str(oldest[0]) == a_id else (b, a)
+    survivor_id, _absorbed_id = merge_ops.pick_survivor(engine._conn_or_raise(), a_id, b_id)
+    return (a, b) if survivor_id == a_id else (b, a)
 
 
 def _token(keep: dict[str, Any], merge: dict[str, Any], state: dict[str, Any]) -> str:
@@ -211,3 +199,35 @@ def confirm_merge(
         "correction_id": correction_id,
         "merge_event_id": merge_event_id,
     }
+
+
+def confirm_candidate_merge(
+    engine: PeopleEngine, candidate_id: str, confirmation_token: str, *, source: str
+) -> str:
+    """Accept a review candidate previewed with ``confirmation_token``; return the survivor.
+
+    The token is the one :func:`preview_merge` gave for the candidate's two people. It is
+    checked up front and again under the merge's write lock, against a preview recomputed
+    there, so a change that lands between the check and the lock (a rename, a new identifier
+    from another connection) refuses the merge instead of slipping through.
+    """
+
+    def check() -> None:
+        candidate = engine.explain_match(candidate_id)
+        preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
+        expected = preview["confirmation_token"]
+        if expected is None or not hmac.compare_digest(str(confirmation_token), expected):
+            raise MergeConfirmationError(
+                "This candidate changed since the preview, or the token is wrong. "
+                "Nothing was merged.",
+                details={"step": "merge", "user_action": "Call explain_match again."},
+            )
+
+    check()
+    winner = engine.accept_merge(
+        candidate_id,
+        source=source,
+        confirmation_token=str(confirmation_token),
+        precondition=check,
+    )
+    return str(winner)

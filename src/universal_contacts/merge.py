@@ -12,6 +12,7 @@ import logging
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -145,6 +146,28 @@ def _require_person(conn: sqlite3.Connection, canonical_id: str, *, live: bool) 
             },
         )
     return person
+
+
+def _instant(value: object) -> datetime:
+    stamp = datetime.fromisoformat(str(value))
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def pick_survivor(conn: sqlite3.Connection, a_id: str, b_id: str) -> tuple[str, str]:
+    """``(survivor, absorbed)`` for a merge a person confirms: the owner, else the older record.
+
+    The one rule for both the preview a person is shown and the merge that follows it, so the
+    record the preview names as kept is the record that is kept. Creation times are compared
+    as instants, not as text; a tie goes to the row stored first.
+    """
+    owner = storage.get_owner_id(conn)
+    if owner in (a_id, b_id):
+        return (a_id, b_id) if owner == a_id else (b_id, a_id)
+    rows = conn.execute(
+        "SELECT id, created_at, rowid FROM persons WHERE id IN (?, ?)", (a_id, b_id)
+    ).fetchall()
+    oldest = min(rows, key=lambda row: (_instant(row[1]), row[2]))
+    return (a_id, b_id) if str(oldest[0]) == a_id else (b_id, a_id)
 
 
 def execute_merge(
@@ -597,13 +620,7 @@ def accept_merge(
     if storage.person_pair_blocked(conn, a_canonical_id, b_canonical_id):
         raise InvalidCandidateStateError("An owner veto prohibits this merge.")
 
-    rows = conn.execute(
-        "SELECT id, created_at FROM persons WHERE id IN (?, ?) ORDER BY created_at ASC, rowid ASC",
-        (a_canonical_id, b_canonical_id),
-    ).fetchall()
-    winner_id, loser_id = str(rows[0][0]), str(rows[1][0])
-    if storage.get_owner_id(conn) == loser_id:
-        winner_id, loser_id = loser_id, winner_id
+    winner_id, loser_id = pick_survivor(conn, str(a_canonical_id), str(b_canonical_id))
     execute_merge(
         conn,
         survivor_id=winner_id,

@@ -473,3 +473,83 @@ def test_undo_preview_reads_one_consistent_state():
     assert c.in_transaction  # the caller's transaction is left alone
     c.rollback()
     assert inside == outside
+
+
+# ── Finding 14: the candidate-merge token is verified under the write lock ───────
+
+
+def _mcp_merge(engine, candidate_id: str, token: str):
+    import asyncio
+
+    from mcp.shared.memory import create_connected_server_and_client_session
+
+    from universal_contacts.mcp_server import create_server
+
+    async def run():
+        server = create_server(engine)
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            return await session.call_tool(
+                "merge", {"candidate_id": candidate_id, "confirmation_token": token}
+            )
+
+    return asyncio.run(run())
+
+
+def _candidate_pair(engine) -> tuple[str, str, str]:
+    a = add(engine, "Ysolde Marrow", ["ysolde@example.com"])
+    b = add(engine, "Ysolde Marow", ["ysa@example.com"])
+    (candidate,) = engine.get_pending_candidates()
+    return a, b, str(candidate["id"])
+
+
+@pytest.mark.unit
+def test_mcp_candidate_merge_rechecks_its_token_under_the_write_lock(tmp_path):
+    from universal_contacts.same_person import preview_merge
+
+    db = str(tmp_path / "people.db")
+    engine = make_engine(db)
+    a, b, candidate_id = _candidate_pair(engine)
+    token = preview_merge(engine, a, b)["confirmation_token"]
+    other = make_engine(db)  # a second connection: another process using the same store
+    c = conn(engine)
+    raced: list[str] = []
+
+    def race(statement: str) -> None:
+        # The MCP tool has checked the token and is about to take its write lock.
+        if statement == "BEGIN IMMEDIATE" and not raced:
+            raced.append(statement)
+            other.set_preferred_name(b, "Somebody Else Entirely")
+
+    c.set_trace_callback(race)
+    result = _mcp_merge(engine, candidate_id, token)
+    c.set_trace_callback(None)
+
+    assert raced, "the race was never staged"
+    assert result.isError and "MergeConfirmationError" in result.content[0].text
+    assert storage.is_live_person(c, a) and storage.is_live_person(c, b)
+    assert engine.explain_match(candidate_id)["status"] == "pending"
+    assert merge_events(engine) == []
+    # With a fresh preview of the renamed record the same candidate merges.
+    fresh = preview_merge(engine, a, b)["confirmation_token"]
+    assert not _mcp_merge(engine, candidate_id, fresh).isError
+
+
+@pytest.mark.unit
+def test_candidate_merge_keeps_the_survivor_the_preview_named():
+    from universal_contacts.same_person import preview_merge
+
+    engine = make_engine()
+    a, b, candidate_id = _candidate_pair(engine)
+    c = conn(engine)
+    with c:
+        # ``b`` is the older record as an instant, though its timestamp sorts later as text.
+        c.execute("UPDATE persons SET created_at = '2026-01-15T12:00:00+00:00' WHERE id = ?", (a,))
+        c.execute("UPDATE persons SET created_at = '2026-01-15T13:30:00+02:00' WHERE id = ?", (b,))
+    preview = preview_merge(engine, a, b)
+    assert preview["keep"]["canonical_id"] == b
+
+    result = _mcp_merge(engine, candidate_id, preview["confirmation_token"])
+
+    assert not result.isError, result.content
+    assert result.structuredContent["canonical_id"] == b
+    assert storage.is_live_person(c, b) and not storage.is_live_person(c, a)
