@@ -13,6 +13,7 @@ The store SHALL record every merge, split, and merge undo in `merge_log` with en
 - **WHEN** a merge candidate is rejected, a person is split, a merge is undone, or a shared hard identifier is quarantined
 - **THEN** `merge_veto` stores source-item barriers (`seq`, `a_source_item_id`, `b_source_item_id`, `vetoed_at`, `reason`, `created_at`, `updated_at`, `UNIQUE(a_source_item_id, b_source_item_id)`)
 - **AND** `veto_pairs` stores canonical-level barriers (`a_canonical_id`, `b_canonical_id`, `vetoed_at`, `reason`, `created_at`, `updated_at`, `PRIMARY KEY (a_canonical_id, b_canonical_id)`)
+- **AND** `veto_pairs.origin` (nullable, added by an additive migration) is `merge` for a veto that stands on a person only because a merge carried it over from a record they absorbed, and `NULL` for a veto asserted on the pair itself; undoing a merge removes only a `merge` veto that no other standing merge into the same person still supports
 
 ### Requirement: Durable candidate findings and projection replay state
 The store SHALL persist raw asserted signals in `identity_candidate_findings`, track projection replay outcomes in `identity_projection_state`, and keep owner-authored merge provenance through a destructive projection reset.

@@ -112,7 +112,11 @@ class MergeSnapshot(_SnapshotModel):
     absorbed_name_variants: list[SnapshotNameVariant]
     carried_name_variant_deltas: list[SnapshotNameVariantDelta]
     moved_identifiers: list[SnapshotIdentifier]
+    #: Vetoes the merge had to write on the survivor (they did not stand there before).
     carried_vetoes: list[SnapshotVeto]
+    #: Every person the absorbed record was vetoed against. The survivor's veto against each
+    #: is supported by this merge while it stands; an undo withdraws only that support.
+    inherited_vetoes: list[str] = []
     absorbed_owner_fact_ids: list[str]
     affected_candidates: list[SnapshotCandidateTransition]
     survivor_pre_merge: SnapshotSurvivor
@@ -213,7 +217,9 @@ def execute_merge(
     )
 
     # ── Mutate ──
-    carried_vetoes = storage.carry_person_vetoes(conn, survivor_id, absorbed_id, now)
+    carried_vetoes, inherited_vetoes = storage.carry_person_vetoes(
+        conn, survivor_id, absorbed_id, now
+    )
     variant_deltas = storage.carry_name_variants(conn, survivor_id, absorbed_id, now)
     for row in moved:
         storage.move_identifier_row(
@@ -268,6 +274,7 @@ def execute_merge(
             SnapshotVeto(other_canonical_id=other, reason=veto_reason, vetoed_at=now)
             for other, veto_reason in carried_vetoes
         ],
+        inherited_vetoes=inherited_vetoes,
         absorbed_owner_fact_ids=owner_fact_ids,
         affected_candidates=[
             SnapshotCandidateTransition(

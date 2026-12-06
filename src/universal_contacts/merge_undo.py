@@ -170,6 +170,13 @@ def _identifier_conflicts(
     return conflicts
 
 
+def _veto_support(snapshot: MergeSnapshot) -> set[str]:
+    """Everyone the survivor is vetoed against on account of this merge."""
+    return {veto.other_canonical_id for veto in snapshot.carried_vetoes} | set(
+        snapshot.inherited_vetoes
+    )
+
+
 def _returning_card_ids(snapshot: MergeSnapshot) -> list[str]:
     return [
         ident.normalized_value
@@ -267,13 +274,19 @@ def _evaluate(conn: sqlite3.Connection, event_id: str) -> _Evaluation:
     if identifier_conflicts:
         return blocked(*identifier_conflicts)
 
-    vetoes_to_remove: list[str] = []
-    for veto in snapshot.carried_vetoes:
-        standing = storage.get_veto_pair(conn, survivor_id, veto.other_canonical_id)
-        # Only a carried veto that still reads exactly as the merge wrote it is removed; one
-        # the owner re-asserted since is the owner's own decision and stays.
-        if standing == {"reason": veto.reason, "vetoed_at": veto.vetoed_at}:
-            vetoes_to_remove.append(veto.other_canonical_id)
+    # A veto leaves the survivor only when it stands there purely because merges carried it
+    # (the owner never asserted it on the survivor) and no other standing merge into the
+    # survivor brought the same veto: this undo withdraws its own support, nothing more.
+    supported_elsewhere: set[str] = set()
+    for other_json in storage.standing_merge_snapshots_into(
+        conn, survivor_id, except_seq=int(event["seq"])
+    ):
+        supported_elsewhere |= _veto_support(MergeSnapshot.model_validate_json(other_json))
+    vetoes_to_remove = [
+        other
+        for other in sorted(_veto_support(snapshot))
+        if other not in supported_elsewhere and storage.veto_is_carried(conn, survivor_id, other)
+    ]
     reopening = [
         (transition.candidate_id, transition.previous_status)
         for transition in snapshot.affected_candidates

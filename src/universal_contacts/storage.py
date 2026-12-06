@@ -585,6 +585,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (a_canonical_id, b_canonical_id)
         )"""
     )
+    _migrate_veto_pair_origin(conn)
 
     # Migration: entity-kind facet (pre-launch-daily-report-trust). 'person' | 'organization'
     # | 'service'; org/service entities are excluded by default from person-relationship
@@ -666,6 +667,36 @@ def _migrate_merge_log_provenance(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_merge_log_from ON merge_log(merged_from_canonical_id)"
     )
+
+
+#: ``veto_pairs.origin`` for a veto that stands on a person only because a merge carried it
+#: over from someone they absorbed. ``NULL`` is a veto asserted directly on the pair.
+VETO_ORIGIN_MERGE = "merge"
+
+
+def _migrate_veto_pair_origin(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent: record who put each canonical veto there (``origin``, nullable).
+
+    An undo may take back only a veto its merge carried over, never one the owner asserted.
+    Rows written before this column are marked as carried when they still read exactly as a
+    standing merge's snapshot wrote them (the only evidence older stores kept); every other
+    existing row stays ``NULL`` — asserted — and is never removed by an undo.
+    """
+    if "origin" in {row[1] for row in conn.execute('PRAGMA table_info("veto_pairs")')}:
+        return
+    BaseDB.add_column_if_missing(conn, "veto_pairs", "origin", "TEXT")
+    rows = conn.execute(
+        "SELECT m.merged_into_canonical_id, m.pre_merge_snapshot_json FROM merge_log m "
+        f"WHERE m.pre_merge_snapshot_json IS NOT NULL AND {ACTIVE_MERGE_SQL.format(m='m')}"
+    ).fetchall()
+    for survivor_id, snapshot_json in rows:
+        for veto in json.loads(snapshot_json)["carried_vetoes"]:
+            min_id, max_id = sorted((str(survivor_id), str(veto["other_canonical_id"])))
+            conn.execute(
+                "UPDATE veto_pairs SET origin = ? WHERE a_canonical_id = ? "
+                "AND b_canonical_id = ? AND reason = ? AND vetoed_at = ?",
+                (VETO_ORIGIN_MERGE, min_id, max_id, veto["reason"], veto["vetoed_at"]),
+            )
 
 
 def _create_source_provenance_views(conn: sqlite3.Connection) -> None:
@@ -2978,15 +3009,22 @@ def veto_pair(
     b_canonical_id: str,
     reason: str,
     now: str,
+    *,
+    origin: str | None = None,
 ) -> None:
-    """Insert canonical-ordering veto into veto_pairs; mark any pending candidates as vetoed."""
+    """Insert canonical-ordering veto into veto_pairs; mark any pending candidates as vetoed.
+
+    ``origin`` stays ``None`` for a veto asserted on this pair (it replaces a carried one and
+    is never removed by an undo); a merge passes :data:`VETO_ORIGIN_MERGE` for a veto it
+    carries over from the absorbed person.
+    """
     min_id, max_id = sorted((a_canonical_id, b_canonical_id))
     stamp = now  # the operation's injected time, never the wall clock
     conn.execute(
         "INSERT OR REPLACE INTO veto_pairs"
-        " (a_canonical_id, b_canonical_id, vetoed_at, reason, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (min_id, max_id, now, reason, stamp, stamp),
+        " (a_canonical_id, b_canonical_id, vetoed_at, reason, created_at, updated_at, origin)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (min_id, max_id, now, reason, stamp, stamp, origin),
     )
     conn.execute(
         """UPDATE merge_candidates
@@ -3020,8 +3058,12 @@ def person_pair_blocked(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
 def record_person_veto(
     conn: sqlite3.Connection, a_id: str, b_id: str, reason: str, now: str
 ) -> None:
-    """Protect a distinct-person assertion across canonical and source-record lookups."""
-    if not is_pair_vetoed(conn, a_id, b_id):
+    """Protect a distinct-person assertion across canonical and source-record lookups.
+
+    A veto that stands on the pair only because a merge carried it over becomes the owner's
+    own here, so undoing that merge no longer removes it.
+    """
+    if get_veto_pair(conn, a_id, b_id) is None or veto_is_carried(conn, a_id, b_id):
         veto_pair(conn, a_id, b_id, reason, now)
     for a_contact in get_apple_contact_ids(conn, a_id):
         for b_contact in get_apple_contact_ids(conn, b_id):
@@ -3031,10 +3073,13 @@ def record_person_veto(
 
 def carry_person_vetoes(
     conn: sqlite3.Connection, winner: str, loser: str, now: str
-) -> list[tuple[str, str]]:
+) -> tuple[list[tuple[str, str]], list[str]]:
     """Keep existing veto history and extend the loser’s exclusions to its survivor.
 
-    Returns the ``(other_canonical_id, reason)`` vetoes newly placed on the survivor.
+    Returns the ``(other_canonical_id, reason)`` vetoes newly placed on the survivor, and
+    every ``other_canonical_id`` the loser was vetoed against: the survivor's veto against
+    each of those is supported by this merge for as long as the merge stands, whether or not
+    the row had to be written.
     """
     rows = conn.execute(
         "SELECT CASE WHEN a_canonical_id = ? THEN b_canonical_id ELSE a_canonical_id END, "
@@ -3043,11 +3088,15 @@ def carry_person_vetoes(
         (loser, loser, loser),
     ).fetchall()
     carried: list[tuple[str, str]] = []
+    inherited: list[str] = []
     for other, reason in rows:
-        if other != winner and not is_pair_vetoed(conn, winner, other):
-            veto_pair(conn, winner, other, reason, now)
+        if other == winner:
+            continue
+        inherited.append(str(other))
+        if get_veto_pair(conn, winner, other) is None:
+            veto_pair(conn, winner, other, reason, now, origin=VETO_ORIGIN_MERGE)
             carried.append((str(other), str(reason)))
-    return carried
+    return carried, inherited
 
 
 def pair_veto_reasons(conn: sqlite3.Connection, a_id: str, b_id: str) -> list[str]:
@@ -5610,6 +5659,30 @@ def get_veto_pair(conn: sqlite3.Connection, a_id: str, b_id: str) -> dict[str, s
         (min_id, max_id),
     ).fetchone()
     return {"reason": str(row[0]), "vetoed_at": str(row[1])} if row is not None else None
+
+
+def veto_is_carried(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
+    """True when the pair's veto stands only because a merge carried it (never asserted)."""
+    min_id, max_id = sorted((a_id, b_id))
+    row = conn.execute(
+        "SELECT origin FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?",
+        (min_id, max_id),
+    ).fetchone()
+    return row is not None and row[0] == VETO_ORIGIN_MERGE
+
+
+def standing_merge_snapshots_into(
+    conn: sqlite3.Connection, survivor_id: str, *, except_seq: int
+) -> list[str]:
+    """Snapshots of the other merges into this person that still stand (not undone)."""
+    rows = conn.execute(
+        "SELECT m.pre_merge_snapshot_json FROM merge_log m "
+        "WHERE m.merged_into_canonical_id = ? AND m.seq <> ? "
+        f"AND m.pre_merge_snapshot_json IS NOT NULL AND {ACTIVE_MERGE_SQL.format(m='m')} "
+        "ORDER BY m.seq",
+        (survivor_id, except_seq),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
 
 
 def delete_veto_pair(conn: sqlite3.Connection, a_id: str, b_id: str) -> None:

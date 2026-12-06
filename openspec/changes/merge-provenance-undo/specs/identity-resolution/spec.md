@@ -19,6 +19,7 @@ The engine SHALL record full audit provenance on every merge and split through o
 - **WHEN** the owner previews an undo of a recorded merge and confirms it with the returned token
 - **THEN** the absorbed person is restored with exactly the identifier rows (same `seq` and tenure) and names that came from it, the survivor keeps its later additions, superseded candidates reopen when still valid, an undo event is appended to `merge_log` and `corrections`, and a veto prevents the pair from being merged again automatically
 - **AND** the check, token comparison, and write run in one transaction
+- **AND** a veto the owner asserted on the survivor after the merge, and a carried veto that another standing merge into the survivor also brought, stay on the survivor
 
 #### Scenario: Undo fails closed on drifted identifiers and chain merges
 - **WHEN** the merge was already undone, has no snapshot, its survivor was merged away later, or a moved identifier was since removed, reassigned, or had its tenure changed
