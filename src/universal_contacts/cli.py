@@ -99,8 +99,27 @@ def _find_calendar_appearances(
     return cast("list[dict[str, Any]]", backplane.calendar_appearances(emails))
 
 
+def _group_db_path() -> str | None:
+    """The group-level ``universal-contacts --db PATH`` value, if one was given.
+
+    Subcommands that declare their own ``--db`` used to ignore the group-level option and
+    silently open the default store; every engine construction now falls back to it here.
+    """
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return None
+    root_obj = ctx.find_root().obj
+    return root_obj.get("db") if isinstance(root_obj, dict) else None
+
+
 def _make_engine(db_path: str | None = None) -> PeopleEngine:
-    """Initialise a PeopleEngine backed by the real on-disk DB."""
+    """Initialise a PeopleEngine backed by the real on-disk DB.
+
+    Resolution order: the subcommand's own ``--db``, then the group-level ``--db``, then the
+    default data dir.
+    """
+    if db_path is None:
+        db_path = _group_db_path()
     if db_path is None:
         data_dir = DataDir.default()
         data_dir.ensure()
