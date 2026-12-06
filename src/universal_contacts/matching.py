@@ -644,24 +644,22 @@ def _account_line(a: PersonEvidence, b: PersonEvidence, model: MatchModel) -> Ev
     return _neutral("account", "not_comparable", "no account in a shared namespace")
 
 
+def _cities(record: PersonEvidence, independent_only: bool) -> set[str]:
+    return _norm_set(c.value for c in record.cities if not (independent_only and c.derived_from))
+
+
 def _city_line(
     a: PersonEvidence, b: PersonEvidence, model: MatchModel, phone_weight: float
 ) -> EvidenceLine:
     """City family. Area-code geography adds nothing once the phone family has spoken."""
-
-    def cities(record: PersonEvidence, independent_only: bool) -> set[str]:
-        return _norm_set(
-            c.value for c in record.cities if not (independent_only and c.derived_from)
-        )
-
     derived_counts = phone_weight == 0.0
-    cities_a, cities_b = cities(a, not derived_counts), cities(b, not derived_counts)
+    cities_a, cities_b = _cities(a, not derived_counts), _cities(b, not derived_counts)
     if cities_a & cities_b:
         return _line(model, "city", "same_city", "both records name the same city")
-    independent_a, independent_b = cities(a, True), cities(b, True)
+    independent_a, independent_b = _cities(a, True), _cities(b, True)
     if independent_a and independent_b:
         return _line(model, "city", "conflict", "independently observed cities differ")
-    if (cities(a, False) & cities(b, False)) and not derived_counts:
+    if (_cities(a, False) & _cities(b, False)) and not derived_counts:
         return EvidenceLine(
             "city",
             "same_city",
@@ -792,6 +790,14 @@ def _name_pair_lines(
     return line, title_line, squashed or "mailbox" in origins
 
 
+def _parsed_names(record: PersonEvidence) -> list[tuple[NameObservation, ParsedName]]:
+    pairs = [(obs, parse_name(obs.value)) for obs in record.names]
+    return sorted(
+        ((obs, p) for obs, p in pairs if p is not None),
+        key=lambda item: (item[0].value, item[0].source, item[0].derived_from),
+    )
+
+
 def _name_lines(
     a: PersonEvidence,
     b: PersonEvidence,
@@ -801,15 +807,7 @@ def _name_lines(
     origin_weights: Mapping[str, float],
 ) -> tuple[list[EvidenceLine], bool]:
     """Best single comparison across every name the two records carry."""
-
-    def parsed(record: PersonEvidence) -> list[tuple[NameObservation, ParsedName]]:
-        pairs = [(obs, parse_name(obs.value)) for obs in record.names]
-        return sorted(
-            ((obs, p) for obs, p in pairs if p is not None),
-            key=lambda item: (item[0].value, item[0].source, item[0].derived_from),
-        )
-
-    names_a, names_b = parsed(a), parsed(b)
+    names_a, names_b = _parsed_names(a), _parsed_names(b)
     if not names_a or not names_b:
         return [_neutral("name", "unavailable", "no human name on both sides")], False
     options: list[tuple[tuple[float, float, str], list[EvidenceLine], bool]] = []

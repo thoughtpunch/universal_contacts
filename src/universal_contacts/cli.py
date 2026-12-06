@@ -1437,6 +1437,38 @@ def merge(candidate_id: str, db_path: str | None, as_json: bool) -> None:
         click.echo(f"Merged → winner: {winner.value!s}")
 
 
+@cli.command("rescore-candidates")
+@click.option("--db", "db_path", default=None, help="Override DB path.")
+@click.option(
+    "--apply",
+    "apply",
+    is_flag=True,
+    default=False,
+    help="Write the result. Without it nothing changes (dry run).",
+)
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def rescore_candidates(db_path: str | None, apply: bool, as_json: bool) -> None:
+    """Re-score pending review candidates with the current match model.
+
+    Candidates queued by an older scorer that the current one would not queue are retired as
+    'superseded' (history kept). Dry run unless --apply. Never merges anyone.
+    """
+    engine = _make_engine(db_path)
+    summary = engine.rescore_merge_candidates(apply=apply)
+    if as_json:
+        click.echo(_jdump(summary))
+        return
+    verb = "Retired" if apply else "Would retire"
+    click.echo(
+        f"{verb} {summary['retired']} of {summary['legacy']} legacy candidates "
+        f"({summary['kept']} still earn review; {summary['pending']} pending in all)."
+    )
+    for level, count in sorted(summary["retired_by_name_level"].items()):
+        click.echo(f"  {level}: {count}")
+    if not apply:
+        click.echo("Dry run — pass --apply to write.")
+
+
 @cli.command("rescore")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")

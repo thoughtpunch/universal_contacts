@@ -432,6 +432,7 @@ class PeopleEngine(BaseEngine):
         # PROJECTION_COMMIT_BATCH signals, not one per signal — 2,566 cold cards were paying
         # thousands of encrypted-commit barriers. Resolution stays per-signal and deterministic;
         # only the commit grain changes.
+        frequency_cache = resolution.FrequencyCache()
         for chunk_start in range(0, len(miss_indices), PROJECTION_COMMIT_BATCH):
             chunk = miss_indices[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             extracted = [(idx, self._trigger_name_extraction(signals[idx])) for idx in chunk]
@@ -445,6 +446,7 @@ class PeopleEngine(BaseEngine):
                         emitted_at,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
+                        frequency_cache=frequency_cache,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -651,6 +653,7 @@ class PeopleEngine(BaseEngine):
         projected = 0
         # Chunked commits (first-run-critical-path D7): one transaction per
         # PROJECTION_COMMIT_BATCH replayed findings — same grain as the live assert path.
+        frequency_cache = resolution.FrequencyCache()
         for chunk_start in range(0, len(rows), PROJECTION_COMMIT_BATCH):
             chunk = rows[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             with conn:
@@ -663,6 +666,7 @@ class PeopleEngine(BaseEngine):
                         now,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
+                        frequency_cache=frequency_cache,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,

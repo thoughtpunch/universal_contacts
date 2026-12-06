@@ -67,6 +67,10 @@ FM_CONFIDENCE_THRESHOLD = 0.75
 # candidate generation quadratic. The truncation is counted, never silent.
 MAX_BLOCK_MEMBERS = 200
 
+# Frequency tables shared across a batch are rebuilt after the store changes by this many
+# people (or a tenth of its size, whichever is larger).
+FREQUENCY_CACHE_SLACK = 25
+
 # A soft-key signal is scored against at most this many holders of its soft keys.
 MAX_SOFT_MATCHES_SCORED = 5
 
@@ -532,6 +536,28 @@ def match_context(conn: sqlite3.Connection) -> MatchContext:
     )
 
 
+@dataclass
+class FrequencyCache:
+    """Frequency tables reused across one batch of incoming signals.
+
+    Building the tables reads every live person, so doing it per signal makes a large import
+    quadratic. A batch shares one cache; the tables are rebuilt once the store has grown or
+    shrunk by more than a tenth (or ``FREQUENCY_CACHE_SLACK`` people) since they were built.
+    Per-person evidence is never cached here — it is always read fresh.
+    """
+
+    tables: matching.FrequencyTables | None = None
+    population: int = 0
+
+    def current(self, conn: sqlite3.Connection) -> matching.FrequencyTables:
+        population = int(conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0])
+        drift = abs(population - self.population)
+        if self.tables is None or drift > max(FREQUENCY_CACHE_SLACK, self.population // 10):
+            self.tables = match_context(conn).tables
+            self.population = population
+        return self.tables
+
+
 def _evidence_of(
     conn: sqlite3.Connection, context: MatchContext, canonical_id: str
 ) -> matching.PersonEvidence:
@@ -648,21 +674,26 @@ def queue_scored_pair(
 
 
 def _block_keys(record: matching.PersonEvidence) -> set[tuple[str, str]]:
-    """Blocking keys: the whole name (spaces removed), the given name, the surname.
+    """Blocking keys — cheap groupings that contain every pair the scorer could queue.
 
-    Whole-name blocks find exact and squashed names; surname blocks find nicknames and
-    spelling variants of the given name (and relatives, which the scorer then discards);
-    given-name blocks find surname typos and a given name alone inside a shared context.
+    - ``name``: the whole name with spaces removed — exact and squashed names.
+    - ``surname``: nicknames and spelling variants of the given name (and relatives, which
+      the scorer then discards).
+    - ``given+initial``: same given name, surnames starting alike — surname typos.
+    - ``given@domain``: same given name at one non-public mail domain — a given name alone
+      only counts inside a shared context, so it is only blocked there.
     """
+    domains = {matching.email_domain(email) for email in record.emails} - FREE_EMAIL_PROVIDERS
     keys: set[tuple[str, str]] = set()
     for observation in record.names:
         parsed = matching.parse_name(observation.value)
         if parsed is None:
             continue
         keys.add(("name", parsed.given + parsed.surname))
-        keys.add(("given", parsed.given))
+        keys.update(("given@domain", f"{parsed.given}@{domain}") for domain in domains if domain)
         if parsed.surname:
             keys.add(("surname", parsed.surname))
+            keys.add(("given+initial", f"{parsed.given} {parsed.surname[0]}"))
     return keys
 
 
@@ -777,6 +808,7 @@ def resolve_soft_matches(
     person_name: str,
     now: str,
     fts_available: bool = True,
+    frequency_cache: FrequencyCache | None = None,
 ) -> str:
     """A signal that shares only SOFT keys with existing people. Never attaches, never merges.
 
@@ -792,7 +824,11 @@ def resolve_soft_matches(
             return existing_id
 
     new_person_id = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
-    context = match_context(conn)
+    context = MatchContext(
+        evidence={},
+        tables=(frequency_cache or FrequencyCache()).current(conn),
+        owner_id=storage.get_confirmed_owner_id(conn),
+    )
     override = _signal_evidence(signal, normalized_pairs, person_name)
     for existing_id in unique_soft[:MAX_SOFT_MATCHES_SCORED]:
         queue_scored_pair(
@@ -1092,6 +1128,7 @@ def process_signal(
     now: str,
     fts_available: bool = False,
     relationship_context_reader: Any | None = None,
+    frequency_cache: FrequencyCache | None = None,
 ) -> str:
     """Main per-signal dispatch. Returns canonical_id string.
 
@@ -1258,6 +1295,7 @@ def process_signal(
         person_name,
         now,
         fts_available,
+        frequency_cache,
     )
     _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
     return canonical_id_str
