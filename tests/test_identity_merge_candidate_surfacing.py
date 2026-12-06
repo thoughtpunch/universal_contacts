@@ -72,7 +72,10 @@ def test_rare_same_name_different_emails_surfaces_candidate_without_auto_merge()
 
 
 @pytest.mark.unit
-def test_common_same_name_different_emails_does_not_surface_candidate() -> None:
+def test_common_same_name_different_emails_surfaces_a_low_ranked_candidate() -> None:
+    """Contract change (owner decision): every exact full-name pair reaches review. A very
+    common name is no longer dropped; it is queued with a posterior far below the threshold,
+    so it lists after every rarer name."""
     engine = _engine()
 
     ids = engine.assert_identities(
@@ -84,7 +87,9 @@ def test_common_same_name_different_emails_does_not_surface_candidate() -> None:
 
     assert ids[0] != ids[1]
     assert engine.health()["person_count"] == 2
-    assert engine.get_pending_candidates() == []
+    [candidate] = engine.get_pending_candidates()
+    assert candidate["score"] < 0.20
+    assert candidate["reasons"]["match_type"] == "exact_full_name"
 
 
 @pytest.mark.unit

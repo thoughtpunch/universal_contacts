@@ -429,14 +429,53 @@ def test_term_frequency_ranks_exact_full_names_by_rarity() -> None:
     rare = score_pair(person("Zorvan Quillabrook"), person("Zorvan Quillabrook"), table)
     common = score_pair(person("John Smith"), person("John Smith"), table)
     assert rare.posterior > common.posterior
-    assert matching.reaches_review(rare)
-    assert not matching.reaches_review(common)
+    assert rare.posterior >= matching.REVIEW_THRESHOLD > common.posterior
 
     # The same rare name carried by many local records reads as common in THIS store.
     crowd = [person("Zorvan Quillabrook") for _ in range(40)]
     crowded = score_pair(crowd[0], crowd[1], tables(*crowd))
     assert crowded.posterior < rare.posterior
     assert "full name on 40 of 40 people" in crowded.line("name").why  # type: ignore[union-attr]
+
+
+def test_every_exact_full_name_pair_reaches_review_ranked_by_rarity() -> None:
+    """Owner decision: an exact full-name pair is always worth a look. A very common name
+    ranks low — its posterior stays far below the threshold — but it is not dropped."""
+    table = tables()
+    rare = score_pair(person("Zorvan Quillabrook"), person("Zorvan Quillabrook"), table)
+    common = score_pair(person("John Smith"), person("John Smith"), table)
+    squashed = score_pair(person("johnsmith"), person("John Smith"), table)
+    reordered = score_pair(person("Smith, John"), person("Dr. John Smith"), table)
+
+    assert common.posterior < matching.REVIEW_THRESHOLD < rare.posterior
+    for result in (rare, common, squashed, reordered):
+        assert matching.EXACT_FULL_NAME_FLAG in result.flags
+        assert matching.reaches_review(result)
+    # The exemption is for the exact name only. Everything weaker still needs the threshold.
+    for a, b in [
+        ("John Smith", "Jack Smith"),  # nickname
+        ("John Smith", "Jon Smyth"),  # sounds alike
+        ("John Smith", "Mary Smith"),  # relatives
+        ("John", "John Smith"),  # given name only
+        ("John", "John"),
+        ("Tim Smith", "Tom Smith"),  # phonetic resemblance
+        ("John Smith", "John Smith Jr."),  # a generational title: two records
+        ("Uncle John Smith", "John Smith"),
+    ]:
+        result = score_pair(person(a), person(b), table)
+        assert matching.EXACT_FULL_NAME_FLAG not in result.flags, (a, b)
+        assert not matching.reaches_review(result), (a, b)
+
+
+def test_exact_full_name_is_flagged_whichever_name_pair_scores_best() -> None:
+    """One record's exact namesake variant must be seen even when another of its names
+    produces the heavier line (a given name inside a small shared context)."""
+    table = FrequencyTables(population=5000, domain_people={"quillworks.example": 12})
+    a = person("John Smith", "Zorvan", emails=("a@quillworks.example",))
+    b = person("John Smith", "Zorvan Quillabrook", emails=("b@quillworks.example",))
+    forward, backward = score_pair(a, b, table), score_pair(b, a, table)
+    assert forward == backward
+    assert matching.EXACT_FULL_NAME_FLAG in forward.flags
 
 
 def test_name_frequency_helpers_fall_back_for_unknown_names() -> None:

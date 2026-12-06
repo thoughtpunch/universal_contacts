@@ -55,7 +55,13 @@ from universal_contacts.schemas.phonetic import phonetic_key
 #: point: revisit once enough owner decisions exist to calibrate against.
 REVIEW_THRESHOLD = 0.20
 
-MODEL_VERSION = "fs-2026.12-1"
+#: Result flag: the two records carry the same full name (given + family, exact or written
+#: without a space) and no kinship or generational title sets them apart. Owner decision:
+#: such a pair ALWAYS reaches review, ranked by its posterior — a very common name ranks low
+#: but is not dropped.
+EXACT_FULL_NAME_FLAG = "exact_full_name_pair"
+
+MODEL_VERSION = "fs-2026.12-2"
 
 #: Reason-source tag every candidate scored by this module carries.
 REASON_SOURCE = "probabilistic_match"
@@ -574,7 +580,13 @@ def posterior_from_weights(prior: float, weights: Iterable[float]) -> float:
 
 
 def reaches_review(result: MatchResult) -> bool:
-    return result.posterior >= REVIEW_THRESHOLD
+    """Worth the owner's review: the posterior earns it, or the full names are the same.
+
+    The one review rule every candidate producer uses. An exact full-name pair is queued
+    whatever its posterior (which still ranks it); nothing weaker — a shared given name, a
+    nickname, a name that sounds alike, relatives — gets in below the threshold.
+    """
+    return result.posterior >= REVIEW_THRESHOLD or EXACT_FULL_NAME_FLAG in result.flags
 
 
 # ── Family comparisons ────────────────────────────────────────────────────────
@@ -787,8 +799,14 @@ def _name_pair_lines(
     model: MatchModel,
     context_people: int | None,
     shared: _SharedEvidence,
-) -> tuple[EvidenceLine, EvidenceLine | None, bool]:
-    """Compare one name of each record: ``(name line, title line, mailbox-derived?)``."""
+) -> tuple[EvidenceLine, EvidenceLine | None, bool, bool]:
+    """Compare one name of each record.
+
+    Returns ``(name line, title line, mailbox-derived?, same full name?)``. The last is the
+    fact that the two names are one full name, observed apart from any identifier the
+    records share, with no kinship or generational title between them — independent of what
+    the line ends up weighing.
+    """
     (obs_a, parsed_a), (obs_b, parsed_b) = a, b
     level, squashed = compare_names(parsed_a, parsed_b)
     if level in AGREEING_NAME_LEVELS:
@@ -806,7 +824,8 @@ def _name_pair_lines(
     origins = {obs_a.derived_from, obs_b.derived_from} - {""}
     if origins and line.weight < 0:
         line = _neutral("name", "derived_not_comparable", "a derived name is not a contradiction")
-    if line.weight > 0 and (shared.restated_by(obs_a) or shared.restated_by(obs_b)):
+    restated = shared.restated_by(obs_a) or shared.restated_by(obs_b)
+    if line.weight > 0 and restated:
         line = EvidenceLine(
             "name",
             line.level,
@@ -830,7 +849,13 @@ def _name_pair_lines(
         if title
         else None
     )
-    return line, title_line, squashed or "mailbox" in origins
+    same_full_name = (
+        level == "exact_full_name"
+        and title != "kinship_or_generation_mismatch"
+        # A name read off a mailbox both records hold is that mailbox, not a second name.
+        and not restated
+    )
+    return line, title_line, squashed or "mailbox" in origins, same_full_name
 
 
 def _observation_key(observation: NameObservation) -> tuple[str, str, str, tuple[str, ...]]:
@@ -857,8 +882,11 @@ def _name_lines(
     model: MatchModel,
     context_people: int | None,
     shared: _SharedEvidence,
-) -> tuple[list[EvidenceLine], bool]:
+) -> tuple[list[EvidenceLine], bool, bool]:
     """Best single comparison across every name the two records carry.
+
+    Also returns whether the chosen comparison involves a mailbox-derived name, and whether
+    ANY pair of names is the same full name (the best-scoring pair need not be that one).
 
     The choice is a total order over the UNORDERED pair of observations, so swapping the two
     records returns the same lines and the same flags: heaviest total first, then the
@@ -867,13 +895,15 @@ def _name_lines(
     """
     names_a, names_b = _parsed_names(a), _parsed_names(b)
     if not names_a or not names_b:
-        return [_neutral("name", "unavailable", "no human name on both sides")], False
+        return [_neutral("name", "unavailable", "no human name on both sides")], False, False
     options: list[tuple[tuple[Any, ...], list[EvidenceLine], bool]] = []
+    same_full_name = False
     for name_a in names_a:
         for name_b in names_b:
-            line, title_line, derived = _name_pair_lines(
+            line, title_line, derived, same = _name_pair_lines(
                 name_a, name_b, tables, model, context_people, shared
             )
+            same_full_name = same_full_name or same
             total = line.weight + (title_line.weight if title_line else 0.0)
             observations = sorted((_observation_key(name_a[0]), _observation_key(name_b[0])))
             options.append(
@@ -884,7 +914,7 @@ def _name_lines(
                 )
             )
     _, lines, mailbox_derived = max(options, key=lambda option: option[0])
-    return lines, mailbox_derived
+    return lines, mailbox_derived, same_full_name
 
 
 def score_pair(
@@ -899,7 +929,7 @@ def score_pair(
     phone_line = _phone_line(a, b, model)
     account_line = _account_line(a, b, model)
     city_line = _city_line(a, b, model, max(phone_line.weight, 0.0))
-    name_lines, mailbox_derived = _name_lines(
+    name_lines, mailbox_derived, same_full_name = _name_lines(
         a,
         b,
         tables,
@@ -914,6 +944,8 @@ def score_pair(
     evidence = (*name_lines, email_line, phone_line, account_line, city_line)
     log_odds = math.log2(model.prior / (1.0 - model.prior)) + sum(line.weight for line in evidence)
     flags: list[str] = []
+    if same_full_name:
+        flags.append(EXACT_FULL_NAME_FLAG)
     if mailbox_derived:
         flags.append("mailbox_derived_name")
     if any(line.suppressed for line in evidence):

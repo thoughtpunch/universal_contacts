@@ -135,12 +135,12 @@ def test_kinship_title_pair_scores_low() -> None:
     assert like_owner is False
 
 
-def test_common_full_name_alone_does_not_queue() -> None:
+def test_nickname_under_a_common_surname_does_not_queue() -> None:
     engine = make_engine()
     ingest(
         engine,
         sig("John Smith", (T.email, "js1@example.com")),
-        sig("John Smith", (T.email, "js2@example.org")),
+        sig("Jack Smith", (T.email, "js2@example.org")),
     )
     assert queue(engine) == []
 
@@ -166,6 +166,50 @@ def test_exact_rare_full_name_queues_with_full_explanation() -> None:
     assert levels(candidate)["name"] == "exact_full_name"
     for line in reasons["evidence"]:
         assert {"family", "level", "weight", "why"} <= set(line)
+
+
+def test_every_exact_full_name_pair_queues_and_a_common_one_ranks_last() -> None:
+    """Owner decision: the same full name on two live people always reaches review. A very
+    common name is ranked by its (low) posterior — below the threshold, but not dropped."""
+    engine = make_engine()
+    ingest(
+        engine,
+        sig("John Smith", (T.email, "js1@example.com")),
+        sig("John Smith", (T.email, "js2@example.org")),
+        sig("Zorvan Quillabrook", (T.email, "zq1@example.com")),
+        sig("Zorvan Quillabrook", (T.email, "zq2@example.org")),
+        # Never queued, whatever the rule for exact names: relatives, a bare given name,
+        # names that only sound alike.
+        sig("Mary Smith", (T.email, "ms@example.net")),
+        sig("John", (T.email, "j@example.net")),
+        sig("Jon Smyth", (T.email, "jsm@example.net")),
+    )
+    assert no_merge_happened(engine)
+    rare, common = queue(engine)
+    assert rare["reasons"]["normalized_name"] == "zorvan quillabrook"  # type: ignore[index]
+    assert common["reasons"]["normalized_name"] == "john smith"  # type: ignore[index]
+    assert common["score"] < matching.REVIEW_THRESHOLD <= rare["score"]  # type: ignore[operator]
+    assert matching.EXACT_FULL_NAME_FLAG in common["reasons"]["flags"]  # type: ignore[index]
+    assert levels(common)["name"] == "exact_full_name"
+
+
+def test_rejected_common_full_name_pair_is_not_queued_again() -> None:
+    engine = make_engine()
+    ingest(
+        engine,
+        sig("John Smith", (T.email, "js1@example.com")),
+        sig("John Smith", (T.email, "js2@example.org")),
+    )
+    [candidate] = queue(engine)
+    engine.reject_merge(str(candidate["id"]))
+    summary = engine.generate_merge_candidates()
+    assert summary["inserted"] == 0 and queue(engine) == []
+    conn = engine._conn_or_raise()
+    with conn:
+        conn.execute("DELETE FROM merge_candidates")
+    # Even with the candidate row gone, the veto alone keeps the pair out.
+    summary = engine.generate_merge_candidates()
+    assert summary["skipped_vetoed"] == 1 and queue(engine) == []
 
 
 def test_exact_full_names_rank_by_rarity() -> None:
@@ -264,7 +308,11 @@ def test_owner_name_elsewhere_is_an_ordinary_pair() -> None:
     [owner] = ingest(engine, sig("John Smith", (T.email, "john@quillworks.example")))
     engine.confirm_owner(CanonicalID(value=UUID(owner)), NOW)
     ingest(engine, sig("John Smith", (T.email, "john@elsewhere.example")))
-    assert queue(engine) == []
+    # Contract change (owner decision): the common exact name is queued like any other
+    # exact pair — low-ranked, and not as "this looks like you".
+    [candidate] = queue(engine)
+    assert candidate["reasons"]["looks_like_owner"] is False  # type: ignore[index]
+    assert candidate["score"] < matching.REVIEW_THRESHOLD  # type: ignore[operator]
 
 
 # ── Former soft write paths: a candidate, not a merge ─────────────────────────

@@ -9,8 +9,9 @@ Thin helpers accepting ``conn`` for:
 
 Decision rule (invariant 2): only an exact, valid, unambiguous HARD identifier attaches or
 merges automatically. Every softer signal — names, nicknames, shared soft keys, a shared
-relationship sphere, a model's opinion — is scored by ``matching.score_pair`` and, at or
-above ``matching.REVIEW_THRESHOLD``, queued in ``merge_candidates`` for the owner.
+relationship sphere, a model's opinion — is scored by ``matching.score_pair`` and, when
+``matching.reaches_review`` says so (posterior at or above ``matching.REVIEW_THRESHOLD``, or
+the same full name on both records), queued in ``merge_candidates`` for the owner.
 """
 
 from __future__ import annotations

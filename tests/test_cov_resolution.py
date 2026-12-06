@@ -13,7 +13,7 @@ from uuid import uuid4
 
 import pytest
 
-from universal_contacts import resolution, storage
+from universal_contacts import matching, resolution, storage
 from universal_contacts.engine import PeopleEngine
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
@@ -578,13 +578,25 @@ def test_name_collision_skips_pair_linked_by_a_case_variant_identifier() -> None
 
 def test_name_collision_skips_pair_scoring_below_review() -> None:
     engine = _engine()
-    # One very common full name on two records is not worth a question on its own.
+    # A nickname under a very common surname is not worth a question on its own.
     _bare_person(engine, "00000000-0000-4000-8000-0000000000b1", "John Smith")
-    _bare_person(engine, "00000000-0000-4000-8000-0000000000b2", "John Q. SMITH")
+    _bare_person(engine, "00000000-0000-4000-8000-0000000000b2", "Jack Q. SMITH")
     summary = _collide(engine)
     assert summary["pairs_evaluated"] == 1
     assert summary["skipped_below_review"] == 1
     assert _candidates(engine) == []
+
+
+def test_name_collision_queues_a_common_exact_full_name_below_the_threshold() -> None:
+    # Owner decision: the same full name always reaches review, however common.
+    engine = _engine()
+    _bare_person(engine, "00000000-0000-4000-8000-0000000000b1", "John Smith")
+    _bare_person(engine, "00000000-0000-4000-8000-0000000000b2", "John Q. SMITH")
+    summary = _collide(engine)
+    assert summary["pairs_evaluated"] == 1 and summary["inserted"] == 1
+    [cand] = _candidates(engine)
+    assert cand["reasons"]["posterior"] < resolution.REVIEW_THRESHOLD
+    assert matching.EXACT_FULL_NAME_FLAG in cand["reasons"]["flags"]
 
 
 def test_name_collision_counts_an_already_queued_pair_as_existing() -> None:
