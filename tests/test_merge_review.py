@@ -13,6 +13,7 @@ import pytest
 
 from universal_contacts.engine import PeopleEngine
 from universal_contacts.errors import CandidateNotFoundError, InvalidCandidateStateError
+from universal_contacts.matching import REVIEW_THRESHOLD
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
     IdentifierType,
@@ -78,9 +79,8 @@ def load_signals(path: Path) -> list[IdentitySignal]:
 
 @pytest.mark.unit
 def test_near_miss_queues_as_pending_candidate() -> None:
-    """Two persons sharing a soft key in 0.60-0.85 band → pending candidate, persons separate."""
-    # Use threshold=0.99 so that a score of 0.81 (Michael Chen / Michael Chan names)
-    # is treated as near-miss rather than auto-merge.
+    """Two persons sharing a soft key and a nickname-level name → pending candidate, separate."""
+    # Michael Chen / Mike Chen share a URL: scored by the probabilistic matcher, never merged.
     engine = make_engine(threshold=0.99)
 
     # Person A: apple_contact_id + URL
@@ -104,7 +104,7 @@ def test_near_miss_queues_as_pending_candidate() -> None:
             make_identifier(IdentifierType.url, "https://test-nmq.io"),
         ],
         co_occurrence_context="test identity",
-        display_name=IdentityName(value="Michael Chan", source="test", confidence=0.8),
+        display_name=IdentityName(value="Mike Chen", source="test", confidence=0.8),
         source="test",
         observed_at=NOW,
     )
@@ -117,7 +117,7 @@ def test_near_miss_queues_as_pending_candidate() -> None:
     candidates = engine.get_pending_candidates()
     assert len(candidates) == 1
     assert candidates[0]["status"] == "pending"
-    assert 0.60 <= candidates[0]["score"] < 0.99
+    assert REVIEW_THRESHOLD <= candidates[0]["score"] < 1.0
 
 
 @pytest.mark.unit
@@ -162,7 +162,7 @@ def test_accept_merge_consolidates_persons() -> None:
     """Pending candidate + accept_merge → person_count - 1, status accepted, returns CanonicalID."""
     engine = make_engine(threshold=0.99)
 
-    for contact_id, name in [("contact-am-A", "Michael Chen"), ("contact-am-B", "Michael Chan")]:
+    for contact_id, name in [("contact-am-A", "Michael Chen"), ("contact-am-B", "Mike Chen")]:
         engine.assert_identities(
             [
                 IdentitySignal(
@@ -208,7 +208,7 @@ def test_accept_merge_raises_on_unknown_id() -> None:
 def test_accept_merge_raises_on_non_pending() -> None:
     engine = make_engine(threshold=0.99)
 
-    for contact_id, name in [("contact-anp-A", "Michael Chen"), ("contact-anp-B", "Michael Chan")]:
+    for contact_id, name in [("contact-anp-A", "Michael Chen"), ("contact-anp-B", "Mike Chen")]:
         engine.assert_identities(
             [
                 IdentitySignal(
@@ -236,7 +236,7 @@ def test_reject_merge_inserts_veto() -> None:
     """Pending candidate + reject_merge → veto row exists, candidate status = rejected."""
     engine = make_engine(threshold=0.99)
 
-    for contact_id, name in [("contact-rmi-A", "Michael Chen"), ("contact-rmi-B", "Michael Chan")]:
+    for contact_id, name in [("contact-rmi-A", "Michael Chen"), ("contact-rmi-B", "Mike Chen")]:
         engine.assert_identities(
             [
                 IdentitySignal(
@@ -274,7 +274,7 @@ def test_reject_merge_prevents_requeue() -> None:
     def _assert_pair() -> None:
         for contact_id, name in [
             ("contact-rpr-A", "Michael Chen"),
-            ("contact-rpr-B", "Michael Chan"),
+            ("contact-rpr-B", "Mike Chen"),
         ]:
             engine.assert_identities(
                 [
@@ -368,7 +368,7 @@ def test_duplicate_candidate_pair_not_reinserted() -> None:
             make_identifier(IdentifierType.url, "https://test-dup.io"),
         ],
         co_occurrence_context="test identity",
-        display_name=IdentityName(value="Michael Chan", source="test", confidence=0.8),
+        display_name=IdentityName(value="Mike Chen", source="test", confidence=0.8),
         source="test",
         observed_at=NOW,
     )
@@ -402,7 +402,7 @@ def test_accept_merge_identifiers_consolidated() -> None:
             make_identifier(IdentifierType.url, "https://test-aic.io"),
         ],
         co_occurrence_context="test identity",
-        display_name=IdentityName(value="Michael Chan", source="test", confidence=0.8),
+        display_name=IdentityName(value="Mike Chen", source="test", confidence=0.8),
         source="test",
         observed_at=NOW,
     )
@@ -436,7 +436,7 @@ def test_accept_merge_identifiers_consolidated() -> None:
 
 @pytest.mark.fixture
 def test_near_miss_fixture_queues_candidate() -> None:
-    """near_miss_merge.json → person_count == 2, pending_candidates == 1, score in [0.60, 0.85)."""
+    """near_miss_merge.json → person_count == 2, pending_candidates == 1, score in review."""
     signals = load_signals(NEAR_MISS_MERGE)
     assert len(signals) == 2
 
@@ -447,7 +447,7 @@ def test_near_miss_fixture_queues_candidate() -> None:
     assert engine.health()["pending_candidates"] == 1
 
     candidate = engine.get_pending_candidates()[0]
-    assert 0.60 <= candidate["score"] < 0.85
+    assert REVIEW_THRESHOLD <= candidate["score"] < 1.0
 
 
 @pytest.mark.fixture

@@ -65,8 +65,8 @@ def test_rare_same_name_different_emails_surfaces_candidate_without_auto_merge()
         str(ids[1].value),
     }
     reasons = candidates[0]["reasons"]
-    assert reasons["source"] == "deterministic_name_collision"
-    assert reasons["match_type"] == "rare_normalized_full_name"
+    assert reasons["source"] == "probabilistic_match"
+    assert reasons["match_type"] == "exact_full_name"
     assert reasons["no_shared_identifier"] is True
     assert reasons["normalized_name"] == "corwin aldermere"
 

@@ -41,7 +41,7 @@
     ],
     "co_occurrence_context": "Apple Contacts identity",
     "display_name": {
-      "value": "Michael Chan",
+      "value": "Mike Chen",
       "source": "apple_contacts",
       "confidence": 0.8,
       "kind": "display_name"

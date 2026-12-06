@@ -726,10 +726,18 @@ def generate_name_collision_merge_candidates(
     }
     for a_id, b_id in pairs:
         if storage.candidate_pair_exists(conn, a_id, b_id):
-            summary["skipped_existing"] += 1
+            vetoed = storage.is_pair_vetoed(conn, a_id, b_id)
+            summary["skipped_vetoed" if vetoed else "skipped_existing"] += 1
             continue
         outcome = queue_scored_pair(
-            conn, context, a_id, b_id, now, producer="name_block", skip_shared_identifier=True
+            conn,
+            context,
+            a_id,
+            b_id,
+            now,
+            producer="name_block",
+            skip_shared_identifier=True,
+            extra={"no_shared_identifier": True},
         )
         summary[_OUTCOME_COUNTER[outcome]] += 1
     return summary

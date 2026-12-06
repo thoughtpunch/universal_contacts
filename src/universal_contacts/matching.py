@@ -307,9 +307,11 @@ def _given_relation(a: str, b: str) -> str:
 
 
 def _surname_relation(a: str, b: str) -> str:
-    """exact | typo | conflict."""
+    """exact | initial | typo | conflict."""
     if a == b:
         return "exact"
+    if len(a) == 1 or len(b) == 1:
+        return "initial" if a[0] == b[0] else "conflict"
     if (
         min(len(a), len(b)) >= SURNAME_TYPO_MIN_LENGTH
         and JaroWinkler.similarity(a, b) >= SURNAME_TYPO_MIN_SIMILARITY
@@ -350,6 +352,8 @@ def compare_names(a: ParsedName, b: ParsedName) -> tuple[str, bool]:
             return _SAME_SURNAME_LEVEL[given], False
         if surname == "typo" and given == "exact":
             return "typo_one_component", False
+        if surname == "initial" and given != "conflict":
+            return "partial_not_comparable", False
         return "incompatible", False
     if not a.surname and not b.surname:
         relation = _given_relation(a.given, b.given)

@@ -529,8 +529,13 @@ def test_identity_reproject_from_log_is_deterministic() -> None:
 
 
 @pytest.mark.unit
-def test_identity_reproject_can_undo_soft_merge_after_threshold_change() -> None:
-    """Changing resolver evidence/thresholds then replaying can split a prior soft merge."""
+def test_soft_key_match_never_merges_at_any_threshold_and_replays_identically() -> None:
+    """A shared soft key plus similar names is a review candidate at every threshold setting.
+
+    Contract change (probabilistic-matching): this used to merge at threshold 0.70 and split
+    again on replay at 0.99. Soft evidence no longer changes membership, so the legacy
+    threshold is inert and a replay reproduces the same two people.
+    """
     engine = PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=0.70)
     engine.initialize()
     signal_a = IdentitySignal(
@@ -554,7 +559,9 @@ def test_identity_reproject_can_undo_soft_merge_after_threshold_change() -> None
         observed_at=NOW,
     )
     engine.assert_identities([signal_a, signal_b])
-    assert engine.health()["person_count"] == 1
+    assert engine.health()["person_count"] == 2
+    [candidate] = engine.get_pending_candidates()
+    assert candidate["reasons"]["producer"] == "soft_key"
 
     engine.soft_merge_threshold = 0.99
     result = engine.project_identities(NOW, reset=True)
@@ -820,9 +827,12 @@ def test_hard_key_match_ignores_soft_keys() -> None:
 
 
 @pytest.mark.unit
-def test_soft_key_only_matching_names_merges() -> None:
-    """A second signal with a URL that already exists + matching name should attach to
-    the existing person (single soft-key match, score >= threshold).
+def test_soft_key_only_matching_names_queues_review_candidate() -> None:
+    """A second signal with a URL that already exists + an identical name is NOT attached.
+
+    Contract change (probabilistic-matching): a soft key plus a matching name used to attach
+    the signal to the existing person. It now creates a second person and queues the pair for
+    the owner, with the shared handle and the name both named in the explanation.
     """
     engine = make_engine()
 
@@ -840,7 +850,7 @@ def test_soft_key_only_matching_names_merges() -> None:
     [id_a] = engine.assert_identities([signal_a])
     assert engine.health()["person_count"] == 1
 
-    # Person B: new email + same URL + identical name → should attach to person A
+    # Person B: new email + same URL + identical name → review candidate, never an attach
     signal_b = IdentitySignal(
         identifiers=[
             make_identifier(IdentifierType.email, "gabe2@example.com"),
@@ -853,8 +863,17 @@ def test_soft_key_only_matching_names_merges() -> None:
     )
     [id_b] = engine.assert_identities([signal_b])
 
-    assert id_a == id_b, "Identical name + same personal URL should attach to existing person"
-    assert engine.health()["person_count"] == 1
+    assert id_a != id_b, "A soft key and a matching name must not attach automatically"
+    assert engine.health()["person_count"] == 2
+    [candidate] = engine.get_pending_candidates()
+    assert {candidate["a_canonical_id"], candidate["b_canonical_id"]} == {
+        str(id_a.value),
+        str(id_b.value),
+    }
+    levels = {line["family"]: line["level"] for line in candidate["reasons"]["evidence"]}
+    assert levels["name"] == "exact_full_name"
+    assert levels["account"] == "same_handle"
+    assert engine.merges_since(0) == []
 
 
 @pytest.mark.unit
@@ -895,8 +914,8 @@ def test_soft_key_only_dissimilar_names_does_not_merge() -> None:
 
 
 @pytest.mark.unit
-def test_soft_merge_threshold_configurable_causes_merge() -> None:
-    """Lowering threshold to 0.70 should cause a 0.75-scoring pair to merge."""
+def test_soft_merge_threshold_no_longer_causes_merge() -> None:
+    """Contract change (probabilistic-matching): lowering the legacy threshold merges nothing."""
     engine = PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=0.70)
     engine.initialize()
 
@@ -927,54 +946,41 @@ def test_soft_merge_threshold_configurable_causes_merge() -> None:
         observed_at=NOW,
     )
     engine.assert_identities([signal_b])
-    # With threshold=0.70 and score ~0.77, they should merge
-    assert engine.health()["person_count"] == 1, (
-        "threshold=0.70 should cause 'Alice Smith'/'Alicia Smith' + shared URL to merge"
+    assert engine.health()["person_count"] == 2, (
+        "no soft score may merge 'Alice Smith'/'Alicia Smith' + shared URL at any threshold"
     )
+    assert len(engine.get_pending_candidates()) == 1
 
 
 @pytest.mark.unit
-def test_soft_key_near_miss_logged() -> None:
-    """A near-miss (score ≥ 0.40 but < threshold) is written to soft_match_log."""
-    import json as _json
-
-    # Raise threshold above 0.85 so identical-name + URL (score=0.85) becomes a near-miss
-    engine = PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=0.99)
-    engine.initialize()
-
-    # Alice: email + URL
-    signal_alice = IdentitySignal(
-        identifiers=[
-            make_identifier(IdentifierType.email, "alice@example.com"),
-            make_identifier(IdentifierType.url, "https://alice.io"),
-        ],
-        co_occurrence_context="test identity",
-        display_name=IdentityName(value="Alice Smith", source="test", confidence=0.8),
-        source="test",
-        observed_at=NOW,
-    )
-    engine.assert_identities([signal_alice])
-
-    # Second signal: new email + same URL + nearly identical name → score=0.85, below 0.99
-    signal_b = IdentitySignal(
-        identifiers=[
-            make_identifier(IdentifierType.email, "alice2@example.com"),
-            make_identifier(IdentifierType.url, "https://alice.io"),
-        ],
-        co_occurrence_context="test identity",
-        display_name=IdentityName(value="Alice Smith", source="test", confidence=0.8),
-        source="test",
-        observed_at=NOW,
-    )
-    engine.assert_identities([signal_b])
+def test_soft_key_match_explains_itself_in_candidate_reasons() -> None:
+    """Contract change (probabilistic-matching): the soft-key near miss is no longer written to
+    ``soft_match_log``; the queued candidate carries the full explanation instead."""
+    engine = make_engine()
+    for email in ("alice@example.com", "alice2@example.com"):
+        engine.assert_identities(
+            [
+                IdentitySignal(
+                    identifiers=[
+                        make_identifier(IdentifierType.email, email),
+                        make_identifier(IdentifierType.url, "https://alice.io"),
+                    ],
+                    co_occurrence_context="test identity",
+                    display_name=IdentityName(value="Alice Smith", source="test", confidence=0.8),
+                    source="test",
+                    observed_at=NOW,
+                )
+            ]
+        )
 
     conn = engine._conn_or_raise()
-    rows = conn.execute("SELECT score, reasons FROM soft_match_log").fetchall()
-    assert len(rows) >= 1, "Expected near-miss to be logged in soft_match_log"
-    score, reasons_json = rows[0]
-    assert score >= 0.40
-    reasons = _json.loads(reasons_json)
-    assert "soft_key_weight" in reasons
+    assert conn.execute("SELECT COUNT(*) FROM soft_match_log").fetchone()[0] == 0
+    [candidate] = engine.get_pending_candidates()
+    reasons = candidate["reasons"]
+    assert reasons["model_version"]
+    assert reasons["prior"] == 0.0001
+    assert candidate["score"] == reasons["posterior"]
+    assert {line["family"] for line in reasons["evidence"]} >= {"name", "email", "account"}
 
 
 # ---------------------------------------------------------------------------
@@ -1061,7 +1067,7 @@ def test_rare_name_with_distinct_hard_ids_surfaces_merge_candidate() -> None:
     assert engine.health()["person_count"] == 2
     candidates = engine.get_pending_candidates()
     assert len(candidates) == 1
-    assert candidates[0]["reasons"]["match_type"] == "rare_normalized_full_name"
+    assert candidates[0]["reasons"]["match_type"] == "exact_full_name"
 
 
 @pytest.mark.unit
