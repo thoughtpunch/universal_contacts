@@ -20,6 +20,7 @@ LOGGER_NAME = "universal_contacts"
 
 _boundary_logger = logging.getLogger(f"{LOGGER_NAME}.boundary")
 
+
 def _resolve_level(config: Any) -> int:
     raw = config if isinstance(config, str) else getattr(config, "log_level", None)
     if not raw:
