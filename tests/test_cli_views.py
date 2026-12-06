@@ -445,3 +445,16 @@ def test_search_text_lists_matches() -> None:
     result = _run(["search", "quorra"])
     assert result.exit_code == 0, result.output
     assert result.output.strip().splitlines() == [f"Quorra Vandt [{ID_A}]"]
+
+
+@pytest.mark.unit
+def test_list_text_without_imessage_records_skips_snippet_lookup(tmp_path: Path) -> None:
+    db, conn = _store(tmp_path)
+    _p(conn, ID_A, "Mail Only Person")
+    _i(conn, ID_A, "email", "mailonly@corp.example", "gmail")
+    conn.commit()
+    bp = _Backplane()
+    result = _run(["--db", db, "list"], obj={"backplane": bp})
+    assert result.exit_code == 0, result.output
+    assert "mailonly@corp.example" in result.output
+    assert bp.text_requests == []
