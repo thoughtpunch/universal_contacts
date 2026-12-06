@@ -1,0 +1,37 @@
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local data — never commit a people database or credentials
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+.env
+.env.*
+!.env.example
+.universal_contacts/
+
+# OS / editors
+.DS_Store
+.idea/
+.vscode/
+
+# Imports / exports of real records live outside the repo; these are a backstop
+/data/
+/import/
+/imports/
+/exports/
+*plaintext-export*/
+*.dump
+*.sql

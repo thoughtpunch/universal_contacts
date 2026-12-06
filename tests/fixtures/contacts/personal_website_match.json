@@ -1,0 +1,52 @@
+[
+  {
+    "identifiers": [
+      {
+        "identifier_type": "email",
+        "value": "gabe.rivera.work@gmail.com",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      },
+      {
+        "identifier_type": "url",
+        "value": "https://gaberivera.io",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "Gabe Rivera",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:00Z"
+  },
+  {
+    "identifiers": [
+      {
+        "identifier_type": "email",
+        "value": "gabe.rivera.personal@icloud.com",
+        "source": "google_contacts",
+        "observed_at": "2024-01-15T12:00:01Z"
+      },
+      {
+        "identifier_type": "url",
+        "value": "https://gaberivera.io",
+        "source": "google_contacts",
+        "observed_at": "2024-01-15T12:00:01Z"
+      }
+    ],
+    "co_occurrence_context": "Google Contacts identity",
+    "display_name": {
+      "value": "Gabe Rivera",
+      "source": "google_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "google_contacts",
+    "observed_at": "2024-01-15T12:00:01Z"
+  }
+]

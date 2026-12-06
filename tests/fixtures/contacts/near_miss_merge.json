@@ -1,0 +1,52 @@
+[
+  {
+    "identifiers": [
+      {
+        "identifier_type": "apple_contact_id",
+        "value": "contact-near-miss-A",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      },
+      {
+        "identifier_type": "url",
+        "value": "https://michaelch.io",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "Michael Chen",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:00Z"
+  },
+  {
+    "identifiers": [
+      {
+        "identifier_type": "apple_contact_id",
+        "value": "contact-near-miss-B",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:01Z"
+      },
+      {
+        "identifier_type": "url",
+        "value": "https://michaelch.io",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:01Z"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "Michael Chan",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:01Z"
+  }
+]

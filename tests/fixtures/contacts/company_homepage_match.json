@@ -1,0 +1,52 @@
+[
+  {
+    "identifiers": [
+      {
+        "identifier_type": "email",
+        "value": "alice.chen@acmecorp.com",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      },
+      {
+        "identifier_type": "url",
+        "value": "https://acmecorp.com",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "Alice Chen",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:00Z"
+  },
+  {
+    "identifiers": [
+      {
+        "identifier_type": "email",
+        "value": "bob.martinez@acmecorp.com",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:01Z"
+      },
+      {
+        "identifier_type": "url",
+        "value": "https://acmecorp.com",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:01Z"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "Bob Martinez",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:01Z"
+  }
+]

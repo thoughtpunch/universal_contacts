@@ -1,0 +1,40 @@
+[
+  {
+    "identifiers": [
+      {
+        "identifier_type": "apple_contact_id",
+        "value": "common-contact-A",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00+00:00"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "John Smith",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:00+00:00"
+  },
+  {
+    "identifiers": [
+      {
+        "identifier_type": "apple_contact_id",
+        "value": "common-contact-B",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00+00:00"
+      }
+    ],
+    "co_occurrence_context": "Apple Contacts identity",
+    "display_name": {
+      "value": "John Smith",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:00+00:00"
+  }
+]

@@ -1,0 +1,46 @@
+[
+  {
+    "identifiers": [
+      {
+        "identifier_type": "email",
+        "value": "marcus.chen@example.com",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      },
+      {
+        "identifier_type": "apple_contact_id",
+        "value": "contact-marcus-A",
+        "source": "apple_contacts",
+        "observed_at": "2024-01-15T12:00:00Z"
+      }
+    ],
+    "co_occurrence_context": "apple contacts identity",
+    "display_name": {
+      "value": "Marcus Chen",
+      "source": "apple_contacts",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_contacts",
+    "observed_at": "2024-01-15T12:00:00Z"
+  },
+  {
+    "identifiers": [
+      {
+        "identifier_type": "email",
+        "value": "marcus.chen@example.com",
+        "source": "apple_calendar",
+        "observed_at": "2024-01-15T12:00:01Z"
+      }
+    ],
+    "co_occurrence_context": "apple calendar identity",
+    "display_name": {
+      "value": "Marcus",
+      "source": "apple_calendar",
+      "confidence": 0.8,
+      "kind": "display_name"
+    },
+    "source": "apple_calendar",
+    "observed_at": "2024-01-15T12:00:01Z"
+  }
+]
