@@ -195,7 +195,17 @@ def test_mcp_session_tools():
             explained = await call("explain_match", candidate_id="reject")
             assert explained["score"] == 0.74 and explained["status"] == "pending"
             assert (await call("veto", candidate_id="reject"))["status"] == "rejected"
-            assert (await call("merge", candidate_id="accept"))["canonical_id"] == nerel
+            preview = (await call("explain_match", candidate_id="accept"))["merge_preview"]
+            refused = await session.call_tool(
+                "merge", {"candidate_id": "accept", "confirmation_token": "wrong"}
+            )
+            assert refused.isError
+            error = json.loads(refused.content[0].text.split(": ", 1)[1])
+            assert error["error"] == "MergeConfirmationError"
+            merged = await call(
+                "merge", candidate_id="accept", confirmation_token=preview["confirmation_token"]
+            )
+            assert merged["canonical_id"] == nerel
             assert storage.is_pair_vetoed(conn, nerel, silvi)
             assert (await call("explain_match", candidate_id="accept"))["status"] == "accepted"
             assert (await call("search_people", query="Lio"))["result"][0]["canonical_id"][
