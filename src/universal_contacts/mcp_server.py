@@ -1,7 +1,7 @@
 """Expose the contact engine to MCP clients (official SDK, stdio transport).
 
 Every contact operation an agent needs is here: look up, add, merge (owner-confirmed), find and
-review duplicates, split, assert owner facts, import and export. Read tools are annotated
+review duplicates, see and undo merges, split, assert owner facts, import and export. Read tools are annotated
 read-only; write tools are annotated destructive so clients can ask the user first. A person
 reference may be a canonical ID, an email, a phone number, or an exact name or alias.
 """
@@ -92,6 +92,7 @@ def create_server(engine: PeopleEngine) -> FastMCP:
         return {
             "person": person.model_dump(mode="json"),
             "owner_facts": engine.get_owner_facts(str(person.canonical_id)),
+            "merge_provenance": engine.get_person_merge_provenance(str(person.canonical_id)),
         }
 
     server.add_tool(get_person, name="whois", annotations=_READ)
@@ -127,21 +128,57 @@ def create_server(engine: PeopleEngine) -> FastMCP:
         return engine.find_duplicate_groups(fuzzy=include_similar_names)
 
     @server.tool(annotations=_READ)
-    def propose_merge(person_a: str, person_b: str) -> dict[str, Any]:
+    def propose_merge(person_a: str, person_b: str, override_veto: bool = False) -> dict[str, Any]:
         """Preview merging two people the user says are the same. Writes nothing.
 
         Show the returned summary to the user. If they agree, call merge_people with the same two
         references and the returned confirmation_token. ``blocked`` explains a refused merge.
+        Set ``override_veto`` only when the user explicitly wants to merge a pair they earlier
+        marked as different or un-merged; the preview then shows the earlier reason.
         """
-        return preview_merge(engine, person_a, person_b)
+        return preview_merge(engine, person_a, person_b, override_veto=override_veto)
 
     @server.tool(annotations=_DESTRUCTIVE)
-    def merge_people(person_a: str, person_b: str, confirmation_token: str) -> dict[str, Any]:
+    def merge_people(
+        person_a: str, person_b: str, confirmation_token: str, override_veto: bool = False
+    ) -> dict[str, Any]:
         """Merge two people after the user confirmed the propose_merge preview.
 
-        Refuses if either record changed since the preview; preview again in that case.
+        Refuses if either record changed since the preview; preview again in that case. Pass the
+        same ``override_veto`` as the preview. The result's merge_event_id can be undone.
         """
-        return confirm_merge(engine, person_a, person_b, confirmation_token, source="mcp")
+        return confirm_merge(
+            engine, person_a, person_b, confirmation_token, source="mcp",
+            override_veto=override_veto,
+        )
+
+    @server.tool(annotations=_READ)
+    def list_merges(reference: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """List recent merges, newest first: for everyone, or for one person and their lineage.
+
+        Each has an event_id, who was merged into whom, how and by what, and can_undo.
+        """
+        return engine.list_merges(reference, limit=limit)
+
+    @server.tool(annotations=_READ)
+    def preview_undo(merge_event_id: str) -> dict[str, Any]:
+        """Preview undoing one merge (see list_merges or get_person's merge_provenance).
+
+        Writes nothing. Show the summary to the user; if they agree, call undo_merge with the
+        returned confirmation_token. ``blocked`` and ``conflicts`` explain why an undo is refused.
+        """
+        return engine.preview_undo(merge_event_id)
+
+    @server.tool(annotations=_DESTRUCTIVE)
+    def undo_merge(
+        merge_event_id: str, confirmation_token: str, reason: str = "Owner undid merge"
+    ) -> dict[str, Any]:
+        """Undo a merge after the user confirmed the preview_undo preview.
+
+        Restores the merged-away person with exactly the identifiers that came from them and
+        marks the two as different people. Refuses if anything changed since the preview.
+        """
+        return engine.undo_merge(merge_event_id, confirmation_token, source="mcp", reason=reason)
 
     @server.tool(annotations=_DESTRUCTIVE)
     def add_contact(
@@ -205,7 +242,10 @@ def create_server(engine: PeopleEngine) -> FastMCP:
                 "Nothing was merged.",
                 details={"step": "merge", "user_action": "Call explain_match again."},
             )
-        return {"canonical_id": str(engine.accept_merge(candidate_id))}
+        winner = engine.accept_merge(
+            candidate_id, source="mcp", confirmation_token=confirmation_token
+        )
+        return {"canonical_id": str(winner)}
 
     @server.tool(annotations=_DESTRUCTIVE)
     def split(reference: str, identifier_ids: list[str]) -> dict[str, str | int]:

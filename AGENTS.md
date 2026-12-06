@@ -29,7 +29,8 @@ src/universal_contacts/
   engine.py            PeopleEngine — the public API (IdentitySink + PersonResolver)
   storage.py           schema + all SQL; functions take a sqlite3.Connection
   resolution.py        per-signal resolution, candidate generation, LLM disambiguation
-  scoring.py merge.py  scores; merge / split mechanics
+  scoring.py merge.py  scores; the one merge primitive (snapshot + soft delete), split
+  merge_undo.py        merge provenance listing; preview / exact undo of one merge
   normalization.py name_*.py classification.py   deterministic normalization
   enrichment.py        phone enrichment aggregation + cache
   llm_suggestion.py name_batch.py   LLM-assisted, candidate-only surfaces
@@ -77,9 +78,12 @@ needs an explicit decision from the owner, not a quiet edit.
    opinions — is scored and goes to the review queue (`merge_candidates`). Phonetic
    similarity is for candidate generation only and is capped below the auto-merge
    gate. An ambiguous hard-identifier match (two candidates) fails closed to no-match.
-3. **Provenance is never destroyed.** Merges append to `merge_log`; splits are
-   possible because the merged identifiers are snapshotted; corrections are an
-   append-only audit log. Do not add a code path that rewrites or deletes history.
+3. **Provenance is never destroyed.** Every merge path goes through
+   `merge.execute_merge`, which soft-deletes the absorbed person and appends one
+   `merge_log` event with a pre-merge snapshot; a merge can be undone exactly because
+   of that snapshot, and the undo is itself appended. Corrections are an append-only
+   audit log. Do not add a code path that hard-deletes a person in a merge, or that
+   rewrites or deletes history.
 4. **Vetoes survive re-ingest.** A rejected pair (`merge_veto`, `veto_pairs`) and a
    split must not be re-merged when the same source is imported again. Any new
    merge path must check vetoes first.

@@ -74,10 +74,12 @@ The SQLite database holds the full provenance, identifier history and owner fact
 | `import PATH [--format json\|csv\|vcard] [--source LABEL]` | Read a contact file. The extension determines the default format. |
 | `sync [--source apple_contacts]` | Sync Apple Contacts on macOS after `uv sync --extra macos`. |
 | `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. A reference is a canonical ID (or a prefix of at least 8 characters), email, phone, or an exact name or alias. A name shared by several people is refused with the candidates listed; nothing is guessed. |
-| `same-person REF REF [--yes]` | Merge two people you know are one ("Dan and Daniel are the same person"). Shows what will move and asks first. |
+| `same-person REF REF [--yes] [--override-veto]` | Merge two people you know are one ("Dan and Daniel are the same person"). Shows what will move and asks first. `--override-veto` merges a pair you earlier marked as different or un-merged. |
+| `merges [--person REF] [--limit N] [--json]` | List recent merges: event ID, date, what did it, who was merged into whom, and whether it is active or undone. |
+| `undo-merge EVENT_ID [--reason TEXT] [--yes] [--json]` | Undo one merge exactly. Shows what returns and asks first. The merged-away person comes back with the identifiers that came from them, and the pair is marked as different people so an import does not merge them again. Refuses, with the reason, if the record has changed in a way that rules out an exact undo. |
 | `dupes [--fuzzy] [--json]` | List likely duplicates: shared email or phone, identical names, and with `--fuzzy` similar names. |
 | `candidates`, `review`, `merge CANDIDATE_ID`, `veto CANDIDATE_ID` | Review and accept or reject candidate pairs. |
-| `history ID`, `split ID CONTACT_IDS...` | Inspect merge provenance and split source contact IDs. |
+| `history REF`, `split ID CONTACT_IDS...` | Inspect merge provenance (event IDs, source, `[undoable]`/`[undone]`) and split source contact IDs. `show` lists it too. |
 | `split --identifier-rows ID ROW_IDS...` | Split specific identifier rows. The MCP `list_identifiers` tool reports their IDs. |
 | `set-owner REF --confirm`, `whoami --json` | Confirm and inspect the owner. |
 | `assert alias REF --value NAME` | Record a searchable alias. |
@@ -107,11 +109,17 @@ client with the installed executable's absolute path.
 ```
 
 - Read tools: `search_people`, `get_person` (also `whois`), `list_identifiers`,
-  `list_candidates`, `explain_match`, `find_duplicates`, `propose_merge`, `export`.
+  `list_candidates`, `explain_match`, `find_duplicates`, `propose_merge`, `list_merges`,
+  `preview_undo`, `export`. `get_person` includes `merge_provenance`: each merge the
+  person was party to, with its event ID and whether it can be undone.
 - Write tools: `add_contact`, `add_identifier`, `remove_identifier`, `rename_person`,
-  `merge_people`, `merge` (a review candidate), `split`, `veto`, `assert_fact`,
-  `set_owner`, `import`. `import` accepts file contents and a format. `split` accepts
-  row IDs returned by `list_identifiers`.
+  `merge_people`, `merge` (a review candidate), `undo_merge`, `split`, `veto`,
+  `assert_fact`, `set_owner`, `import`. `import` accepts file contents and a format.
+  `split` accepts row IDs returned by `list_identifiers`.
+- Undoing a merge is two calls as well: `preview_undo(event_id)` returns what would be
+  restored and a `confirmation_token`, or `blocked` and `conflicts` when an exact undo
+  is not possible; then `undo_merge(event_id, token)`. An undone pair is not merged
+  again unless the person asks for `propose_merge(a, b, override_veto=true)`.
 - A person reference is a canonical ID, email, phone, or exact name or alias.
 - "These two are the same person" is two calls, so a person confirms it:
   `propose_merge(a, b)` returns a summary and a `confirmation_token` and writes nothing;

@@ -54,3 +54,15 @@ class IdentityProjectionVersionError(PeopleError):
     resolver semantics — replaying it could silently serve outcomes this resolver would never
     produce. Fail closed with the repair command (identity-projection-replay-contract).
     """
+
+
+class MergeEventNotFoundError(PeopleError):
+    """Raised when no ``merge_log`` event has the given event ID."""
+
+
+class UndoConflictError(MergeError):
+    """Raised when a merge cannot be undone exactly as recorded.
+
+    ``details["conflicts"]`` lists every blocking condition with its ``code``;
+    ``details["blocking_event_id"]`` names the later merge to undo first, when there is one.
+    """

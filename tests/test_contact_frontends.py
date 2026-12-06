@@ -123,6 +123,8 @@ def test_mcp_session_tools():
                 "explain_match",
                 "find_duplicates",
                 "propose_merge",
+                "list_merges",
+                "preview_undo",
                 "export",
             }
             write = {
@@ -133,6 +135,7 @@ def test_mcp_session_tools():
                 "set_owner",
                 "import",
                 "merge_people",
+                "undo_merge",
                 "add_contact",
                 "add_identifier",
                 "remove_identifier",

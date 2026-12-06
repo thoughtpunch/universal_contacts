@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 from typing import Any, cast
 
 import universal_contacts.merge as merge_ops
-from universal_contacts import name_batch, resolution, storage
+from universal_contacts import merge_undo, name_batch, resolution, storage
 from universal_contacts.bootstrap.bootstrap import OwnerGroundTruthBootstrap
 from universal_contacts.bootstrap.signals import HeldOwnerSignal
 from universal_contacts.classification import classify_entity_kind
@@ -748,11 +748,23 @@ class PeopleEngine(BaseEngine):
         # distinct person is the owner) is held back and surfaced for review.
         candidate_hard_keys = self._has_independent_hard_key(conn, canonical_id_str)
         if high_trust or not candidate_hard_keys:
-            conn.execute(
-                "UPDATE OR IGNORE identifiers SET canonical_id = ? WHERE canonical_id = ?",
-                (current_owner, canonical_id_str),
+            if storage.person_pair_blocked(conn, current_owner, canonical_id_str):
+                # Vetoes survive re-ingest: the owner said this record is not them (or undid
+                # this very fold), so a later self-signal never folds it back in.
+                logger.info("owner_fold_blocked_veto", extra={"source": signal.source})
+                return canonical_id_str
+            merge_ops.execute_merge(
+                conn,
+                survivor_id=current_owner,
+                absorbed_id=canonical_id_str,
+                reason=f"owner self-signal via {signal.source}",
+                now=now,
+                merge_type="owner_fold",
+                source=f"import:{signal.source}",
+                require_live=False,
+                pair_candidate_status="superseded",
+                fts_available=self._fts_available,
             )
-            storage.soft_delete_person(conn, canonical_id_str, current_owner, now)
             logger.info(
                 "owner_identity_merged" if high_trust else "owner_self_consolidated",
                 extra={
@@ -1582,9 +1594,12 @@ class PeopleEngine(BaseEngine):
         rows off merged-away canonicals. Each row: ``seq``, ``merged_from``, ``merged_into``.
         """
         conn = self._conn_or_raise()
+        # Forward merges that still stand: a split or an undo row is not "A became B", and a
+        # merge that was undone never should be applied downstream.
         rows = conn.execute(
-            "SELECT seq, merged_from_canonical_id, merged_into_canonical_id "
-            "FROM merge_log WHERE seq > ? ORDER BY seq ASC",
+            "SELECT m.seq, m.merged_from_canonical_id, m.merged_into_canonical_id "
+            f"FROM merge_log m WHERE m.seq > ? AND {storage.ACTIVE_MERGE_SQL.format(m='m')} "
+            "ORDER BY m.seq ASC",
             (int(min_seq),),
         ).fetchall()
         return [
@@ -1611,8 +1626,17 @@ class PeopleEngine(BaseEngine):
 
     # ── Merge review API ──────────────────────────────────────────────────────
 
-    def accept_merge(self, candidate_id: str) -> CanonicalID:
+    def accept_merge(
+        self,
+        candidate_id: str,
+        *,
+        source: str = "owner",
+        confirmation_token: str | None = None,
+    ) -> CanonicalID:
         """Accept a pending merge candidate, execute the merge, and return the winner.
+
+        ``source`` (``cli``, ``mcp``, …) and the confirmation token, if the caller previewed
+        the merge, are recorded on the merge event.
 
         Raises:
             CandidateNotFoundError: candidate_id does not exist.
@@ -1629,6 +1653,8 @@ class PeopleEngine(BaseEngine):
                 "accept_merge",
                 now,
                 self._fts_available,
+                source=source,
+                confirmation_token=confirmation_token,
             )
         return CanonicalID(value=_uuid_from_str(winner_id))
 
@@ -2925,18 +2951,21 @@ class PeopleEngine(BaseEngine):
         source: str,
         *,
         precondition: Callable[[], None] | None = None,
+        confirmation_token: str | None = None,
+        override_veto: bool = False,
     ) -> str:
         """Merge canonical B into canonical A. A is kept; B is soft-deleted. Returns correction_id.
 
-        Transfer algorithm:
-        1. Validate both exist and are active.
-        2. Transfer B's identifiers to A.
-        3. Soft-delete B (is_active=0, merged_into_canonical_id=A).
-        4. Write audit log.
+        The merge runs through the one merge primitive (``merge.execute_merge``) under a write
+        lock: B's identifier rows move to A, B is soft-deleted, and exactly one ``merge_log``
+        event with a pre-merge snapshot is appended, so the merge can be undone
+        (:meth:`preview_undo` / :meth:`undo_merge`). ``override_veto`` lets the owner merge a
+        pair an earlier veto blocks; the override is recorded as a ``veto_override`` correction.
+        The ``merge`` correction's ``new_value`` is the merge event ID.
 
         Raises:
             PersonNotFoundError: either ID not found or inactive.
-            MergeError: A==B, B is the owner, or an owner veto blocks the pair.
+            MergeError: A==B, B is the owner, or a veto blocks the pair.
 
         """
         if person_id_a == person_id_b:
@@ -2950,74 +2979,41 @@ class PeopleEngine(BaseEngine):
         conn = self._conn_or_raise()
         now = self._get_now()
 
-        person_a = storage.get_person(conn, person_id_a)
-        if person_a is None or not person_a.get("is_active", 1):
-            raise PersonNotFoundError(
-                f"Person A not found or is already merged-away: {person_id_a}",
-                details={"canonical_id": person_id_a, "user_action": _MERGE_GONE_ACTION},
-            )
-        person_b = storage.get_person(conn, person_id_b)
-        if person_b is None or not person_b.get("is_active", 1):
-            raise PersonNotFoundError(
-                f"Person B not found or is already merged-away: {person_id_b}",
-                details={"canonical_id": person_id_b, "user_action": _MERGE_GONE_ACTION},
-            )
+        for label, person_id in (("A", person_id_a), ("B", person_id_b)):
+            person = storage.get_person(conn, person_id)
+            if person is None or not person.get("is_active", 1):
+                raise PersonNotFoundError(
+                    f"Person {label} not found or is already merged-away: {person_id}",
+                    details={"canonical_id": person_id, "user_action": _MERGE_GONE_ACTION},
+                )
+
         with conn:
             conn.execute("BEGIN IMMEDIATE")
-            if not all(storage.is_live_person(conn, cid) for cid in (person_id_a, person_id_b)):
-                raise PersonNotFoundError("Both people must be active to merge.")
             # Checked under the write lock, so nothing can change between check and merge.
             if precondition is not None:
                 precondition()
-            if storage.get_owner_id(conn) == person_id_b:
-                raise MergeError("The owner must be the surviving person.")
-            if storage.person_pair_blocked(conn, person_id_a, person_id_b):
-                raise MergeError("An owner veto prohibits this merge.")
-            storage.carry_person_vetoes(conn, person_id_a, person_id_b, now)
-            storage.carry_name_variants(conn, person_id_a, person_id_b)
-            # Transfer all of B's identifiers to A (conflicts ignored — UNIQUE constraint)
-            conn.execute(
-                "UPDATE OR IGNORE identifiers SET canonical_id = ? WHERE canonical_id = ?",
-                (person_id_a, person_id_b),
+            overridden = (
+                storage.pair_veto_reasons(conn, person_id_a, person_id_b) if override_veto else []
             )
-            # Keep the projection replay cache truthful: stored outcomes for the absorbed
-            # canonical answer with the winner (identity-projection-replay-contract).
-            storage.repoint_identity_projections(conn, person_id_b, person_id_a)
-            # The search index follows the durable identifiers: the survivor answers for every
-            # address it absorbed, the merged-away person answers for none (surface agreement).
-            storage.refresh_fts_for_person(conn, person_id_a, self._fts_available)
-            storage.delete_fts_for_person(conn, person_id_b, self._fts_available)
-            # The merge_log is the DURABLE EVENT STREAM downstream stores consume (the backplane's
-            # identity-merge healing walks it by watermark to repoint relationship evidence,
-            # dyad metrics and perception atoms off the absorbed canonical). ``accept_merge``
-            # already wrote it; this owner-driven merge did NOT — so an owner who merged two
-            # fragmented records through the corrections API kept a permanently split relationship
-            # history (their evidence stayed keyed on the merged-away person, so cadence, duration
-            # and the "what I read" receipt never recombined), and surfaces joining by identifier
-            # disagreed with surfaces joining by canonical id about the same person (RZI-003/008).
-            # Found independently by the FIX-001 correction journey and the surface-agreement
-            # journey, 2026-08-27. Exactly ONE row per merge: this is an event stream, and a
-            # duplicated event is a lie about what happened even where the consumer is idempotent.
-            storage.insert_merge_log_row(
+            # The merge_log is the DURABLE EVENT STREAM downstream stores consume (the
+            # backplane's identity-merge healing walks it by watermark to repoint relationship
+            # evidence, dyad metrics and perception atoms off the absorbed canonical). Exactly
+            # ONE row per merge: a duplicated event is a lie about what happened.
+            event = merge_ops.execute_merge(
                 conn,
-                person_id_b,
-                person_id_a,
-                reason,
-                now,
-                "owner_correction",
-                1.0,
-                storage.get_apple_contact_ids(conn, person_id_a),
+                survivor_id=person_id_a,
+                absorbed_id=person_id_b,
+                reason=reason,
+                now=now,
+                merge_type="owner_correction",
+                source=source,
+                confidence=1.0,
+                confirmation_token=confirmation_token,
+                override_veto=override_veto,
+                # The owner just answered this pair's own review question through another door.
+                pair_candidate_status="merged",
+                fts_available=self._fts_available,
             )
-            # The owner just answered this pair's own review question through another door;
-            # record it as merged before the soft delete retires B's other open questions.
-            conn.execute(
-                "UPDATE merge_candidates SET status = 'merged' WHERE canonical_pair_key = ? "
-                "AND status IN ('pending', 'asked')",
-                (storage.canonical_pair_key(person_id_a, person_id_b),),
-            )
-            # Soft-delete B
-            storage.soft_delete_person(conn, person_id_b, person_id_a, now)
-            # Write audit log
             correction_id = storage.write_correction(
                 conn,
                 correction_type="merge",
@@ -3026,7 +3022,20 @@ class PeopleEngine(BaseEngine):
                 source=source,
                 now=now,
                 entity_b_canonical_id=person_id_b,
+                new_value=event.event_id,
             )
+            if overridden:
+                storage.write_correction(
+                    conn,
+                    correction_type="veto_override",
+                    entity_canonical_id=person_id_a,
+                    reason=reason,
+                    source=source,
+                    now=now,
+                    entity_b_canonical_id=person_id_b,
+                    old_value="; ".join(overridden),
+                    new_value=event.event_id,
+                )
 
         logger.info(
             "persons_merged",
@@ -3034,9 +3043,90 @@ class PeopleEngine(BaseEngine):
                 "winner": person_id_a,
                 "absorbed": person_id_b,
                 "correction_id": correction_id,
+                "veto_overridden": bool(overridden),
             },
         )
         return correction_id
+
+    # ── Merge provenance and undo ─────────────────────────────────────────────
+
+    def list_merges(self, reference: str | None = None, *, limit: int = 20) -> list[dict[str, Any]]:
+        """Recent merge events, newest first — for the whole store or one person's lineage.
+
+        ``reference`` is anything :meth:`resolve_reference` accepts. Each event says who was
+        merged into whom, how, by what, and whether it can be undone.
+        """
+        canonical_id = self.require_person_id(reference) if reference else None
+        return merge_undo.list_merges(
+            self._conn_or_raise(), canonical_id, max(1, min(int(limit), 500))
+        )
+
+    def get_person_merge_provenance(self, canonical_id: str) -> list[dict[str, Any]]:
+        """The merges this person was party to, newest first, each with a one-line summary."""
+        return merge_undo.person_merge_provenance(self._conn_or_raise(), canonical_id)
+
+    def get_merge_history_for_person(self, canonical_id: str) -> list[dict[str, Any]]:
+        """Every ``merge_log`` row naming this person, newest first — merges, splits and undos.
+
+        Works for a person who was merged away too (their history is the point). Each row
+        carries its ``event_id``, ``source``, ``identifiers_moved``, ``undone_by_event_id`` and
+        ``can_undo``.
+        """
+        return merge_undo.history_rows(self._conn_or_raise(), canonical_id)
+
+    def preview_undo(self, merge_event_id: str) -> dict[str, Any]:
+        """Describe what undoing one merge would restore, without writing anything.
+
+        Returns the conflicts that block the undo (``blocked``/``conflicts``), or a
+        ``confirmation_token`` bound to the current state of everything the undo touches.
+
+        Raises:
+            MergeEventNotFoundError: no merge event has this ID.
+
+        """
+        return merge_undo.preview_undo(self._conn_or_raise(), merge_event_id)
+
+    def undo_merge(
+        self,
+        merge_event_id: str,
+        confirmation_token: str,
+        *,
+        source: str,
+        reason: str = "Owner undid merge",
+    ) -> dict[str, Any]:
+        """Undo one recorded merge exactly, after the caller confirmed :meth:`preview_undo`.
+
+        The conflict check, the token comparison and every write run in one ``BEGIN
+        IMMEDIATE`` transaction; any failure leaves the store untouched. The pair is vetoed
+        afterwards, so a later import does not merge them again.
+
+        Raises:
+            MergeEventNotFoundError: no merge event has this ID.
+            UndoConflictError: the merge cannot be undone as recorded (``details["conflicts"]``).
+            MergeConfirmationError: the token does not match the current state.
+
+        """
+        conn = self._conn_or_raise()
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            result = merge_undo.undo_merge(
+                conn,
+                merge_event_id,
+                confirmation_token,
+                source=source,
+                reason=reason,
+                now=self._get_now(),
+                fts_available=self._fts_available,
+            )
+        logger.info(
+            "merge_undone",
+            extra={
+                "source": source,
+                "identifiers_restored": result["identifiers_restored"],
+                "candidates_reopened": result["candidates_reopened"],
+            },
+        )
+        return result
 
     def merge_persons_split_person(
         self,

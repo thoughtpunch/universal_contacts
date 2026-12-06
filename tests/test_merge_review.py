@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 
+from universal_contacts import storage
 from universal_contacts.engine import PeopleEngine
 from universal_contacts.errors import CandidateNotFoundError, InvalidCandidateStateError
 from universal_contacts.schemas.evidence import IdentitySignal
@@ -418,15 +419,18 @@ def test_accept_merge_identifiers_consolidated() -> None:
     assert "contact-aic-A" in ident_values
     assert "contact-aic-B" in ident_values
 
-    # Loser no longer exists
+    # Loser is soft-deleted (never hard-deleted): the row stays as merge provenance.
     conn = engine._conn_or_raise()
     loser_id = (
         candidate["a_canonical_id"]
         if str(winner_id.value) == candidate["b_canonical_id"]
         else candidate["b_canonical_id"]
     )
-    row = conn.execute("SELECT id FROM persons WHERE id = ?", (loser_id,)).fetchone()
-    assert row is None
+    row = conn.execute(
+        "SELECT is_active, merged_into_canonical_id FROM persons WHERE id = ?", (loser_id,)
+    ).fetchone()
+    assert row == (0, str(winner_id.value))
+    assert not storage.is_live_person(conn, loser_id)
 
 
 # ---------------------------------------------------------------------------

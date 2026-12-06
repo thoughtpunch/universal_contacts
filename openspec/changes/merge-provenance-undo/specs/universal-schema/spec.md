@@ -13,3 +13,18 @@ The store SHALL record every merge, split, and merge undo in `merge_log` with en
 - **WHEN** a merge candidate is rejected, a person is split, a merge is undone, or a shared hard identifier is quarantined
 - **THEN** `merge_veto` stores source-item barriers (`seq`, `a_source_item_id`, `b_source_item_id`, `vetoed_at`, `reason`, `created_at`, `updated_at`, `UNIQUE(a_source_item_id, b_source_item_id)`)
 - **AND** `veto_pairs` stores canonical-level barriers (`a_canonical_id`, `b_canonical_id`, `vetoed_at`, `reason`, `created_at`, `updated_at`, `PRIMARY KEY (a_canonical_id, b_canonical_id)`)
+
+### Requirement: Durable candidate findings and projection replay state
+The store SHALL persist raw asserted signals in `identity_candidate_findings`, track projection replay outcomes in `identity_projection_state`, and keep owner-authored merge provenance through a destructive projection reset.
+
+#### Scenario: Append-only candidate findings and replay state schema
+- **WHEN** identity signals are asserted and projected
+- **THEN** `identity_candidate_findings` stores `id` (PK), `content_hash`, `signal_json`, `source`, `observed_at`, `emitted_at`, `created_at`, and `updated_at` (indexed on `emitted_at` and `source`)
+- **AND** `identity_projection_state` stores `finding_id` (PK FK `identity_candidate_findings(id)`), `canonical_id`, `status`, `projected_at`, `error`, `input_digest`, `projection_version`, `replay_hits`, `resolve_count`, `last_replayed_at`, `created_at`, and `updated_at` (indexed on `status`, `input_digest`, and `canonical_id`)
+
+#### Scenario: Destructive projection reset preserves durable ledgers
+- **WHEN** `reset_identity_projection()` clears derived projection tables for a replay rebuild
+- **THEN** it deletes every row from `identity_projection_state`, `identifiers`, `name_variants`, `soft_match_log`, `merge_candidates`, `persons`, and `persons_fts`
+- **AND** from `merge_log` it deletes only merge events the replay re-derives: automatic hard-identifier, name-only and soft merges and owner folds (`source` is `auto` or `import:<label>`, or a legacy row with no `source` whose `merge_type` is `hard`, `name_only` or `owner_fold` or whose `merged_from_canonical_id` is `incoming`)
+- **AND** it never deletes an owner merge (`merge_type = 'owner_correction'`), a candidate a person accepted (`merge_type = 'soft'` with an owner `source`), a split, an undo event, a merge that an undo event refers to, or any of their snapshots
+- **AND** durable logs and owner ledgers (`identity_candidate_findings`, `corrections`, `merge_veto`, `veto_pairs`, `entity_kind_assertions`, `directory_cards`, `directory_identifiers`, `sync_state`, `phone_enrichment`, `family_candidate_suggestions`) remain intact
