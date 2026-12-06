@@ -489,17 +489,10 @@ class PeopleEngine(BaseEngine):
         replay_log("identity_projection_replay", extra=counters)
 
         results: list[CanonicalID] = []
-        for idx, canonical_str in enumerate(resolved):
-            if canonical_str is None:
-                raise EngineNotReadyError(
-                    "Identity candidate was asserted but not projected",
-                    details={
-                        "step": "assert_identities",
-                        "signal_index": idx,
-                        "user_action": "Run the identity PROJECT beat and retry.",
-                        "fix_commands": [],
-                    },
-                )
+        for canonical_str in resolved:
+            # Every index is assigned above: a replay hit stores its canonical, and every other
+            # index is in miss_indices, whose loop stores process_signal's str result.
+            assert canonical_str is not None
             results.append(CanonicalID(value=_uuid_from_str(canonical_str)))
 
         # Mail-ingest (and any email-backed source) trigger: queue name-candidate inference for
@@ -2249,23 +2242,23 @@ class PeopleEngine(BaseEngine):
             resolved = self.assert_identities([signal])
         finally:
             self._in_directory_activation = was_activating
-        canonical = str(resolved[0]) if resolved else None
-        if canonical is not None:
-            with conn:
-                # A previously-demoted person re-entering the owner's life revives (D12) —
-                # forget stays tombstoned (revive refuses forgotten rows).
-                storage.revive_person_row(conn, canonical, iso_utc(now))
-                storage.mark_directory_card_activated(
-                    conn, source, card_id, canonical, provenance, iso_utc(now)
-                )
-                # The activation beat runs the near-duplicate name review the bulk path used
-                # to produce at assert time (Cathy/Kathy) — candidates only, never a merge.
-                if display:
-                    resolution.queue_activation_name_review(conn, canonical, display, iso_utc(now))
-            logger.info(
-                "directory_card_activated",
-                extra={"provenance": provenance, "card_id_prefix": card_id[:8]},
+        # assert_identities returns exactly one canonical per signal (or raises).
+        canonical = str(resolved[0])
+        with conn:
+            # A previously-demoted person re-entering the owner's life revives (D12) —
+            # forget stays tombstoned (revive refuses forgotten rows).
+            storage.revive_person_row(conn, canonical, iso_utc(now))
+            storage.mark_directory_card_activated(
+                conn, source, card_id, canonical, provenance, iso_utc(now)
             )
+            # The activation beat runs the near-duplicate name review the bulk path used
+            # to produce at assert time (Cathy/Kathy) — candidates only, never a merge.
+            if display:
+                resolution.queue_activation_name_review(conn, canonical, display, iso_utc(now))
+        logger.info(
+            "directory_card_activated",
+            extra={"provenance": provenance, "card_id_prefix": card_id[:8]},
+        )
         return canonical
 
     def find_or_activate_person(
@@ -2300,10 +2293,11 @@ class PeopleEngine(BaseEngine):
         activated_ids: list[str] = []
         result_canonical: str | None = None
         for card in cards:
+            # Never None here: the card row exists (it was just joined), carries at least the
+            # identifier it was found by, and activation returns a canonical per signal.
             got = self._activate_card(card["source"], card["card_id"], "interaction", now)
-            if got is not None:
-                activated_ids.append(card["card_id"])
-                result_canonical = result_canonical or got
+            activated_ids.append(card["card_id"])
+            result_canonical = result_canonical or got
         if result_canonical is not None:
             return {
                 "canonical_id": result_canonical,
@@ -2908,7 +2902,7 @@ class PeopleEngine(BaseEngine):
 
         Raises:
             PersonNotFoundError: either ID not found or inactive.
-            MergeError: A==B, or A is already merged-away.
+            MergeError: A==B, B is the owner, or an owner veto blocks the pair.
 
         """
         if person_id_a == person_id_b:
@@ -2934,12 +2928,6 @@ class PeopleEngine(BaseEngine):
                 f"Person B not found or is already merged-away: {person_id_b}",
                 details={"canonical_id": person_id_b, "user_action": _MERGE_GONE_ACTION},
             )
-        if not person_a.get("is_active", 1):
-            raise MergeError(
-                f"Person A ({person_id_a}) is already merged-away and cannot be a merge target.",
-                details={"canonical_id": person_id_a},
-            )
-
         with conn:
             conn.execute("BEGIN IMMEDIATE")
             if not all(storage.is_live_person(conn, cid) for cid in (person_id_a, person_id_b)):
