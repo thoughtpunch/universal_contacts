@@ -155,9 +155,9 @@ def _resolve_canonical(conn: object, prefix: str) -> str:
     return cast(str, rows[0][0])
 
 
-import contextlib  # noqa: E402
+import contextlib
 
-from universal_contacts.providers import REGISTRY as _PEOPLE_REGISTRY  # noqa: E402
+from universal_contacts.providers import REGISTRY as _PEOPLE_REGISTRY
 
 _PEOPLE_SOURCE_CHOICES = [*list(_PEOPLE_REGISTRY.keys()), "all"]
 
@@ -1751,7 +1751,7 @@ def name_variants_cmd(canonical_id: str, db_path: str | None, as_json: bool) -> 
 
 
 @cli.command("corrections")
-@click.option("--entity-id", default=None, help="Filter by canonical person ID.")
+@click.option("--entity-id", "entity_canonical_id", default=None, help="Filter by canonical person ID.")
 @click.option("--limit", default=50, show_default=True, help="Max rows to return.")
 @click.option("--offset", default=0, show_default=True, help="Row offset for pagination.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
