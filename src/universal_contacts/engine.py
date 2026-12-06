@@ -221,7 +221,7 @@ class PeopleEngine(BaseEngine):
         conn = self._conn
 
         storage.create_tables(conn)
-        self._rekey_email_family(conn)
+        self._repair_derived_state(conn)
 
         # Try to create FTS5 virtual table for search
         try:
@@ -248,13 +248,20 @@ class PeopleEngine(BaseEngine):
         conn.commit()
         self._ready = True
 
-    def _rekey_email_family(self, conn: sqlite3.Connection) -> None:
-        """Bring stored email-family keys to the one family normalizer; queue collisions.
+    def _repair_derived_state(self, conn: sqlite3.Connection) -> None:
+        """Idempotent start-up repairs of derived state (no schema change).
+
+        Returns falsely-closed review candidates to the queue, then brings stored
+        email-family keys to the one family normalizer and queues any collision.
 
         Idempotent and transactional (derived ``normalized_value`` only). Two people found
         holding one mailbox are never merged here — the pair goes to the review queue.
         """
         now = self._get_now()
+        with conn:
+            reopened = storage.reopen_unbacked_merged_candidates(conn)
+        if reopened:
+            logger.info("unbacked_merged_candidates_reopened", extra={"count": reopened})
         with conn:
             summary = storage.rekey_email_family_identifiers(conn, now)
             pairs = [

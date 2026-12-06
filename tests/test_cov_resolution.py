@@ -314,7 +314,8 @@ def test_repeat_soft_match_with_new_evidence_is_another_person_not_an_attach() -
     assert again not in {existing, newcomer}
     assert _live_ids(engine) == {existing, newcomer, again}
 
-    # A hard-key observation of the incumbent that also carries the newcomer's value confirms.
+    # A hard-key observation of the incumbent that also carries the newcomer's value does NOT
+    # close their question: nothing was merged, so the candidate stays for the owner.
     engine_conn = engine._conn_or_raise()
     with engine_conn:
         storage.insert_identifier(
@@ -328,8 +329,9 @@ def test_repeat_soft_match_with_new_evidence_is_another_person_not_an_attach() -
     confirmed = _process(engine, _sig([(E, "zq@quill.example"), (ORG, "Quorbex Labs")], RARE))
     assert confirmed == existing
     cand = next(c for c in _candidates(engine) if {c["a"], c["b"]} == {existing, newcomer})
-    assert cand["status"] == "merged"
-    assert cand["evidence"][-1]["kind"] == "hard_key_confirm"
+    assert cand["status"] == "pending"
+    assert all(entry["kind"] != "hard_key_confirm" for entry in cand["evidence"])
+    assert _live_ids(engine) >= {existing, newcomer}
 
 
 def _two_soft_holders(engine: PeopleEngine, name_a: str, name_b: str) -> tuple[str, str]:

@@ -1247,20 +1247,8 @@ def process_signal(
                 now,
                 fts_available=fts_available,
             )
-        # Task 2.9: hard-key confirmation — update any pending candidates for this canonical
-        norm_vals = [v for _, v in normalized_pairs]
-        pending_cands = storage.get_pending_candidates_matching_identifiers(conn, norm_vals)
-        for cand in pending_cands:
-            if cand["a_canonical_id"] == canonical_id_str and cand["status"] == "pending":
-                confirm_entry = {
-                    "ts": now,
-                    "source": signal.source,
-                    "kind": "hard_key_confirm",
-                    "score": 1.0,
-                    "detail": "hard-key identifier match confirmed same person",
-                }
-                storage.append_candidate_evidence(conn, cand["id"], confirm_entry, 1.0)
-                storage.update_candidate_status(conn, cand["id"], "merged")
+        # A review candidate is closed as ``merged`` only by ``execute_merge``, for the exact
+        # pair, inside the merge transaction — never by a value two live people share.
         _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
         return canonical_id_str
 

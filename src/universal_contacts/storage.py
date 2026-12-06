@@ -2953,52 +2953,37 @@ def count_veto_pairs(conn: sqlite3.Connection) -> int:
     return row[0] if row else 0
 
 
-def get_pending_candidates_matching_identifiers(
-    conn: sqlite3.Connection,
-    identifier_values: list[str],
-) -> list[dict[str, Any]]:
-    """Return merge_candidates rows where entity_b has any of the given identifier values.
+def reopen_unbacked_merged_candidates(conn: sqlite3.Connection) -> int:
+    """Return to review every ``merged`` candidate that no merge ever backed.
 
-    Looks up canonical IDs that own any of the identifier_values, then finds
-    pending candidates where b_canonical_id matches any of those canonical IDs.
+    Ingest used to mark a pending pair ``merged`` when a later record carried a value both
+    people held, without merging them. Such a row names two people who are both still live
+    and has no merge event between them. It goes back to ``pending`` — unless the owner has
+    already vetoed the pair, which is their decision and stays as it is. Idempotent. Does NOT
+    commit: the caller owns the transaction.
     """
-    if not identifier_values:
-        return []
-    placeholders = ",".join("?" * len(identifier_values))
-    canonical_ids = [
-        row[0]
-        for row in conn.execute(
-            f"SELECT DISTINCT canonical_id FROM identifiers"
-            f" WHERE normalized_value IN ({placeholders})",
-            identifier_values,
-        ).fetchall()
-    ]
-    if not canonical_ids:
-        return []
-    cid_placeholders = ",".join("?" * len(canonical_ids))
-    rows = conn.execute(
-        f"""SELECT id, a_canonical_id, b_canonical_id, score, reasons, status, created_at,
-                   evidence_log, re_evaluated_at, veto_reason
-            FROM merge_candidates
-            WHERE b_canonical_id IN ({cid_placeholders}) AND status = 'pending'
-            ORDER BY score DESC""",
-        canonical_ids,
-    ).fetchall()
-    return [
-        {
-            "id": r[0],
-            "a_canonical_id": r[1],
-            "b_canonical_id": r[2],
-            "score": r[3],
-            "reasons": json.loads(r[4]) if r[4] else {},
-            "status": r[5],
-            "created_at": r[6],
-            "evidence_log": json.loads(r[7]) if r[7] else [],
-            "re_evaluated_at": r[8],
-            "veto_reason": r[9],
-        }
-        for r in rows
-    ]
+    live = _live_person_sql
+    cursor = conn.execute(
+        f"""UPDATE merge_candidates SET status = 'pending'
+            WHERE status = 'merged'
+              AND EXISTS (SELECT 1 FROM persons a
+                          WHERE a.id = merge_candidates.a_canonical_id AND {live("a")})
+              AND EXISTS (SELECT 1 FROM persons b
+                          WHERE b.id = merge_candidates.b_canonical_id AND {live("b")})
+              AND NOT EXISTS (
+                  SELECT 1 FROM merge_log m
+                  WHERE (m.merged_from_canonical_id = merge_candidates.a_canonical_id
+                         AND m.merged_into_canonical_id = merge_candidates.b_canonical_id)
+                     OR (m.merged_from_canonical_id = merge_candidates.b_canonical_id
+                         AND m.merged_into_canonical_id = merge_candidates.a_canonical_id))
+              AND NOT EXISTS (
+                  SELECT 1 FROM veto_pairs v
+                  WHERE v.a_canonical_id = min(merge_candidates.a_canonical_id,
+                                               merge_candidates.b_canonical_id)
+                    AND v.b_canonical_id = max(merge_candidates.a_canonical_id,
+                                               merge_candidates.b_canonical_id))"""
+    )
+    return int(cursor.rowcount)
 
 
 def append_candidate_evidence(

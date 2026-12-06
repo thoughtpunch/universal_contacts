@@ -142,8 +142,6 @@ def test_empty_batches_touch_nothing() -> None:
     conn = engine._conn_or_raise()
     storage.record_identity_replay_hits(conn, [], NOW_S)
     assert storage.invalidate_identity_projections_for_canonicals(conn, []) == 0
-    assert storage.get_pending_candidates_matching_identifiers(conn, []) == []
-    assert storage.get_pending_candidates_matching_identifiers(conn, ["nobody@x.example"]) == []
     assert storage.lookup_opaque_name_stubs(conn, "   ") == []
     assert storage.find_live_ids_by_name_variant(conn, "  ", exact=True, limit=5) == []
     assert storage.remove_absent_directory_cards(conn, "apple_contacts", set()) == 0
