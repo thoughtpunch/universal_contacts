@@ -51,7 +51,7 @@ _LINE_TYPE_MAP: dict[int, str] = {
 }
 
 #: Trailing signature after an en/em/hyphen dash: "Thanks, - Dr. Smith" / "- Jane Doe"
-_DASH_SIGNATURE = re.compile(r"[–—-]\s*([A-Z][A-Za-z0-9.'&\- ]{1,60})\s*$")  # noqa: RUF001 — intentionally matches en/em dashes
+_DASH_SIGNATURE = re.compile(r"[–—-]\s*([A-Z][A-Za-z0-9.'&\- ]{1,60})\s*$")
 #: "Sent from John" / "Regards, Jane Doe" / "Thanks, Bob"
 _LEADIN_SIGNATURE = re.compile(
     r"^(?:Sent from|Regards,?|Best,?|Thanks,?|Cheers,?)\s+([A-Z][A-Za-z0-9.'&\- ]{1,60})\s*$"
@@ -92,20 +92,16 @@ class LocalHeuristicsProvider:
         now: datetime,
     ) -> EnrichmentResult | None:
         """Return geolocation + best free name for ``number``, or None if unparseable."""
-        try:
-            parsed = phonenumbers.parse(number, self._default_country)
-        except phonenumbers.NumberParseException:
-            logger.debug("local_heuristics: unparseable number", extra={"number": number})
-            return None
-        if not phonenumbers.is_possible_number(parsed):
-            return None
-
         # E.164 key via the single canonical normalizer (RZI-014/E029) so the enrichment key
-        # equals the people-engine stored key. parsed is still used below for geo/carrier/tz
-        # lookups (those phonenumbers uses are not E.164 formatting and are not centralized).
+        # equals the people-engine stored key. It is also the parse + is_possible_number gate:
+        # None means the number is unparseable or not a possible number.
         normalized = normalize_phone_e164(number, default_region=self._default_country)
         if normalized is None:
+            logger.debug("local_heuristics: unparseable number", extra={"number": number})
             return None
+        # Same input + region the normalizer just parsed successfully, so this cannot raise.
+        # parsed feeds the geo/carrier/tz lookups (not E.164 formatting, not centralized).
+        parsed = phonenumbers.parse(number, self._default_country)
         geo_country = phonenumbers.region_code_for_number(parsed)
         geo_region = geocoder.description_for_number(parsed, "en") or None
         carrier_name = carrier.name_for_number(parsed, "en") or None
@@ -143,8 +139,7 @@ class LocalHeuristicsProvider:
             name_source = name_hit.source
             provisional = name_hit.provisional
             confidence = max(confidence, name_hit.confidence)
-            if name_hit.entity_type is not PhoneEntityType.unknown:
-                entity_type = name_hit.entity_type
+            entity_type = name_hit.entity_type
             if name_hit.category:
                 category = name_hit.category
             evidence.extend(name_hit.evidence)

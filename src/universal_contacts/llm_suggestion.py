@@ -12,8 +12,8 @@ from __future__ import annotations
 import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from uuid import uuid4
 
-from universal_contacts import merge as merge_ops
 from universal_contacts import storage
 
 
@@ -59,8 +59,12 @@ def suggest_llm_candidates(
         }
         if source_run_id is not None:
             reasons["source_run_id"] = source_run_id
-        inserted = merge_ops.queue_merge_candidate(
+        # The id is minted here (as merge.queue_merge_candidate does) so the evidence row can be
+        # attached without re-querying for the candidate just inserted.
+        candidate_id = str(uuid4())
+        inserted = storage.insert_merge_candidate(
             conn,
+            candidate_id,
             pair.a_canonical_id,
             pair.b_canonical_id,
             pair.confidence,
@@ -69,29 +73,16 @@ def suggest_llm_candidates(
         )
         if not inserted:
             continue  # pair already queued — idempotent, no duplicate suggestion
-        candidate_id = _candidate_id_for_pair(conn, pair.a_canonical_id, pair.b_canonical_id)
-        if candidate_id is not None:
-            storage.append_candidate_evidence(
-                conn,
-                candidate_id,
-                {
-                    "source": "llm",
-                    "rationale": pair.rationale,
-                    "ts": now,
-                    "source_run_id": source_run_id,
-                },
-                pair.confidence,
-            )
-            queued.append(candidate_id)
+        storage.append_candidate_evidence(
+            conn,
+            candidate_id,
+            {
+                "source": "llm",
+                "rationale": pair.rationale,
+                "ts": now,
+                "source_run_id": source_run_id,
+            },
+            pair.confidence,
+        )
+        queued.append(candidate_id)
     return queued
-
-
-def _candidate_id_for_pair(conn: sqlite3.Connection, a: str, b: str) -> str | None:
-    row = conn.execute(
-        "SELECT id FROM merge_candidates "
-        "WHERE (a_canonical_id = ? AND b_canonical_id = ?) "
-        "OR (a_canonical_id = ? AND b_canonical_id = ?) "
-        "ORDER BY created_at DESC LIMIT 1",
-        (a, b, b, a),
-    ).fetchone()
-    return str(row[0]) if row else None

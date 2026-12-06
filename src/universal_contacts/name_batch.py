@@ -181,7 +181,7 @@ def run_name_inference_pass(
         task_type=NAME_CANDIDATE_TASK_TYPE,
     )
 
-    candidates = abstained = parse_failed = errors = pending = 0
+    candidates = abstained = parse_failed = pending = 0
     for item, result in zip(inputs, results, strict=True):
         if result is None:
             parse_failed += 1  # malformed chunk — item held (row stays queued)
@@ -195,13 +195,11 @@ def run_name_inference_pass(
         if is_hit:
             candidates += 1
             if not dry_run:
-                row_id = row_id_by_person.get(item.canonical_id)
-                if row_id is None:
-                    errors += 1
-                    continue
+                # Outside dry-run, ``inputs`` was selected by the queued canonical ids, so every
+                # item has its queue row.
                 storage.record_name_candidate_result(
                     conn,
-                    row_id,
+                    row_id_by_person[item.canonical_id],
                     status="pending",
                     now=now_iso,
                     candidate_name=name,
@@ -213,16 +211,14 @@ def run_name_inference_pass(
         else:
             abstained += 1
             if not dry_run:
-                row_id = row_id_by_person.get(item.canonical_id)
-                if row_id is not None:
-                    storage.record_name_candidate_result(
-                        conn,
-                        row_id,
-                        status="abstained",
-                        now=now_iso,
-                        abstain_reason=result.abstain_reason or "low_confidence",
-                        run_id=run_id,
-                    )
+                storage.record_name_candidate_result(
+                    conn,
+                    row_id_by_person[item.canonical_id],
+                    status="abstained",
+                    now=now_iso,
+                    abstain_reason=result.abstain_reason or "low_confidence",
+                    run_id=run_id,
+                )
 
     if not dry_run:
         conn.commit()
@@ -235,7 +231,6 @@ def run_name_inference_pass(
             "candidates": candidates,
             "abstained": abstained,
             "parse_failed": parse_failed,
-            "errors": errors,
             "pending": pending,
             "dry_run": dry_run,
         },
@@ -246,7 +241,6 @@ def run_name_inference_pass(
         candidates=candidates,
         abstained=abstained,
         parse_failed=parse_failed,
-        errors=errors,
         pending=pending,
         dry_run=dry_run,
     )

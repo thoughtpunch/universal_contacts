@@ -1092,26 +1092,6 @@ def append_identity_candidate_finding(
     return finding_id
 
 
-def get_identity_projection_state(
-    conn: sqlite3.Connection,
-    finding_id: str,
-) -> dict[str, Any] | None:
-    row = conn.execute(
-        """SELECT finding_id, canonical_id, status, projected_at, error
-           FROM identity_projection_state WHERE finding_id = ?""",
-        (finding_id,),
-    ).fetchone()
-    if row is None:
-        return None
-    return {
-        "finding_id": row[0],
-        "canonical_id": row[1],
-        "status": row[2],
-        "projected_at": row[3],
-        "error": row[4],
-    }
-
-
 def list_identity_candidate_findings(
     conn: sqlite3.Connection,
     *,

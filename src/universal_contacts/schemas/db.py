@@ -198,11 +198,6 @@ class BaseDB:
         else:
             self._mem_conn = None
 
-    @property
-    def db_path(self) -> str:
-        """The on-disk path this database opens (``:memory:`` for in-memory)."""
-        return self._db_path
-
     @contextmanager
     def connection(self) -> Generator[sqlite3.Connection, None, None]:
         """Yield a configured sqlite3.Connection (WAL + foreign keys + Row factory).
@@ -284,26 +279,6 @@ class BaseDB:
                 f"Cannot rename {table}.{old_name} to {new_name}: both columns exist",
             )
         conn.execute(f'ALTER TABLE "{table}" RENAME COLUMN "{old_name}" TO "{new_name}"')
-
-    @staticmethod
-    def rename_table_if_exists(
-        conn: sqlite3.Connection,
-        old_name: str,
-        new_name: str,
-    ) -> None:
-        """Rename one table when an existing DB still uses the old schema vocabulary."""
-        tables = {
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'",
-            )
-        }
-        if old_name not in tables:
-            return
-        if new_name in tables:
-            raise StorageError(f"Cannot rename {old_name} to {new_name}: both tables exist")
-        conn.execute(f'ALTER TABLE "{old_name}" RENAME TO "{new_name}"')
-
 
     def now_stamp(self, now: datetime | None = None) -> str:
         """Return the canonical UTC ISO-8601 string for a write boundary.
