@@ -13,7 +13,7 @@ import re
 import sqlite3
 import typing
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
@@ -847,6 +847,33 @@ _PEOPLE_DB = PeopleDB(":memory:")
 # ── Persons ───────────────────────────────────────────────────────────────────
 
 
+#: Upper bound on the bound variables one statement's ``IN`` list may carry. SQLite refuses a
+#: statement with more variables than the connection limit (999 on older builds), so every
+#: variable-length ``IN`` list goes through :func:`in_chunks`.
+SQL_IN_CHUNK = 500
+
+_T = typing.TypeVar("_T")
+
+
+# PEP 695 type parameters break beartype's import hook here, hence the TypeVar.
+def in_chunks(  # noqa: UP047
+    values: Iterable[_T], size: int = SQL_IN_CHUNK
+) -> Iterator[list[_T]]:
+    """Yield ``values`` in order, in batches no statement's variable limit can refuse."""
+    batch: list[_T] = []
+    for value in values:
+        batch.append(value)
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _marks(count: int) -> str:
+    return ",".join("?" * count)
+
+
 def create_person(conn: sqlite3.Connection, person_id: str, preferred_name: str, now: str) -> None:
     conn.execute(
         "INSERT INTO persons (id, preferred_name, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -1099,25 +1126,25 @@ def list_identity_candidate_findings(
     unprojected_only: bool = True,
 ) -> list[dict[str, Any]]:
     """Return identity-candidate findings in deterministic append order."""
-    params: list[Any] = []
     where: list[str] = []
     join = ""
     if unprojected_only:
         join = " LEFT JOIN identity_projection_state ips ON ips.finding_id = icf.id"
         where.append("ips.finding_id IS NULL")
-    if finding_ids is not None:
-        if not finding_ids:
-            return []
-        where.append(f"icf.id IN ({','.join('?' * len(finding_ids))})")
-        params.extend(finding_ids)
-    sql = (
+    select = (
         "SELECT icf.id, icf.signal_json, icf.source, icf.observed_at, icf.emitted_at"
         f" FROM identity_candidate_findings icf{join}"
     )
-    if where:
-        sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY icf.emitted_at ASC, icf.id ASC"
-    rows = conn.execute(sql, params).fetchall()
+    if finding_ids is None:
+        sql = select + (" WHERE " + " AND ".join(where) if where else "")
+        rows = conn.execute(sql + " ORDER BY icf.emitted_at ASC, icf.id ASC").fetchall()
+    else:
+        rows = []
+        for chunk in in_chunks(dict.fromkeys(finding_ids)):
+            clauses = [*where, f"icf.id IN ({_marks(len(chunk))})"]
+            rows.extend(conn.execute(select + " WHERE " + " AND ".join(clauses), chunk).fetchall())
+        # One global append order across batches — the order replay folds findings in.
+        rows.sort(key=lambda row: (row[4], row[0]))
     return [
         {
             "id": row[0],
@@ -1212,9 +1239,6 @@ IDENTITY_PROJECTION_DIGEST_PROBE_SQL = (
     "WHERE ips.input_digest IN (?)"
 )
 
-_BULK_LOAD_CHUNK = 500
-
-
 def bulk_load_identity_projection_states(
     conn: sqlite3.Connection,
     input_digests: list[str],
@@ -1232,9 +1256,8 @@ def bulk_load_identity_projection_states(
     unique = list(dict.fromkeys(input_digests))
     out: dict[str, dict[str, Any]] = {}
     base = IDENTITY_PROJECTION_DIGEST_PROBE_SQL
-    for start in range(0, len(unique), _BULK_LOAD_CHUNK):
-        chunk = unique[start : start + _BULK_LOAD_CHUNK]
-        sql = base.replace("IN (?)", f"IN ({','.join('?' * len(chunk))})")
+    for chunk in in_chunks(unique):
+        sql = base.replace("IN (?)", f"IN ({_marks(len(chunk))})")
         sql += " ORDER BY ips.projected_at ASC, ips.finding_id ASC"
         for row in conn.execute(sql, chunk).fetchall():
             out[str(row[1])] = {
@@ -1309,14 +1332,16 @@ def invalidate_identity_projections_for_canonicals(
     match what the resolver would decide — the honest cache answer is "unknown": delete the rows
     so the next assertion re-resolves. Returns the number of invalidated rows.
     """
-    if not canonical_ids:
-        return 0
-    placeholders = ",".join("?" * len(canonical_ids))
-    cur = conn.execute(
-        f"DELETE FROM identity_projection_state WHERE canonical_id IN ({placeholders})",
-        canonical_ids,
+    return sum(
+        int(
+            conn.execute(
+                "DELETE FROM identity_projection_state "
+                f"WHERE canonical_id IN ({_marks(len(chunk))})",
+                chunk,
+            ).rowcount
+        )
+        for chunk in in_chunks(dict.fromkeys(canonical_ids))
     )
-    return int(cur.rowcount)
 
 
 def identity_projection_replay_stats(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1407,25 +1432,17 @@ def trim_identity_candidate_findings(
     # Oldest by emitted_at (stable tiebreak on id) — the same order list_identity_candidate_findings
     # replays. Delete their projection-state rows first (identity_projection_state.finding_id FKs
     # identity_candidate_findings.id), then the findings.
-    doomed = [
-        str(r[0])
-        for r in conn.execute(
-            "SELECT id FROM identity_candidate_findings ORDER BY emitted_at ASC, id ASC LIMIT ?",
-            (overflow,),
-        ).fetchall()
-    ]
-    if not doomed:
-        return 0
-    placeholders = ",".join("?" * len(doomed))
-    conn.execute(
-        f"DELETE FROM identity_projection_state WHERE finding_id IN ({placeholders})",
-        doomed,
+    # The doomed set is a subquery, never a bound list: retention must work at any overflow.
+    doomed = (
+        "SELECT id FROM identity_candidate_findings ORDER BY emitted_at ASC, id ASC LIMIT ?"
     )
     conn.execute(
-        f"DELETE FROM identity_candidate_findings WHERE id IN ({placeholders})",
-        doomed,
+        f"DELETE FROM identity_projection_state WHERE finding_id IN ({doomed})", (overflow,)
     )
-    return len(doomed)
+    cur = conn.execute(
+        f"DELETE FROM identity_candidate_findings WHERE id IN ({doomed})", (overflow,)
+    )
+    return int(cur.rowcount)
 
 
 def people_store_stats(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -2058,13 +2075,13 @@ def list_merge_events(
 
 def person_names(conn: sqlite3.Connection, canonical_ids: Collection[str]) -> dict[str, str]:
     """``canonical_id -> preferred_name`` for any person row, live or merged away."""
-    ids = sorted(set(canonical_ids))
-    if not ids:
-        return {}
-    rows = conn.execute(
-        f"SELECT id, preferred_name FROM persons WHERE id IN ({','.join('?' * len(ids))})", ids
-    ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
+    names: dict[str, str] = {}
+    for chunk in in_chunks(sorted(set(canonical_ids))):
+        rows = conn.execute(
+            f"SELECT id, preferred_name FROM persons WHERE id IN ({_marks(len(chunk))})", chunk
+        ).fetchall()
+        names.update((str(row[0]), str(row[1])) for row in rows)
+    return names
 
 
 def get_merge_history_for_canonical(
@@ -2452,15 +2469,16 @@ def select_name_poor_candidates(
     email-family identifier and a stable fingerprint over identifier + evidence ids.
     """
     if canonical_ids is not None:
-        if not canonical_ids:
-            return []
-        placeholders = ",".join("?" for _ in canonical_ids)
-        rows = conn.execute(
-            f"""SELECT id, preferred_name, created_at FROM persons
-                WHERE is_active = 1 AND is_owner = 0 AND id IN ({placeholders})
-                ORDER BY created_at, id""",
-            canonical_ids,
-        ).fetchall()
+        rows = []
+        for chunk in in_chunks(dict.fromkeys(canonical_ids)):
+            rows.extend(
+                conn.execute(
+                    f"""SELECT id, preferred_name, created_at FROM persons
+                        WHERE is_active = 1 AND is_owner = 0 AND id IN ({_marks(len(chunk))})""",
+                    chunk,
+                ).fetchall()
+            )
+        rows.sort(key=lambda row: (row[2], row[0]))
     else:
         rows = conn.execute(
             """SELECT id, preferred_name, created_at FROM persons
@@ -2588,12 +2606,8 @@ def _migrate_merge_candidate_canonical_pair_key(conn: sqlite3.Connection) -> Non
             """,
         ).fetchall()
     ]
-    if doomed:
-        placeholders = ",".join("?" * len(doomed))
-        conn.execute(
-            f"DELETE FROM merge_candidates WHERE id IN ({placeholders})",
-            doomed,
-        )
+    for chunk in in_chunks(doomed):
+        conn.execute(f"DELETE FROM merge_candidates WHERE id IN ({_marks(len(chunk))})", chunk)
     conn.executescript(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_candidates_pair
@@ -4425,18 +4439,16 @@ def repair_title_name_pollution(
     blob_variants = {str(r[0]) for r in blob_rows}
     bad_variants = title_variants | blob_variants
 
-    affected = (
-        conn.execute(
-            f"""
-        SELECT id, preferred_name FROM persons
-        WHERE is_active = 1
-          AND preferred_name IN ({",".join("?" for _ in bad_variants) or "''"})
-        """,
-            tuple(bad_variants),
+    bad_chunks = list(in_chunks(sorted(bad_variants)))
+    affected = [
+        row
+        for chunk in bad_chunks
+        for row in conn.execute(
+            "SELECT id, preferred_name FROM persons WHERE is_active = 1 "
+            f"AND preferred_name IN ({_marks(len(chunk))}) ORDER BY id",
+            chunk,
         ).fetchall()
-        if bad_variants
-        else []
-    )
+    ]
 
     counts = {
         "title_variants": len(title_variants),
@@ -4449,22 +4461,20 @@ def repair_title_name_pollution(
     if not bad_variants:
         return counts
 
-    placeholders = ",".join("?" for _ in bad_variants)
-    counts["variant_rows_deleted"] = conn.execute(
-        f"SELECT COUNT(*) FROM name_variants WHERE variant IN ({placeholders})",
-        tuple(bad_variants),
-    ).fetchone()[0]
-
-    stale_candidates = conn.execute(
-        f"""
-        SELECT COUNT(*) FROM merge_candidates
-        WHERE status = 'pending'
-          AND lower(COALESCE(json_extract(reasons, '$.normalized_name'), '')) IN
-              ({",".join("lower(?)" for _ in bad_variants)})
-        """,
-        tuple(bad_variants),
-    ).fetchone()[0]
-    counts["merge_candidates_rejected"] = int(stale_candidates)
+    stale_name = "lower(COALESCE(json_extract(reasons, '$.normalized_name'), ''))"
+    for chunk in bad_chunks:
+        marks = _marks(len(chunk))
+        counts["variant_rows_deleted"] += conn.execute(
+            f"SELECT COUNT(*) FROM name_variants WHERE variant IN ({marks})", chunk
+        ).fetchone()[0]
+    # Spellings that fold to one lowercase key are matched once, not once per spelling.
+    stale_keys = sorted({variant.lower() for variant in bad_variants})
+    for chunk in in_chunks(stale_keys):
+        counts["merge_candidates_rejected"] += conn.execute(
+            f"SELECT COUNT(*) FROM merge_candidates WHERE status = 'pending' "
+            f"AND {stale_name} IN ({_marks(len(chunk))})",
+            chunk,
+        ).fetchone()[0]
 
     if not apply:
         # Dry-run: report what a real run would rename.
@@ -4472,22 +4482,15 @@ def repair_title_name_pollution(
             counts["persons_renamed"] += 1
         return counts
 
-    conn.execute(
-        f"DELETE FROM name_variants WHERE variant IN ({placeholders})",
-        tuple(bad_variants),
-    )
-    conn.execute(
-        f"""
-        UPDATE merge_candidates
-        SET status = 'rejected',
-            veto_reason = 'title-name pollution repair',
-            updated_at = ?
-        WHERE status = 'pending'
-          AND lower(COALESCE(json_extract(reasons, '$.normalized_name'), '')) IN
-              ({",".join("lower(?)" for _ in bad_variants)})
-        """,
-        (now, *bad_variants),
-    )
+    for chunk in bad_chunks:
+        conn.execute(f"DELETE FROM name_variants WHERE variant IN ({_marks(len(chunk))})", chunk)
+    for chunk in in_chunks(stale_keys):
+        conn.execute(
+            "UPDATE merge_candidates SET status = 'rejected', "
+            "veto_reason = 'title-name pollution repair', updated_at = ? "
+            f"WHERE status = 'pending' AND {stale_name} IN ({_marks(len(chunk))})",
+            (now, *chunk),
+        )
 
     for pid, _old_name in affected:
         pid = str(pid)
@@ -5452,14 +5455,16 @@ def candidate_statuses_naming(
     conn: sqlite3.Connection, canonical_ids: Collection[str]
 ) -> dict[str, str]:
     """``candidate_id -> status`` for every merge candidate naming any of these people."""
-    ids = sorted(set(canonical_ids))
-    marks = ",".join("?" * len(ids))
-    rows = conn.execute(
-        f"SELECT id, status FROM merge_candidates WHERE a_canonical_id IN ({marks}) "
-        f"OR b_canonical_id IN ({marks}) ORDER BY id",
-        (*ids, *ids),
-    ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
+    statuses: dict[str, str] = {}
+    for chunk in in_chunks(sorted(set(canonical_ids)), SQL_IN_CHUNK // 2):
+        marks = _marks(len(chunk))
+        rows = conn.execute(
+            f"SELECT id, status FROM merge_candidates WHERE a_canonical_id IN ({marks}) "
+            f"OR b_canonical_id IN ({marks})",
+            (*chunk, *chunk),
+        ).fetchall()
+        statuses.update((str(row[0]), str(row[1])) for row in rows)
+    return dict(sorted(statuses.items()))
 
 
 def owner_fact_ids_naming(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
@@ -5541,12 +5546,21 @@ def restore_name_variants(
     conn: sqlite3.Connection, canonical_id: str, variants: list[dict[str, Any]]
 ) -> None:
     """Make a person's ``name_variants`` equal the snapshotted rows."""
-    keep = [str(v["variant"]) for v in variants]
-    marks = ",".join("?" * len(keep))
-    conn.execute(
-        f"DELETE FROM name_variants WHERE canonical_id = ? AND variant NOT IN ({marks})",
-        (canonical_id, *keep),
-    )
+    # The set difference is computed first: independent ``NOT IN`` batches would each delete
+    # the rows another batch means to keep.
+    keep = {str(v["variant"]) for v in variants}
+    current = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT variant FROM name_variants WHERE canonical_id = ? ORDER BY variant",
+            (canonical_id,),
+        ).fetchall()
+    ]
+    for chunk in in_chunks([variant for variant in current if variant not in keep]):
+        conn.execute(
+            f"DELETE FROM name_variants WHERE canonical_id = ? AND variant IN ({_marks(len(chunk))})",
+            (canonical_id, *chunk),
+        )
     for variant in variants:
         conn.execute(
             """INSERT INTO name_variants

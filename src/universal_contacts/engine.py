@@ -3642,12 +3642,15 @@ def _split_seed_name(
     """
     if not identifier_ids:
         return None
-    marks = ",".join("?" * len(identifier_ids))
-    rows = conn.execute(
-        f"SELECT value FROM identifiers WHERE canonical_id = ? AND seq IN ({marks})",
-        (canonical_id, *identifier_ids),
-    ).fetchall()
-    values = [str(r[0]) for r in rows if r[0]]
+    values: list[str] = []
+    for chunk in storage.in_chunks(identifier_ids):
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            "SELECT seq, value FROM identifiers "
+            f"WHERE canonical_id = ? AND seq IN ({marks}) ORDER BY seq",
+            (canonical_id, *chunk),
+        ).fetchall()
+        values.extend(str(r[1]) for r in rows if r[1])
     if not values:
         return None
     opaque = [v for v in values if is_opaque_identity_name(v)]
