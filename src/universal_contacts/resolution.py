@@ -32,6 +32,7 @@ from universal_contacts import matching, storage
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.name_utils import best_preferred_name
 from universal_contacts.normalization import normalize
+from universal_contacts.public_domains import public_mail_domains
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
     MERGE_TIER,
@@ -47,7 +48,6 @@ from universal_contacts.schemas.name_inference import (
     EMAIL_FAMILY_IDENTIFIER_TYPES,
     LLM_NAME_INFERENCE_SOURCE,
 )
-from universal_contacts.schemas.name_utils import FREE_EMAIL_PROVIDERS
 from universal_contacts.schemas.timestamps import iso_utc
 
 logger = logging.getLogger("universal_contacts")
@@ -543,7 +543,7 @@ def match_context(conn: sqlite3.Connection) -> MatchContext:
     }
     return MatchContext(
         evidence=evidence,
-        tables=matching.FrequencyTables.from_evidence(evidence.values(), FREE_EMAIL_PROVIDERS),
+        tables=matching.FrequencyTables.from_evidence(evidence.values(), public_mail_domains()),
         owner_id=storage.get_confirmed_owner_id(conn),
     )
 
@@ -604,9 +604,9 @@ def _score_candidate(
     result = matching.score_pair(evidence_a, evidence_b, context.tables)
     like_owner = False
     if context.owner_id == a_canonical_id:
-        like_owner = matching.looks_like_owner(evidence_a, evidence_b)
+        like_owner = matching.looks_like_owner(evidence_a, evidence_b, context.tables)
     elif context.owner_id == b_canonical_id:
-        like_owner = matching.looks_like_owner(evidence_b, evidence_a)
+        like_owner = matching.looks_like_owner(evidence_b, evidence_a, context.tables)
     return result, like_owner
 
 
@@ -685,7 +685,9 @@ def queue_scored_pair(
     return "queued" if inserted else "existing"
 
 
-def _block_keys(record: matching.PersonEvidence) -> set[tuple[str, str]]:
+def _block_keys(
+    record: matching.PersonEvidence, tables: matching.FrequencyTables
+) -> set[tuple[str, str]]:
     """Blocking keys — cheap groupings that contain every pair the scorer could queue.
 
     - ``name``: the whole name with spaces removed — exact and squashed names.
@@ -695,14 +697,14 @@ def _block_keys(record: matching.PersonEvidence) -> set[tuple[str, str]]:
     - ``given@domain``: same given name at one non-public mail domain — a given name alone
       only counts inside a shared context, so it is only blocked there.
     """
-    domains = {matching.email_domain(email) for email in record.emails} - FREE_EMAIL_PROVIDERS
+    domains = matching.work_domains(record, tables, matching.DEFAULT_MODEL)
     keys: set[tuple[str, str]] = set()
     for observation in record.names:
         parsed = matching.parse_name(observation.value)
         if parsed is None:
             continue
         keys.add(("name", parsed.given + parsed.surname))
-        keys.update(("given@domain", f"{parsed.given}@{domain}") for domain in domains if domain)
+        keys.update(("given@domain", f"{parsed.given}@{domain}") for domain in domains)
         if parsed.surname:
             keys.add(("surname", parsed.surname))
             keys.add(("given+initial", f"{parsed.given} {parsed.surname[0]}"))
@@ -710,12 +712,14 @@ def _block_keys(record: matching.PersonEvidence) -> set[tuple[str, str]]:
 
 
 def _blocked_pairs(
-    evidence: Mapping[str, matching.PersonEvidence], only_id: str | None = None
+    evidence: Mapping[str, matching.PersonEvidence],
+    tables: matching.FrequencyTables,
+    only_id: str | None = None,
 ) -> tuple[list[tuple[str, str]], int]:
     """Candidate pairs sharing a blocking key, in stable order, plus truncated-block count."""
     blocks: dict[tuple[str, str], list[str]] = {}
     for canonical_id in sorted(evidence):
-        for key in _block_keys(evidence[canonical_id]):
+        for key in _block_keys(evidence[canonical_id], tables):
             blocks.setdefault(key, []).append(canonical_id)
     pairs: set[tuple[str, str]] = set()
     truncated = 0
@@ -758,7 +762,7 @@ def generate_name_collision_merge_candidates(
     not proposed again, and neither is a vetoed pair or one that shares an identifier.
     """
     context = match_context(conn)
-    pairs, truncated = _blocked_pairs(context.evidence, only_id)
+    pairs, truncated = _blocked_pairs(context.evidence, context.tables, only_id)
     summary = {
         "pairs_evaluated": len(pairs),
         "inserted": 0,

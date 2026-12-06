@@ -758,14 +758,20 @@ def test_reasons_carry_model_version_prior_and_every_family() -> None:
 
 
 def test_looks_like_owner_needs_the_owners_name_and_the_owners_domain() -> None:
+    """Contract change (review #23): a public provider the owner also uses no longer counts
+    as "the owner's domain"; see tests/test_public_domains.py for the public-domain cases."""
+    table = FrequencyTables(public_domains=PUBLIC)
     owner = person("Zorvan Quillabrook", emails=("zorvan@quillworks.example", "zq@mail.example"))
-    looks = matching.looks_like_owner
 
-    assert looks(owner, person("Zorvan Quillabrook", emails=("zq2@quillworks.example",)))
-    assert looks(owner, person("zorvanquillabrook", emails=("other@mail.example",)))
-    assert not looks(owner, person("Zorvan Quillabrook", emails=("z@elsewhere.example",)))
-    assert not looks(owner, person("Zorvan Quillabrook"))
-    assert not looks(owner, person("Maren Quillabrook", emails=("m@quillworks.example",)))
-    assert not looks(owner, person("Zorvan", emails=("z@quillworks.example",)))
-    assert not looks(owner, person("Zorvan Quillabrook Jr.", emails=("jr@quillworks.example",)))
-    assert not looks(owner, person("U0ABC123XYZ", emails=("x@quillworks.example",)))
+    def looks(other: PersonEvidence) -> bool:
+        return matching.looks_like_owner(owner, other, table)
+
+    assert looks(person("Zorvan Quillabrook", emails=("zq2@quillworks.example",)))
+    assert looks(person("zorvanquillabrook", emails=("other@quillworks.example",)))
+    assert not looks(person("zorvanquillabrook", emails=("other@mail.example",)))
+    assert not looks(person("Zorvan Quillabrook", emails=("z@elsewhere.example",)))
+    assert not looks(person("Zorvan Quillabrook"))
+    assert not looks(person("Maren Quillabrook", emails=("m@quillworks.example",)))
+    assert not looks(person("Zorvan", emails=("z@quillworks.example",)))
+    assert not looks(person("Zorvan Quillabrook Jr.", emails=("jr@quillworks.example",)))
+    assert not looks(person("U0ABC123XYZ", emails=("x@quillworks.example",)))

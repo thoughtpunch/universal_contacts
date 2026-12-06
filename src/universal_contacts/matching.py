@@ -153,6 +153,9 @@ class MatchModel:
     name_tf_cap: float = 2e-3
     #: A shared mail domain with at most this many people is a small context.
     small_context_max: int = 50
+    #: A mail domain whose holders carry more than this many distinct surnames is a public
+    #: provider, listed or not: no single small organisation looks like that.
+    public_domain_surnames: int = 50
     #: P(given names agree | same person, a surname is missing on one side).
     given_context_m: float = 0.9
     #: Converts "expected chance namesakes in the context" into the level's u.
@@ -424,7 +427,9 @@ class FrequencyTables:
     surname_counts: Mapping[str, int] = field(default_factory=dict)
     full_name_counts: Mapping[str, int] = field(default_factory=dict)
     domain_people: Mapping[str, int] = field(default_factory=dict)
-    #: Public mailbox providers: sharing one says nothing about an employer.
+    #: Distinct surnames among the people holding a mailbox at each domain.
+    domain_surnames: Mapping[str, int] = field(default_factory=dict)
+    #: Listed public mailbox providers: sharing one says nothing about an employer.
     public_domains: frozenset[str] = frozenset()
     pseudo_count: float = 1000.0
 
@@ -439,20 +444,26 @@ class FrequencyTables:
         surname: Counter[str] = Counter()
         full: Counter[str] = Counter()
         domains: Counter[str] = Counter()
+        domain_surnames: dict[str, set[str]] = {}
         population = 0
         for record in records:
             population += 1
             parsed = [p for p in (parse_name(n.value) for n in record.names) if p is not None]
+            surnames = {p.surname for p in parsed if p.surname}
             given.update({p.given for p in parsed})
-            surname.update({p.surname for p in parsed if p.surname})
+            surname.update(surnames)
             full.update({f"{p.given} {p.surname}" for p in parsed if p.surname})
-            domains.update({email_domain(m) for m in record.emails} - {""})
+            held = {email_domain(m) for m in record.emails} - {""}
+            domains.update(held)
+            for domain in held:
+                domain_surnames.setdefault(domain, set()).update(surnames)
         return cls(
             population=population,
             given_counts=dict(given),
             surname_counts=dict(surname),
             full_name_counts=dict(full),
             domain_people=dict(domains),
+            domain_surnames={domain: len(names) for domain, names in domain_surnames.items()},
             public_domains=public_domains,
             pseudo_count=pseudo_count,
         )
@@ -489,6 +500,13 @@ class FrequencyTables:
             0.0,
         )
         return min(max(independent, observed, model.name_tf_floor), model.name_tf_cap)
+
+    def is_public_domain(self, domain: str, model: MatchModel) -> bool:
+        """A public mailbox provider: listed, or held by too many unrelated surnames here."""
+        return (
+            domain in self.public_domains
+            or self.domain_surnames.get(domain, 0) > model.public_domain_surnames
+        )
 
     def people_at(self, domain: str) -> int:
         """People holding a mailbox at this domain — at least the pair being compared."""
@@ -571,8 +589,13 @@ def _neutral(family: str, level: str, why: str) -> EvidenceLine:
     return EvidenceLine(family, level, 0.0, why)
 
 
-def _work_domains(record: PersonEvidence, tables: FrequencyTables) -> set[str]:
-    return {email_domain(m) for m in record.emails} - {""} - tables.public_domains
+def work_domains(record: PersonEvidence, tables: FrequencyTables, model: MatchModel) -> set[str]:
+    """The record's mail domains that can stand for an employer or a small context."""
+    return {
+        domain
+        for domain in {email_domain(m) for m in record.emails} - {""}
+        if not tables.is_public_domain(domain, model)
+    }
 
 
 def _norm_set(values: Iterable[str]) -> set[str]:
@@ -588,7 +611,7 @@ def _small_context(
     chosen: two records holding the SAME mailbox share that mailbox's domain too, so exact
     agreement never loses the context a mere domain agreement would have had.
     """
-    shared = _work_domains(a, tables) & _work_domains(b, tables)
+    shared = work_domains(a, tables, model) & work_domains(b, tables, model)
     people = min((tables.people_at(d) for d in shared), default=model.small_context_max + 1)
     return people if people <= model.small_context_max else None
 
@@ -599,7 +622,7 @@ def _email_line(
     """Email / employer family: exactly one level."""
     if _norm_set(a.emails) & _norm_set(b.emails):
         return _line(model, "email", "exact_mailbox", "both records hold the same mailbox")
-    domains_a, domains_b = _work_domains(a, tables), _work_domains(b, tables)
+    domains_a, domains_b = work_domains(a, tables, model), work_domains(b, tables, model)
     shared = domains_a & domains_b
     if shared:
         people = min(tables.people_at(d) for d in shared)
@@ -905,18 +928,27 @@ def score_pair(
     )
 
 
-def looks_like_owner(owner: PersonEvidence, other: PersonEvidence) -> bool:
-    """Whether this "looks like you": the owner's name at a mail domain the owner already holds.
+def looks_like_owner(
+    owner: PersonEvidence,
+    other: PersonEvidence,
+    tables: FrequencyTables,
+    model: MatchModel = DEFAULT_MODEL,
+) -> bool:
+    """Whether this "looks like you": the owner's name at a mail domain of the owner's own.
 
-    The name must be the owner's own (exact, squashed, or a direct nickname with the same
-    surname) and the other record must hold a mailbox at a domain one of the owner's own
-    mailboxes uses — a public provider counts here, because the question is no longer
-    "same employer?" but "is this another of your own addresses?". Review only, never a merge.
+    Both halves are required. The name must be one the owner's record independently carries
+    (exact, squashed, or a direct nickname with the same surname) — not one merely derived
+    from one of the owner's mailboxes. And the other record must hold a mailbox at a
+    NON-PUBLIC domain already on the owner's record: at a public provider the owner's name
+    is a namesake, and the domain alone says nothing. Review only, never a merge.
     """
-    owner_domains = {email_domain(m) for m in owner.emails} - {""}
-    if not owner_domains & ({email_domain(m) for m in other.emails} - {""}):
+    if not work_domains(owner, tables, model) & work_domains(other, tables, model):
         return False
-    owner_names = [p for p in (parse_name(n.value) for n in owner.names) if p is not None]
+    owner_names = [
+        parsed
+        for parsed in (parse_name(n.value) for n in owner.names if not n.derived_from)
+        if parsed is not None
+    ]
     other_names = [p for p in (parse_name(n.value) for n in other.names) if p is not None]
     return any(
         compare_names(mine, theirs)[0] in {"exact_full_name", "nickname_exact_surname"}
