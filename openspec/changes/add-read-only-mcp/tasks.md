@@ -1,0 +1,3 @@
+- [ ] 1.1 Add `--read-only` to `universal-contacts mcp`; register write tools only when it is absent
+- [ ] 1.2 Make sure `whois` returns identifier kind plus normalized value (E.164)
+- [ ] 1.3 Tests with the SDK in-memory client: read-only tool list, refused write, whois by nickname
