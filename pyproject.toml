@@ -28,6 +28,7 @@ macos = [
 
 [project.scripts]
 universal-contacts = "universal_contacts.cli:cli"
+ucontacts = "universal_contacts.cli:cli"
 
 [build-system]
 requires = ["hatchling"]
