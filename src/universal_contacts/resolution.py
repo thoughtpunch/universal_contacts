@@ -1130,16 +1130,80 @@ def process_signal(
     frequency_cache: FrequencyCache | None = None,
     replay_of: str | None = None,
 ) -> str:
-    """Main per-signal dispatch. Returns canonical_id string.
-
-    ``replay_of`` is the person this exact observation was projected to earlier, when the
-    caller's projection log knows one (a stale cache row being re-resolved). It is consulted
-    only on the soft-key path — see :func:`resolve_soft_matches`.
+    """Resolve one signal to its canonical, then raise any name-stub review question.
 
     Must be called inside a transaction, and NEVER makes a model or network call
-    (first-run-critical-path D3): soft matches are PARKED as pending merge candidates — the
-    resolve path holds no model handle. ``auto_merge_threshold`` is accepted for call
-    compatibility and ignored: no score, however high, attaches or merges.
+    (first-run-critical-path D3). ``auto_merge_threshold`` and ``relationship_context_reader``
+    are accepted for call compatibility and ignored: no score, however high, attaches or
+    merges. ``replay_of`` is the person this exact observation was projected to earlier, when
+    the caller's projection log knows one — see :func:`resolve_soft_matches`.
+    """
+    canonical_id_str = _resolve_signal(
+        conn, signal, now, fts_available, frequency_cache=frequency_cache, replay_of=replay_of
+    )
+    _queue_name_stub_candidates(conn, signal, canonical_id_str, now, frequency_cache)
+    return canonical_id_str
+
+
+def _queue_name_stub_candidates(
+    conn: sqlite3.Connection,
+    signal: IdentitySignal,
+    canonical_id_str: str,
+    now: str,
+    frequency_cache: FrequencyCache | None,
+) -> None:
+    """Ask the owner about people NAMED by a raw handle this signal carries as an identifier.
+
+    A person whose only name is a raw handle (a Slack ``U0…`` minted while the provider's auth
+    was incomplete) may be the identity that handle belongs to — but a display name stores no
+    provider namespace or account key, so equality with it proves nothing and never joins the
+    hard-match set. The pair goes to review instead; an owner veto still wins. A value whose
+    ownership is time-sliced is skipped: someone named by a transferred address is its prior
+    holder, already known to be a different person.
+    """
+    stubs: list[str] = []
+    for ident in signal.identifiers:
+        if MERGE_TIER[ident.identifier_type] != "hard" or not is_opaque_identity_name(ident.value):
+            continue
+        if storage.value_has_sliced_ownership(
+            conn, ident.identifier_type.value, normalize_identifier(ident)
+        ):
+            continue
+        stubs.extend(storage.lookup_opaque_name_stubs(conn, ident.value))
+    stubs = [stub for stub in dict.fromkeys(stubs) if stub != canonical_id_str]
+    if not stubs:
+        return
+    context = MatchContext(
+        evidence={},
+        tables=(frequency_cache or FrequencyCache()).current(conn),
+        owner_id=storage.get_confirmed_owner_id(conn),
+    )
+    for stub in stubs:
+        queue_scored_pair(
+            conn,
+            context,
+            canonical_id_str,
+            stub,
+            now,
+            producer="opaque_name_stub",
+            force=True,
+            extra={"source": "opaque_name_stub", "match_type": "name_equals_identifier"},
+        )
+
+
+def _resolve_signal(
+    conn: sqlite3.Connection,
+    signal: IdentitySignal,
+    now: str,
+    fts_available: bool,
+    *,
+    frequency_cache: FrequencyCache | None,
+    replay_of: str | None,
+) -> str:
+    """Main per-signal dispatch. Returns canonical_id string.
+
+    Soft matches are PARKED as pending merge candidates — the resolve path holds no model
+    handle. ``replay_of`` is consulted only on the soft-key path.
 
     Routing:
     1. Normalize all identifiers.
@@ -1198,17 +1262,7 @@ def process_signal(
             if cid:
                 hard_matched.append(cid)
 
-    # Release/collapse opaque day_pass stubs (provider-auth-completeness-alarm, RZI-018): a person
-    # whose ONLY name is a raw opaque handle (e.g. a Slack 'U08SD2RDWNS') arriving now as a typed
-    # hard identifier IS that identity. Pull such stubs into the hard-match set so the resolved real
-    # person absorbs them (and the held record releases to its real name). Scoped to opaque-shaped
-    # identifier values so a real-named person is never collapsed.
-    stub_matched: list[str] = []
-    for ident, _norm_val in hard_pairs:
-        if is_opaque_identity_name(ident.value):
-            stub_matched.extend(storage.lookup_opaque_name_stubs(conn, ident.value))
-
-    unique_hard = list(dict.fromkeys(hard_matched + stub_matched))
+    unique_hard = list(dict.fromkeys(hard_matched))
     if not unique_hard and attribution_matched:
         unique_attr = list(dict.fromkeys(attribution_matched))
         if len(unique_attr) == 1:

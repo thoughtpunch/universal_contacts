@@ -336,7 +336,7 @@ EXPECTED_LOOKUP_CALL_SITES = {
     ("universal_contacts/engine.py", "resolve_batch"),
     ("universal_contacts/engine.py", "_resolve_owner_target"),
     ("universal_contacts/engine.py", "find_or_activate_person"),
-    ("universal_contacts/resolution.py", "process_signal"),
+    ("universal_contacts/resolution.py", "_resolve_signal"),
     ("universal_contacts/bootstrap/bootstrap.py", "_build_owner_candidates"),
 }
 

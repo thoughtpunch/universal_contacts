@@ -72,7 +72,7 @@ def test_already_resolved_identity_is_not_destroyed(tmp_path: Path) -> None:
 
 
 @pytest.mark.unit
-def test_day_pass_orphan_stub_collapses_when_identifier_arrives(tmp_path: Path) -> None:
+def test_day_pass_orphan_stub_goes_to_review_when_identifier_arrives(tmp_path: Path) -> None:
     engine = _engine(tmp_path)
     orphan_id = str(uuid.uuid4())
     # Simulate a day_pass orphan: a person whose ONLY name is the raw UID, with NO slack_uid
@@ -90,13 +90,16 @@ def test_day_pass_orphan_stub_collapses_when_identifier_arrives(tmp_path: Path) 
         )
         conn.commit()
 
-    # The release: the real slack_uid identifier arrives with the real name. The orphan stub
-    # (named by the raw handle) is collapsed into the resolved identity.
+    # The real slack_uid identifier arrives with the real name. A display name stores no
+    # account key, so the orphan (named by the raw handle) is NOT absorbed on name equality:
+    # the identifier resolves to its own person and the pair is queued for the owner.
     [cid] = engine.assert_identities([_uid_signal("U08SD2RDWNS", "Alice Example")])
-    # The resolved person carries the real name; no person remains named by the raw handle.
-    with sqlite3.connect(engine._db_path) as conn:
-        opaque_remaining = conn.execute(
-            "SELECT COUNT(*) FROM persons WHERE is_active = 1 AND preferred_name = 'U08SD2RDWNS'"
-        ).fetchone()[0]
-    assert opaque_remaining == 0
+    assert str(cid) != orphan_id
     assert _preferred_name(engine, cid) == "Alice Example"
+    with sqlite3.connect(engine._db_path) as conn:
+        pending = conn.execute(
+            "SELECT a_canonical_id, b_canonical_id FROM merge_candidates WHERE status = 'pending'"
+        ).fetchall()
+        merges = conn.execute("SELECT COUNT(*) FROM merge_log").fetchone()[0]
+    assert [set(row) for row in pending] == [{str(cid), orphan_id}]
+    assert merges == 0
