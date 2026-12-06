@@ -424,7 +424,7 @@ class PeopleEngine(BaseEngine):
         # PROJECTION_COMMIT_BATCH signals, not one per signal — 2,566 cold cards were paying
         # thousands of encrypted-commit barriers. Resolution stays per-signal and deterministic;
         # only the commit grain changes.
-        frequency_cache = resolution.FrequencyCache()
+        deferred = resolution.DeferredSoftPairs()
         for chunk_start in range(0, len(miss_indices), PROJECTION_COMMIT_BATCH):
             chunk = miss_indices[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             extracted = [(idx, self._trigger_name_extraction(signals[idx])) for idx in chunk]
@@ -437,7 +437,7 @@ class PeopleEngine(BaseEngine):
                         emitted_at,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
-                        frequency_cache=frequency_cache,
+                        deferred=deferred,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -456,7 +456,7 @@ class PeopleEngine(BaseEngine):
                     resolved[idx] = canonical_id_str
         if miss_indices:
             with conn:
-                self._generate_merge_candidates_or_raise(conn, emitted_at)
+                self._generate_merge_candidates_or_raise(conn, emitted_at, deferred)
 
         # Demote-revive sweep (D12): any resolved canonical that was soft-retired by demote
         # revives on a genuine re-appearance from ANY source; forgotten rows never revive.
@@ -637,7 +637,7 @@ class PeopleEngine(BaseEngine):
         projected = 0
         # Chunked commits (first-run-critical-path D7): one transaction per
         # PROJECTION_COMMIT_BATCH replayed findings — same grain as the live assert path.
-        frequency_cache = resolution.FrequencyCache()
+        deferred = resolution.DeferredSoftPairs()
         for chunk_start in range(0, len(rows), PROJECTION_COMMIT_BATCH):
             chunk = rows[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             with conn:
@@ -649,7 +649,7 @@ class PeopleEngine(BaseEngine):
                         now,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
-                        frequency_cache=frequency_cache,
+                        deferred=deferred,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -671,7 +671,7 @@ class PeopleEngine(BaseEngine):
                     projected += 1
         if projected:
             with conn:
-                self._generate_merge_candidates_or_raise(conn, now)
+                self._generate_merge_candidates_or_raise(conn, now, deferred)
         return projected
 
     def generate_merge_candidates(self) -> dict[str, int]:
@@ -706,12 +706,15 @@ class PeopleEngine(BaseEngine):
         self,
         conn: sqlite3.Connection,
         now: str,
+        deferred: resolution.DeferredSoftPairs | None = None,
     ) -> dict[str, int]:
         retired = storage.supersede_dead_candidates(conn)
         if retired:
             logger.info("merge_candidates_dead_retired", extra={"count": retired})
         try:
-            return resolution.generate_name_collision_merge_candidates(conn, now)
+            return resolution.generate_name_collision_merge_candidates(
+                conn, now, deferred=deferred
+            )
         except Exception:
             logger.exception(
                 "identity_merge_candidate_generation_failed",

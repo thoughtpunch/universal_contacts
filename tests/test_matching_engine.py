@@ -717,25 +717,6 @@ def test_whatsapp_privacy_id_with_a_phone_numbers_digits_is_not_that_phone() -> 
     assert phone_based.posterior > privacy.posterior
 
 
-def test_frequency_cache_rebuilds_only_after_the_store_has_drifted() -> None:
-    engine = make_engine()
-    conn = engine._conn_or_raise()
-    ingest(engine, sig("Zorvan Quillabrook", (T.email, "zq@example.com")))
-    cache = resolution.FrequencyCache()
-    first = cache.current(conn)
-    ingest(engine, sig("Maren Vantrask", (T.email, "mv@example.com")))
-    assert cache.current(conn) is first
-    ingest(
-        engine,
-        *(
-            sig(f"Person{chr(97 + i)} Elowen", (T.email, f"p{i}@example.com"))
-            for i in range(resolution.FREQUENCY_CACHE_SLACK + 1)
-        ),
-    )
-    rebuilt = cache.current(conn)
-    assert rebuilt is not first and rebuilt.population > first.population
-
-
 # ── LLM proposals go through the same scorer ──────────────────────────────────
 
 

@@ -299,6 +299,13 @@ def _nickname_set(given: str) -> frozenset[str]:
     return frozenset(_nicknamer.nicknames_of(given) | _nicknamer.canonicals_of(given))
 
 
+def given_name_block_keys(given: str) -> frozenset[str]:
+    """Keys under which every given name that is this one, a nickname of it, or a spelling
+    variant of it also files. Two given names ``_given_relation`` calls exact, nickname or
+    variant always share at least one key, so blocking on these never hides such a pair."""
+    return frozenset({given, *_nickname_set(given), "~" + phonetic_key(given)[0]})
+
+
 def nickname_related(a: str, b: str) -> bool:
     """Direct nickname relationship in either direction (Bob↔Robert). Symmetric."""
     return b in _nickname_set(a) or a in _nickname_set(b)
