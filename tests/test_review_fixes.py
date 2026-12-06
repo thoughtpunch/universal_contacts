@@ -248,11 +248,12 @@ def test_mcp_errors_carry_type_message_and_details():
         server = create_server(engine)
         async with create_connected_server_and_client_session(server._mcp_server) as session:
             result = await session.call_tool(
-                "propose_merge", {"person_a": "Juno Reyes", "person_b": "juno1@example.com"}
+                "propose_merge", {"reference_a": "Juno Reyes", "reference_b": "juno1@example.com"}
             )
             assert result.isError
             payload = json.loads(result.content[0].text.split(": ", 1)[1])
             assert payload["error"] == "AmbiguousReferenceError"
+            assert payload["code"] == "AMBIGUOUS_REFERENCE_ERROR"
             assert len(payload["details"]["candidates"]) == 2
             assert payload["details"]["user_action"]
 

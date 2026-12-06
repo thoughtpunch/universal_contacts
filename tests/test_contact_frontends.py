@@ -34,9 +34,18 @@ def test_cli_files_lookup_and_owner_facts(tmp_path):
         assert result.exit_code == 0, result.output or repr(result.exception)
         return result.output
 
-    imported = json.loads(invoke("import", str(contacts), "--source", "sample"))
+    preview = json.loads(invoke("import", str(contacts), "--dry-run", "--json"))
+    assert preview == {"dry_run": True, "records": 2, "would_match_existing": 0, "would_create": 2}
+    assert json.loads(invoke("list", "--json")) == []  # a dry run writes nothing
+    imported = json.loads(invoke("import", str(contacts), "--source", "sample", "--json"))
     liora, nerel = imported["canonical_ids"]
-    assert json.loads(invoke("import", str(contacts), "--source", "sample")) == imported
+    assert json.loads(invoke("import", str(contacts), "--source", "sample", "--json")) == imported
+    again = invoke("import", str(contacts), "--dry-run")
+    assert "2 contact(s) are valid. 2 share an email or phone with someone already here" in again
+    assert "Nothing was written." in again and "Tip: snapshot first with: sqlite3 " in again
+    summary = invoke("import", str(contacts), "--source", "sample")
+    assert "Imported 2 contact(s): 0 new people, 2 in all." in summary
+    assert "0 suggested duplicate(s) to review: universal-contacts review" in summary
     assert json.loads(invoke("whois", "2222 0147", "--json"))["canonical_id"] == liora
     invoke("set-owner", nerel, "--confirm")
     assert json.loads(invoke("whoami", "--json"))["canonical_id"] == nerel
@@ -58,7 +67,9 @@ def test_cli_files_lookup_and_owner_facts(tmp_path):
 
     roundtrip = tmp_path / "contacts.json"
     roundtrip.write_text(json.dumps(exported), encoding="utf-8")
-    restored = runner.invoke(cli, ["--db", str(tmp_path / "restored.db"), "import", str(roundtrip)])
+    restored = runner.invoke(
+        cli, ["import", str(roundtrip), "--json", "--db", str(tmp_path / "restored.db")]
+    )
     assert restored.exit_code == 0
     assert json.loads(restored.output)["records_imported"] == 2
 
@@ -115,9 +126,10 @@ def test_mcp_session_tools():
         async with create_connected_server_and_client_session(server._mcp_server) as session:
             tools = {tool.name: tool.annotations for tool in (await session.list_tools()).tools}
             read = {
+                "get_status",
                 "search_people",
                 "get_person",
-                "whois",
+                "whois",  # earlier name of get_person
                 "list_identifiers",
                 "list_candidates",
                 "explain_match",
@@ -127,24 +139,36 @@ def test_mcp_session_tools():
                 "preview_undo",
                 "export",
             }
-            write = {
-                "merge",
-                "split",
-                "veto",
+            # Adds something; undoes or overwrites no earlier decision.
+            additive = {
+                "reject_candidate",
+                "veto",  # earlier name of reject_candidate
                 "assert_fact",
+                "add_contact",
+                "add_identifier",
+                "rename_person",
+            }
+            destructive = {
+                "accept_candidate",
+                "merge",  # earlier name of accept_candidate
+                "split",
                 "set_owner",
                 "import",
                 "merge_people",
                 "undo_merge",
-                "add_contact",
-                "add_identifier",
                 "remove_identifier",
-                "rename_person",
             }
-            assert set(tools) == read | write
+            assert set(tools) == read | additive | destructive
             for name, annotations in tools.items():
                 assert annotations.readOnlyHint == (name in read)
-                assert annotations.destructiveHint == (name in write)
+                assert annotations.destructiveHint == (name in destructive)
+                assert annotations.idempotentHint == (name in read)
+            described = {tool.name: tool for tool in (await session.list_tools()).tools}
+            assert described["merge"].description.startswith("Deprecated name of accept_candidate")
+            for name, tool in described.items():  # one name for a person argument, everywhere
+                assert not {"person", "person_a", "identifier_id"} & set(
+                    tool.inputSchema.get("properties", {})
+                ), name
 
             async def call(name, **arguments):
                 result = await session.call_tool(name, arguments)
@@ -170,8 +194,18 @@ def test_mcp_session_tools():
             assert (await call("whois", reference="2222 0147"))["person"]["canonical_id"][
                 "value"
             ] == liora
+            assert await call("get_status") == {
+                "person_count": 3,
+                "pending_candidates": 0,
+                "deferred_candidates": 0,
+                "owner": None,
+            }
             assert engine.resolve_value("2222 0147", IdentifierType.phone_e164) is not None
             await call("set_owner", reference=nerel)
+            assert (await call("get_status"))["owner"] == {
+                "canonical_id": nerel,
+                "preferred_name": "Nerel Plumwick",
+            }
             await call("assert_fact", kind="alias", reference=liora, value="Lio")
             await call("assert_fact", kind="relationship", reference=liora, value="colleague")
             found = await call("get_person", reference=liora)
@@ -180,7 +214,8 @@ def test_mcp_session_tools():
 
             identifiers = (await call("list_identifiers", reference=liora))["result"]
             phone = next(item for item in identifiers if item["identifier_type"] == "phone_e164")
-            split = await call("split", reference=liora, identifier_ids=[phone["id"]])
+            assert set(phone) == {"row_id", "identifier_type", "value"}
+            split = await call("split", reference=liora, identifier_row_ids=[phone["row_id"]])
             assert split["identifiers_moved"] == 1
             split_id = split["canonical_id"]
             assert storage.is_pair_vetoed(engine._conn_or_raise(), split_id, liora)
@@ -193,22 +228,53 @@ def test_mcp_session_tools():
                 storage.insert_merge_candidate(
                     conn, "accept", liora, nerel, 0.77, {}, NOW.isoformat()
                 )
-            candidates = (await call("list_candidates"))["result"]
-            assert {row["id"] for row in candidates} == {"reject", "accept"}
+            listing = await call("list_candidates")
+            assert (listing["total"], listing["offset"], listing["returned"]) == (2, 0, 2)
+            first, second = listing["candidates"]
+            # Most confident first; each names both people, so no lookup per candidate.
+            assert (first["candidate_id"], second["candidate_id"]) == ("accept", "reject")
+            assert first["person_a"]["preferred_name"] == "Liora Quillmere"
+            assert first["person_b"] == {
+                "canonical_id": nerel,
+                "preferred_name": "Nerel Plumwick",
+                "is_owner": True,
+                "emails": ["nerel@example.com"],
+                "phones": [],
+                "identifiers": [
+                    {"type": "email", "value": "nerel@example.com", "source": "file_import"}
+                ],
+                "sources": ["file_import"],
+            }
+            assert (first["confidence_percent"], first["confidence_label"]) == (77, "likely")
+            assert first["headline"] and "reasons" not in first
+            page = await call("list_candidates", limit=1, offset=1)
+            assert [c["candidate_id"] for c in page["candidates"]] == ["reject"]
+            assert (await call("list_candidates", min_score=0.75))["total"] == 1
+            assert (await call("list_candidates", owner_only=True))["total"] == 0
+
             explained = await call("explain_match", candidate_id="reject")
             assert explained["score"] == 0.74 and explained["status"] == "pending"
+            assert explained["owner_explanation"]["confidence_label"] == "likely"
+            assert explained["reasons"] == {}  # the scorer's structured evidence stays beside it
             assert (await call("veto", candidate_id="reject"))["status"] == "rejected"
             preview = (await call("explain_match", candidate_id="accept"))["merge_preview"]
             refused = await session.call_tool(
-                "merge", {"candidate_id": "accept", "confirmation_token": "wrong"}
+                "accept_candidate", {"candidate_id": "accept", "confirmation_token": "wrong"}
             )
             assert refused.isError
             error = json.loads(refused.content[0].text.split(": ", 1)[1])
             assert error["error"] == "MergeConfirmationError"
+            assert "explain_match" in error["details"]["user_action"]
             merged = await call(
-                "merge", candidate_id="accept", confirmation_token=preview["confirmation_token"]
+                "merge",  # the earlier name still works
+                candidate_id="accept",
+                confirmation_token=preview["confirmation_token"],
+                preferred_name="Nerel Q. Plumwick",
             )
-            assert merged["canonical_id"] == nerel
+            assert merged["canonical_id"] == nerel and merged["merge_event_id"]
+            assert engine.resolve_reference(nerel).preferred_name == "Nerel Q. Plumwick"
+            decided = await call("explain_match", candidate_id="accept")
+            assert decided["merge_preview"] is None
             assert storage.is_pair_vetoed(conn, nerel, silvi)
             assert (await call("explain_match", candidate_id="accept"))["status"] == "accepted"
             assert (await call("search_people", query="Lio"))["result"][0]["canonical_id"][
@@ -225,6 +291,18 @@ def test_mcp_session_tools():
                 content='[{"name":"Liora Quillmere","emails":["liora@example.com"],"phones":["2222 0147"]}]',
             )
             assert replay["canonical_ids"]
+            dry = await call(
+                "import",
+                format="json",
+                dry_run=True,
+                content='[{"emails":["liora@example.com"]},{"emails":["new@example.com"]}]',
+            )
+            assert dry == {
+                "dry_run": True, "records": 2, "would_match_existing": 1, "would_create": 1
+            }
+            assert engine.resolve_reference("liora@example.com")
+            everyone = json.loads((await call("export"))["result"])
+            assert json.loads((await call("export", limit=1, offset=1))["result"]) == everyone[1:2]
             assert (
                 engine.resolve_value("2222 0147", IdentifierType.phone_e164)
                 != engine.get_confirmed_owner()

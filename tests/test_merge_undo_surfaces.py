@@ -112,9 +112,9 @@ def test_mcp_provenance_preview_and_undo_with_typed_conflicts():
             b = (await call("add_contact", name="Davin Orlen", emails=["davin@example.org"]))[
                 "canonical_id"
             ]
-            proposal = await call("propose_merge", person_a=a, person_b=b)
+            proposal = await call("propose_merge", reference_a=a, reference_b=b)
             merged = await call(
-                "merge_people", person_a=a, person_b=b,
+                "merge_people", reference_a=a, reference_b=b,
                 confirmation_token=proposal["confirmation_token"],
             )
             event_id = merged["merge_event_id"]
@@ -140,6 +140,10 @@ def test_mcp_provenance_preview_and_undo_with_typed_conflicts():
             missing = await fails("preview_undo", merge_event_id="no-such-event")
             assert missing["error"] == "MergeEventNotFoundError"
             assert missing["details"]["event_id"] == "no-such-event"
+            assert missing["code"] == "MERGE_EVENT_NOT_FOUND_ERROR"
+            # Next steps are in tool terms: an MCP client has no shell.
+            assert "list_merges" in missing["details"]["user_action"]
+            assert "universal-contacts" not in json.dumps(missing)
 
             result = await call(
                 "undo_merge", merge_event_id=event_id,
@@ -158,14 +162,17 @@ def test_mcp_provenance_preview_and_undo_with_typed_conflicts():
             assert conflict["details"]["conflicts"][0]["code"] == "already_undone"
             blocked = await call("preview_undo", merge_event_id=event_id)
             assert blocked["confirmation_token"] is None and blocked["blocked"]
+            assert blocked["can_proceed"] is False
 
             # The undone pair is merged again only on an explicit override.
-            refused = await call("propose_merge", person_a=a, person_b=b)
+            refused = await call("propose_merge", reference_a=a, reference_b=b)
             assert refused["blocked"] and refused["confirmation_token"] is None
-            override = await call("propose_merge", person_a=a, person_b=b, override_veto=True)
+            assert refused["can_proceed"] is False and refused["veto_reasons"]
+            assert "override_veto=true" in refused["user_action"]
+            override = await call("propose_merge", reference_a=a, reference_b=b, override_veto=True)
             assert override["veto_override"]["reasons"]
             again = await call(
-                "merge_people", person_a=a, person_b=b, override_veto=True,
+                "merge_people", reference_a=a, reference_b=b, override_veto=True,
                 confirmation_token=override["confirmation_token"],
             )
             assert again["merge_event_id"] != event_id and not live(engine, b)
@@ -175,11 +182,20 @@ def test_mcp_provenance_preview_and_undo_with_typed_conflicts():
                 "canonical_id"
             ]
             await call("add_contact", name="Ysolde Marow", emails=["ysa@example.com"])
-            (candidate,) = (await call("list_candidates"))["result"]
-            token = (await call("explain_match", candidate_id=candidate["id"]))["merge_preview"][
+            (candidate,) = (await call("list_candidates"))["candidates"]
+            candidate_id = candidate["candidate_id"]
+            token = (await call("explain_match", candidate_id=candidate_id))["merge_preview"][
                 "confirmation_token"
             ]
-            await call("merge", candidate_id=candidate["id"], confirmation_token=token)
+            receipt = await call(
+                "accept_candidate", candidate_id=candidate_id, confirmation_token=token
+            )
+            assert receipt["canonical_id"] == c
+            # The receipt carries what an undo needs: no second lookup.
+            assert receipt["merge_event_id"] == engine.list_merges(c)[0]["event_id"]
+            assert (await call("preview_undo", merge_event_id=receipt["merge_event_id"]))[
+                "can_proceed"
+            ]
             (accepted,) = engine.list_merges(c)
             assert (accepted["merge_type"], accepted["source"]) == ("soft", "mcp")
 
@@ -285,7 +301,7 @@ def test_cli_candidate_acceptance_names_the_cli_as_source(tmp_path):
     quenby = next(cid for pair, cid in by_person.items() if third in pair)
 
     assert _cli(db, "accept", ysolde).exit_code == 0
-    assert _cli(db, "merge", quenby).exit_code == 0
+    assert _cli(db, "merge", quenby, "--yes").exit_code == 0
 
     fresh = make_engine(db)
     for survivor in (first, third):
