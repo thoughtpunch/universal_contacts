@@ -3,13 +3,9 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
 from datetime import datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Literal
-
-if TYPE_CHECKING:
-    from universal_contacts.schemas.evidence import IdentitySignal
+from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
@@ -304,60 +300,4 @@ class ForgetRecord(BaseModel):
     rebuild_pending: bool = Field(
         default=False,
         description="True when a derivation rebuild is still draining (RZI-018 honesty).",
-    )
-
-
-class ForgetImpact(BaseModel):
-    """Aggregate dry-run impact of a whole-person forget — counts only, never PII (RZI-022).
-
-    Every bucket is a non-negative count; a zero bucket is simply not rendered by the UI. This is
-    the ``impact`` payload of the forget dry-run (``confirmed=false``).
-    """
-
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-
-    obligations: int = Field(default=0, ge=0)
-    relationships: int = Field(default=0, ge=0)
-    days: int = Field(default=0, ge=0)
-    conversations: int = Field(default=0, ge=0)
-    beliefs: int = Field(default=0, ge=0)
-    sources: int = Field(default=0, ge=0)
-    degraded_buckets: tuple[str, ...] = Field(
-        default=(),
-        description=(
-            "Buckets whose count could not be computed (the store's counter raised). Surfaced "
-            "honestly (RZI-007) as a typed degraded marker — never collapsed into a silent zero."
-        ),
-    )
-
-
-def make_owner_identity_signal(
-    source: str,
-    identifiers: Sequence[RawIdentifier],
-    *,
-    now: datetime,
-    display_name: IdentityName | None = None,
-) -> IdentitySignal:
-    """Build the owner self-stamp ``IdentitySignal(is_self=True)`` — one canonical home.
-
-    The owner-centric ``is_self=True`` convention (and its
-    ``co_occurrence_context=f"{source}: owner"`` context) is a single testable
-    contract here rather than a per-provider copy-paste ritual a new provider can
-    get subtly wrong (a "silent owner miss"). The factory *builds* the signal; it
-    does NOT decide whether to emit — each provider keeps its
-    ``if identity_sink is None or not owner: return`` guard at the call site.
-
-    The ``IdentitySignal`` import is function-local: ``IdentitySignal`` lives in
-    ``evidence.py``, which imports ``RawIdentifier`` from this module, so a
-    module-level import would be circular.
-    """
-    from universal_contacts.schemas.evidence import IdentitySignal
-
-    return IdentitySignal(
-        identifiers=list(identifiers),
-        co_occurrence_context=f"{source}: owner",
-        display_name=display_name,
-        source=source,
-        observed_at=now,
-        is_self=True,
     )
