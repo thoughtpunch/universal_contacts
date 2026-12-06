@@ -1068,7 +1068,7 @@ def test_candidate_generation_failure_is_raised_not_swallowed(
 ) -> None:
     engine = _engine()
 
-    def _broken(_conn: sqlite3.Connection, _now: str) -> dict[str, int]:
+    def _broken(_conn: sqlite3.Connection, _now: str, **_kwargs: object) -> dict[str, int]:
         raise sqlite3.DatabaseError("database disk image is malformed")
 
     monkeypatch.setattr(

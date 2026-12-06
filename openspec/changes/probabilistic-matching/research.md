@@ -90,6 +90,8 @@ Collapse phone and WhatsApp representations of the same number into one comparis
 | Plus independently observed city | 0.828 | Review |
 | Plus a conflict between comparable phone observations | 0.773 | Review |
 
+Owner decision (2026-12): an exact full-name pair is always queued for review, ranked by its posterior. The second row's `0.180` is unchanged; its decision is now "Review (ranked low)".
+
 The fourth row has `L = −13.288 + 11.103 + 2.585 + 1.867 = 2.267`. An eligible exact personal phone would invoke the separate hard-identifier rule. A veto would block the link at any score.
 
 **Fit on the owner’s store locally**

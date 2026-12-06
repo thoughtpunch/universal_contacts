@@ -26,3 +26,13 @@
 
 ## 4. Docs
 - [x] 4.1 README matching section and CLI row; AGENTS.md layout line
+
+## 5. Review hardening (findings 20, 21, 22, 23, 27, 29)
+- [x] 5.1 A name parsed from a mailbox or number both records hold adds nothing beyond it (20)
+- [x] 5.2 Small context decided from mail domains alone: stronger agreement never scores lower (21)
+- [x] 5.3 Precise blocking keys, corroborated members kept first in a cut block, one frequency snapshot per batch (22)
+- [x] 5.4 Public mailbox registry bundled as data plus the many-surnames rule; owner rule needs the owner's name and a non-public owner domain (23)
+- [x] 5.5 Whole-result symmetry including ties (27)
+- [x] 5.6 Removed `scoring.py`, `soft_merge_threshold` and the unwritten `soft_match_log` paths; the table stays (29)
+- [x] 5.7 Owner decision: every exact full-name pair reaches review, ranked by rarity
+- [x] 5.8 Relatives with resembling given names and non-given shared words no longer survive scoring or rescoring
