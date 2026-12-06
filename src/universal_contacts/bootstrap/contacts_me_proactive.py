@@ -180,32 +180,3 @@ def _get_attr(obj: Any, name: str) -> Any:
             return getattr(obj, name)
         except AttributeError:
             return None
-
-
-# Backwards-compatible dataclass for bootstrap/run.py
-@dataclass
-class FamilyContactData:
-    name: str
-    contact_relation: str
-    apple_contact_id: str | None = None
-    emails: list[str] = field(default_factory=list)
-    phones: list[str] = field(default_factory=list)
-
-
-def read_me_card_relations() -> list[FamilyContactData]:
-    """Backwards-compatible wrapper — converts MeCardData to FamilyContactData list."""
-    data = ContactsMeProactiveReader().read()
-    results: list[FamilyContactData] = []
-    for rel in data.contact_relations:
-        if rel.inferred_relation not in ("spouse_or_partner", "child", "parent", "sibling"):
-            continue
-        results.append(
-            FamilyContactData(
-                name=rel.name,
-                contact_relation=rel.inferred_relation,
-                apple_contact_id=None,
-                emails=[],
-                phones=[],
-            )
-        )
-    return results

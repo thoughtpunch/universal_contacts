@@ -112,15 +112,6 @@ def _mock_bootstrap_os_readers(monkeypatch):
         "universal_contacts.bootstrap.contacts_me_proactive.ContactsMeProactiveReader.read",
         lambda self: MeCardData(),
     )
-    # Also patch legacy standalone functions for backwards compat
-    monkeypatch.setattr(
-        "universal_contacts.bootstrap.family_sharing.read_family_sharing",
-        lambda: [],
-    )
-    monkeypatch.setattr(
-        "universal_contacts.bootstrap.contacts_me_proactive.read_me_card_relations",
-        lambda: [],
-    )
 
 
 @pytest.fixture

@@ -199,12 +199,3 @@ class FamilySharingReader:
                 )
             )
         return participants if participants else None
-
-
-# Backwards-compatible alias
-FamilyMember = FamilySharingParticipant
-
-
-def read_family_sharing() -> list[FamilySharingParticipant]:
-    """Standalone convenience wrapper for backwards compatibility."""
-    return FamilySharingReader().read()
