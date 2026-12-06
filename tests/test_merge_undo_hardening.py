@@ -423,3 +423,53 @@ def test_merge_feed_emits_the_reversal_so_every_consumer_converges():
     late.poll(engine)
     assert late.redirects == incremental.redirects
     assert late.watermark == incremental.watermark
+
+
+# ── Finding 13: the undo token binds to everything the preview shows ─────────────
+
+
+@pytest.mark.unit
+def test_undo_token_is_void_once_the_previewed_plan_changes():
+    from universal_contacts.errors import MergeConfirmationError
+    from universal_contacts.schemas.identity import IdentifierType
+
+    engine = make_engine()
+    keep = add(engine, "Calla Wren", ["calla@example.com", "calla.old@example.net"])
+    gone = add(engine, "Calla Wrenn", ["wrenn@example.org"])
+    event_id = merge(engine, keep, gone)["merge_event_id"]
+    first = engine.preview_undo(event_id)
+    assert "email:calla.old@example.net" in first["survivor_identifiers_remaining"]
+
+    # The survivor gives up one of its own addresses: the preview now shows something else.
+    engine.record_identifier_release(IdentifierType.email, "calla.old@example.net", LATER, LATER)
+    second = engine.preview_undo(event_id)
+    assert "email:calla.old@example.net" not in second["survivor_identifiers_remaining"]
+
+    assert second["confirmation_token"] != first["confirmation_token"]
+    with pytest.raises(MergeConfirmationError):
+        engine.undo_merge(event_id, first["confirmation_token"], source="test")
+    assert not storage.is_live_person(conn(engine), gone)
+    engine.undo_merge(event_id, second["confirmation_token"], source="test")
+    assert storage.is_live_person(conn(engine), gone)
+
+
+@pytest.mark.unit
+def test_undo_preview_reads_one_consistent_state():
+    """The preview runs inside one read transaction, or inside the caller's own."""
+    engine = make_engine()
+    keep = add(engine, "Calla Wren", ["calla@example.com"])
+    gone = add(engine, "Calla Wrenn", ["wrenn@example.org"])
+    event_id = merge(engine, keep, gone)["merge_event_id"]
+    c = conn(engine)
+    statements: list[str] = []
+    c.set_trace_callback(statements.append)
+    outside = engine.preview_undo(event_id)
+    c.set_trace_callback(None)
+    assert statements[0] == "BEGIN" and statements[-1] == "ROLLBACK"
+    assert not c.in_transaction
+
+    c.execute("BEGIN")
+    inside = engine.preview_undo(event_id)
+    assert c.in_transaction  # the caller's transaction is left alone
+    c.rollback()
+    assert inside == outside

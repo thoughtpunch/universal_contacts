@@ -3164,7 +3164,16 @@ class PeopleEngine(BaseEngine):
             MergeEventNotFoundError: no merge event has this ID.
 
         """
-        return merge_undo.preview_undo(self._conn_or_raise(), merge_event_id)
+        conn = self._conn_or_raise()
+        if conn.in_transaction:  # the caller's transaction already gives one consistent view
+            return merge_undo.preview_undo(conn, merge_event_id)
+        # One read transaction: every read below sees the same state even while another
+        # connection writes, so the token describes exactly what the preview shows.
+        conn.execute("BEGIN")
+        try:
+            return merge_undo.preview_undo(conn, merge_event_id)
+        finally:
+            conn.rollback()
 
     def undo_merge(
         self,

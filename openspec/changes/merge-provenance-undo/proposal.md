@@ -70,7 +70,7 @@ Multi-way hard-key merges (`[A, B, C]` -> `A`) execute sequentially in determini
 Both `preview_undo(event_id)` and `undo_merge(event_id, confirmation_token, *, source, reason)` share one read/check helper; `undo_merge` runs the check, token comparison, and write inside a **single `BEGIN IMMEDIATE` transaction** (no TOCTOU gap).
 
 **Token binding:**
-`confirmation_token = sha256(canonical_json({event_id, survivor_id, absorbed_id, survivor_updated_at, moved_identifier_seqs_and_state, reopened_candidate_ids}))[:16]`, checked via `hmac.compare_digest`. Any concurrent mutation to the survivor or moved identifiers invalidates the token and raises `MergeConfirmationError`.
+`confirmation_token = sha256(canonical_json({shown, event_id, survivor_id, absorbed_id, survivor name and updated_at, every moved row and every row the survivor holds (holder, type, value, normalized key, tenure), carried name counts, vetoes to remove, the pair's standing veto, reopening candidates, statuses of every candidate naming either person}))[:16]`, where `shown` is the preview exactly as returned to the caller. It is checked via `hmac.compare_digest` against a plan recomputed under the write lock. `preview_undo` reads inside one read transaction. Any change to what the preview showed, or to state the undo reads or rewrites, invalidates the token and raises `MergeConfirmationError`.
 
 **Transactional execution of `undo_merge`:**
 1. Re-run conflict checks (see §3); verify `confirmation_token`.

@@ -312,28 +312,45 @@ def _evaluate(
     return _Evaluation(event, [], _Plan(snapshot, survivor, vetoes_to_remove, reopening))
 
 
-def _token(conn: sqlite3.Connection, event: dict[str, Any], plan: _Plan) -> str:
-    """Bind the confirmation to the current state of everything the undo reads or rewrites."""
+def _row_state(row: dict[str, Any]) -> list[Any]:
+    """One identifier row as the token sees it: who holds it, what it says, and for how long."""
+    return [
+        row["seq"], row["canonical_id"], row["identifier_type"], row["value"],
+        row["normalized_value"], row["valid_from"], row["valid_until"],
+    ]  # fmt: skip
+
+
+def _token(
+    conn: sqlite3.Connection, event: dict[str, Any], plan: _Plan, shown: dict[str, Any]
+) -> str:
+    """Bind the confirmation to the plan as previewed and to everything the undo reads or rewrites.
+
+    ``shown`` is the preview exactly as the caller saw it. The rest is state the undo depends
+    on that the preview does not spell out: each moved row and each row the survivor holds
+    (value, key and tenure, not only row IDs), the carried name counts, the vetoes it removes
+    and the one it writes over, and the review questions it reopens or closes.
+    """
     snapshot = plan.snapshot
     survivor_id = snapshot.survivor_pre_merge.canonical_id
+    absorbed_id = snapshot.absorbed_person.canonical_id
     moved = storage.identifier_rows_by_seq(conn, [i.seq for i in snapshot.moved_identifiers])
     payload = {
+        "shown": shown,
         "event_id": event["event_id"],
         "survivor_id": survivor_id,
-        "absorbed_id": snapshot.absorbed_person.canonical_id,
+        "absorbed_id": absorbed_id,
         "survivor": [plan.survivor["preferred_name"], plan.survivor["updated_at"]],
-        "moved": [
-            [seq, row["canonical_id"], row["valid_from"], row["valid_until"]]
-            for seq, row in sorted(moved.items())
-        ],
-        "survivor_identifier_seqs": [
-            row["seq"] for row in storage.identifier_rows_for_person(conn, survivor_id)
+        "moved": [_row_state(row) for _seq, row in sorted(moved.items())],
+        "survivor_identifiers": [
+            _row_state(row) for row in storage.identifier_rows_for_person(conn, survivor_id)
         ],
         "carried_names": storage.name_variant_counts(
             conn, survivor_id, [d.variant for d in snapshot.carried_name_variant_deltas]
         ),
         "vetoes_to_remove": plan.vetoes_to_remove,
+        "pair_veto": storage.get_veto_pair(conn, survivor_id, absorbed_id),
         "reopening": plan.reopening,
+        "candidates": storage.candidate_statuses_naming(conn, (survivor_id, absorbed_id)),
     }
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -343,10 +360,10 @@ def _label(identifier_type: str, value: str) -> str:
     return f"{identifier_type}:{value}"
 
 
-def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
-    """Describe undoing one merge. Writes nothing; a blocked undo gets no confirmation token."""
-    evaluation = _evaluate(conn, event_id)
+def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, Any]:
+    """The preview without its token: exactly what the caller is shown and asked to confirm."""
     event, plan = evaluation.event, evaluation.plan
+    event_id = str(event["event_id"])
     survivor_id = str(event["merged_into_canonical_id"])
     absorbed_id = str(event["merged_from_canonical_id"])
     names = storage.person_names(conn, [survivor_id, absorbed_id])
@@ -367,7 +384,6 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
             "candidates_reopening": [],
             "veto_will_be_recorded": False,
             "summary": "This merge cannot be undone as recorded. Nothing would change.",
-            "confirmation_token": None,
         }
     snapshot = plan.snapshot
     person = snapshot.absorbed_person
@@ -406,8 +422,20 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
             f"{len(returning)} identifier(s) return to {person.preferred_name!r}, the two become "
             "separate people again and are marked as different people."
         ),
-        "confirmation_token": _token(conn, event, plan),
     }
+
+
+def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
+    """Describe undoing one merge. Writes nothing; a blocked undo gets no confirmation token.
+
+    The caller should hold one read transaction around this call so every read sees the same
+    state (:meth:`PeopleEngine.preview_undo` does).
+    """
+    evaluation = _evaluate(conn, event_id)
+    shown = _describe(conn, evaluation)
+    plan = evaluation.plan
+    token = None if plan is None else _token(conn, evaluation.event, plan, shown)
+    return {**shown, "confirmation_token": token}
 
 
 def undo_merge(
@@ -438,7 +466,10 @@ def undo_merge(
                 "user_action": first["user_action"],
             },
         )
-    if not hmac.compare_digest(str(confirmation_token), _token(conn, event, plan)):
+    # Under the caller's write lock: the plan is described again from the state the writes
+    # will act on, and the token must match that description, not an earlier one.
+    expected = _token(conn, event, plan, _describe(conn, evaluation))
+    if not hmac.compare_digest(str(confirmation_token), expected):
         raise MergeConfirmationError(
             "These records changed since the preview, or the token is wrong. Nothing was changed.",
             details={
