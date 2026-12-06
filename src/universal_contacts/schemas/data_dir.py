@@ -88,9 +88,3 @@ class DataDir:
         home = Path.home()
         resolved = str(self._root)
         return any(resolved.startswith(str(home / prefix)) for prefix in _CLOUD_SYNC_PREFIXES)
-
-    def __str__(self) -> str:
-        return str(self._root)
-
-    def __repr__(self) -> str:
-        return f"DataDir({self._root!r})"

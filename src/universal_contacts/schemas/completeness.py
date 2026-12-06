@@ -6,31 +6,16 @@ conditional by design — a blanket NOT NULL over a legitimately sparse column i
 Every contract names its producer (engine.stage) and the exact remediation command, so a
 regression is always attributed and actionable (E039 spirit), never a bare alarm.
 
-Evaluation is aggregate-only SQL over read-only connections (`connect_readonly`, E032):
-counts and shares — never row content, identifiers, or PII.
-
 Engines export `completeness_contracts()` beside their `storage.py` (an explicit
-empty-with-reason is allowed); the backplane aggregates them and the one evaluator backs
-`completeness checks`, the verify testrail, the nightly pass, and the `data_completeness`
-readiness gate.
+empty-with-reason is allowed). The host's evaluator was not vendored; here the contracts
+and table classifications are declarations validated at construction.
 """
 
 from __future__ import annotations
 
-import sqlite3
-from pathlib import Path
-
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from universal_contacts.schemas.db import connect_readonly
-
-__all__ = [
-    "CompletenessContract",
-    "ContractResult",
-    "TableClassification",
-    "evaluate_contract",
-    "evaluate_contracts",
-]
+__all__ = ["CompletenessContract", "TableClassification"]
 
 
 class TableClassification(BaseModel):
@@ -86,10 +71,6 @@ class TableClassification(BaseModel):
                 )
         return self
 
-    def classified_columns(self) -> frozenset[str]:
-        """Every column this classification accounts for (the union of required and sparse)."""
-        return frozenset(self.required) | frozenset(self.sparse.keys())
-
 
 class CompletenessContract(BaseModel):
     """One conditional required-real declaration for a stored column."""
@@ -127,75 +108,3 @@ class CompletenessContract(BaseModel):
         if self.threshold > 0 and not (self.threshold_reason or "").strip():
             raise ValueError("A nonzero completeness threshold requires a written reason.")
         return self
-
-
-class ContractResult(BaseModel):
-    """Aggregate evaluation of one contract — counts and shares only, never row content."""
-
-    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
-
-    contract: CompletenessContract
-    rows_in_scope: int
-    hollow_rows: int
-    hollow_share: float
-    passed: bool
-    error: str | None = None
-
-
-def evaluate_contract(conn: sqlite3.Connection, contract: CompletenessContract) -> ContractResult:
-    """Evaluate one contract over an open (read-only) connection. Aggregates only."""
-    where = f"WHERE {contract.condition_sql}" if contract.condition_sql else ""
-    try:
-        row = conn.execute(
-            f"SELECT COUNT(*), "
-            f"COALESCE(SUM(CASE WHEN NOT ({contract.predicate_sql}) THEN 1 ELSE 0 END), 0) "
-            f"FROM {contract.table} {where}"
-        ).fetchone()
-    except sqlite3.Error as exc:
-        # A missing table/column is itself a finding (the schema drifted from its contract).
-        return ContractResult(
-            contract=contract,
-            rows_in_scope=0,
-            hollow_rows=0,
-            hollow_share=0.0,
-            passed=False,
-            error=str(exc),
-        )
-    in_scope, hollow = int(row[0]), int(row[1])
-    share = (hollow / in_scope) if in_scope else 0.0
-    return ContractResult(
-        contract=contract,
-        rows_in_scope=in_scope,
-        hollow_rows=hollow,
-        hollow_share=share,
-        passed=share <= contract.threshold,
-        error=None,
-    )
-
-
-def evaluate_contracts(
-    store_paths: dict[str, Path | str], contracts: list[CompletenessContract]
-) -> list[ContractResult]:
-    """Evaluate contracts over registered stores via read-only connections (E032).
-
-    A contract whose store is not in ``store_paths`` (or whose file does not exist yet — a
-    fresh root) evaluates as passed-with-zero-scope: an empty store has no hollow rows.
-    """
-    results: list[ContractResult] = []
-    for contract in contracts:
-        path = store_paths.get(contract.store)
-        if path is None or not Path(path).exists():
-            results.append(
-                ContractResult(
-                    contract=contract,
-                    rows_in_scope=0,
-                    hollow_rows=0,
-                    hollow_share=0.0,
-                    passed=True,
-                    error=None,
-                )
-            )
-            continue
-        with connect_readonly(str(path)) as conn:
-            results.append(evaluate_contract(conn, contract))
-    return results

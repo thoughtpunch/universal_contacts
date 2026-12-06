@@ -39,10 +39,12 @@ def _normalize(name: str) -> str:
 
 
 def _soundex(token: str) -> str:
-    """Classic Soundex of a single token (uppercase letter + 3 digits). Empty if no letters."""
+    """Classic Soundex of a single token (uppercase letter + 3 digits).
+
+    ``token`` is a non-empty, letters-only word from :func:`_normalize`; every letter
+    upper-cases to at least one letter, so ``letters`` is never empty.
+    """
     letters = [c for c in token.upper() if c.isalpha()]
-    if not letters:
-        return ""
     first = letters[0]
     out = first
     prev = _SOUNDEX_MAP.get(first, "")

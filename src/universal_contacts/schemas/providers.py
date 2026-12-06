@@ -89,38 +89,6 @@ class ProviderAccessTier(int, Enum):
     # Not available to regular employees regardless of OAuth setup.
     # Examples: Workday RaaS, Teams Compliance Export, Google Admin SDK Reports.
 
-    # --- derived properties ---
-
-    @property
-    def offline_capable(self) -> bool:
-        """True if this tier does not require a sustained network connection."""
-        return self <= ProviderAccessTier.ONE_TIME_EXPORT
-
-    @property
-    def requires_network(self) -> bool:
-        """True if this tier requires internet access at sync time."""
-        return self >= ProviderAccessTier.SIMPLE_AUTH
-
-    @property
-    def requires_credentials(self) -> bool:
-        """True if this tier needs a password, token, or OAuth grant."""
-        return self >= ProviderAccessTier.SIMPLE_AUTH
-
-    @property
-    def requires_oauth_registration(self) -> bool:
-        """True if Universal Contacts must have a registered OAuth client ID for this platform."""
-        return self >= ProviderAccessTier.OAUTH_USER
-
-    @property
-    def self_serveable(self) -> bool:
-        """True if the user can configure this tier without IT admin involvement."""
-        return self <= ProviderAccessTier.OAUTH_USER
-
-    @property
-    def admin_gated(self) -> bool:
-        """True if IT admin or platform admin role is required."""
-        return self >= ProviderAccessTier.OAUTH_ADMIN
-
 
 class ProviderStatus(StrEnum):
     ready = "ready"
