@@ -1284,6 +1284,7 @@ def repoint_identity_projections(
     conn: sqlite3.Connection,
     from_canonical_id: str,
     to_canonical_id: str,
+    now: str,
 ) -> None:
     """Repoint stored projections when a merge collapses ``from`` into ``to``.
 
@@ -1291,7 +1292,7 @@ def repoint_identity_projections(
     absorbed person returns the winner — exactly what re-running the resolver would return,
     without running it. Uses idx_identity_projection_canonical (bounded, indexed).
     """
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = now
     conn.execute(
         "UPDATE identity_projection_state SET canonical_id = ?, updated_at = ? "
         "WHERE canonical_id = ?",
@@ -1950,8 +1951,11 @@ def insert_merge_log_row(
     pre_merge_snapshot_json: str | None = None,
     undoes_seq: int | None = None,
 ) -> tuple[int, str]:
-    """Append one merge / split / undo event. Returns ``(seq, event_id)``."""
-    stamp = _PEOPLE_DB.now_stamp()
+    """Append one merge / split / undo event. Returns ``(seq, event_id)``.
+
+    The audit columns carry the operation's own (injected) time, ``merged_at``.
+    """
+    stamp = merged_at
     event_id = str(uuid.uuid4())
     cursor = conn.execute(
         """INSERT INTO merge_log
@@ -2167,7 +2171,7 @@ def insert_veto_pair(
     vetoed_at: str,
     reason: str = "rejected",
 ) -> None:
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = vetoed_at  # the operation's injected time, never the wall clock
     conn.execute(
         """INSERT OR IGNORE INTO merge_veto
            (a_source_item_id, b_source_item_id, vetoed_at, reason, created_at, updated_at)
@@ -2221,15 +2225,18 @@ def open_identifier_holder(
     return str(row[0]) if row else None
 
 
-def carry_name_variants(conn: sqlite3.Connection, winner: str, loser: str) -> list[tuple[str, int]]:
+def carry_name_variants(
+    conn: sqlite3.Connection, winner: str, loser: str, now: str
+) -> list[tuple[str, int]]:
     """Keep every name the absorbed person was known by searchable on the survivor.
 
     Returns the exact ``(variant, observed_count increment)`` applied to the survivor, so an
     undo can subtract precisely what the merge added. The absorbed person's preferred name is
     carried once (not double-counted when it is already one of their variants) and a name that
-    is only a raw handle, address or number is not carried as a name.
+    is only a raw handle, address or number is not carried as a name. ``now`` is the merge's
+    injected time.
     """
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = now
     carried: dict[str, tuple[str, int, str]] = {
         str(variant): (str(source), int(count), str(created))
         for variant, source, count, created in conn.execute(
@@ -2974,7 +2981,7 @@ def veto_pair(
 ) -> None:
     """Insert canonical-ordering veto into veto_pairs; mark any pending candidates as vetoed."""
     min_id, max_id = sorted((a_canonical_id, b_canonical_id))
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = now  # the operation's injected time, never the wall clock
     conn.execute(
         "INSERT OR REPLACE INTO veto_pairs"
         " (a_canonical_id, b_canonical_id, vetoed_at, reason, created_at, updated_at)"

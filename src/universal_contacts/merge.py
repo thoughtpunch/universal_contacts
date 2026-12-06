@@ -214,14 +214,14 @@ def execute_merge(
 
     # ── Mutate ──
     carried_vetoes = storage.carry_person_vetoes(conn, survivor_id, absorbed_id, now)
-    variant_deltas = storage.carry_name_variants(conn, survivor_id, absorbed_id)
+    variant_deltas = storage.carry_name_variants(conn, survivor_id, absorbed_id, now)
     for row in moved:
         storage.move_identifier_row(
             conn, int(row["seq"]), absorbed_id, survivor_id, now, step="execute_merge"
         )
     # Keep the projection replay cache truthful through the merge: stored outcomes for the
     # absorbed canonical now answer with the survivor (identity-projection-replay-contract).
-    storage.repoint_identity_projections(conn, absorbed_id, survivor_id)
+    storage.repoint_identity_projections(conn, absorbed_id, survivor_id, now)
     storage.repoint_directory_cards(conn, absorbed_id, survivor_id)
     if pair_candidate_status is not None:
         conn.execute(
