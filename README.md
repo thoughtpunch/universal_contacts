@@ -30,7 +30,7 @@ identity graph. `universal_contacts` aims to be the one place that graph lives:
 - **Merge / split provenance and vetoes that survive re-ingest** — every merge is
   logged and reversible, and a rejected pair stays rejected when the source is
   imported again.
-- **Owner-asserted facts always win** — "Kei = Keilaina, my wife" is ground truth that
+- **Owner-asserted facts always win** — "Bobby = Roberta Diaz, my sister" is ground truth that
   no later import, heuristic, or model may overrule.
 - **Relationship labels** — spouse, family, colleague, client — attached to canonical
   people rather than to whichever record happened to carry them.
@@ -241,8 +241,8 @@ Any command that opens the database runs the owner bootstrap described under
 2. **Connectors.** vCard and CSV first (they unlock everything exportable), then
    CardDAV (Google, iCloud), WhatsApp, iMessage, email headers, Slack, calendars,
    msgvault. Each is an `IdentitySink` client with its own provenance.
-3. **Owner facts.** A first-class, durable assertion layer — identity ("Kei is
-   Keilaina"), relationship ("my wife"), and negative facts ("these two are different
+3. **Owner facts.** A first-class, durable assertion layer — identity ("Bobby is
+   Roberta Diaz"), relationship ("my sister"), and negative facts ("these two are different
    people") — that outranks every inferred signal and survives re-ingest.
 4. **Export.** JSON and CSV, then vCard, then CardDAV write-back and msgvault identity
    links. Write-back needs per-field survivorship rules first.
@@ -258,7 +258,94 @@ Any command that opens the database runs the owner bootstrap described under
 
 ## Related projects
 
-<!-- RELATED_PROJECTS -->
+Stars, licenses and last-push dates from the GitHub API on 2026-12-06. Commercial products are marked **proprietary/paid**.
+
+### 1. Entity resolution / record linkage
+
+- [Splink](https://github.com/moj-analytical-services/splink) — Fellegi-Sunter probabilistic linkage on SQL backends (DuckDB, Spark); best fit for our scoring core. ★2.6k · MIT · Dec 2026
+- [dedupe](https://github.com/dedupeio/dedupe) — Active-learning dedup and entity resolution in Python; model for a label-as-you-review queue. ★4.5k · MIT · Jul 2025
+- [Zingg](https://github.com/zinggAI/zingg) — Spark-based ML entity resolution and MDM; heavyweight for a personal dataset, good on design ideas. ★1.3k · AGPL-3.0 · Dec 2026
+- [recordlinkage](https://github.com/J535D165/recordlinkage) — Python Record Linkage Toolkit: modular indexing, comparison, classifiers; readable reference, low activity. ★1.1k · BSD-3-Clause · Feb 2024
+- [py_entitymatching (Magellan)](https://github.com/anhaidgroup/py_entitymatching) — Academic end-to-end entity-matching pipeline with blocking debuggers; dormant. ★195 · BSD-3-Clause · May 2024
+- [Ditto](https://github.com/megagonlabs/ditto) — Research code for transformer-based entity matching; precedent for LM adjudication of pairs. ★321 · Apache-2.0 · Apr 2024
+- [MatchGPT](https://github.com/wbsg-uni-mannheim/MatchGPT) — Paper code and prompt examples for LLM entity matching. ★68 · no license · Oct 2024
+- [pyJedAI](https://github.com/AI-team-UoA/pyJedAI) — Python successor to the Java JedAI toolkit; schema-agnostic blocking and matching. ★102 · Apache-2.0 · Mar 2026
+- [fastLink](https://github.com/kosukeimai/fastLink) — R package for fast probabilistic linkage with missing data; methodological reference. ★296 · GPL (>= 3) · Feb 2026
+- [OpenRefine](https://github.com/OpenRefine/OpenRefine) — Messy-data power tool; its clustering and reconciliation UX is a review-queue model. ★12.2k · BSD-3-Clause · Dec 2026
+- [nomenklatura](https://github.com/opensanctions/nomenklatura) — OpenSanctions' toolkit for integrating multi-source entity streams; merge provenance. ★275 · MIT · Nov 2026
+- [GoldenMatch](https://github.com/benseverndev-oss/goldenmatch) — Zero-config entity resolution producing golden records; newer, worth watching. ★141 · MIT · Dec 2026
+- [Senzing](https://senzing.com) — **Proprietary/paid.** Commercial real-time entity resolution SDK. n/a
+- [Tilores](https://tilores.io) — **Proprietary/paid.** Hosted real-time entity resolution API. n/a
+
+### 2. Name / phone / email building blocks
+
+- [libphonenumber](https://github.com/google/libphonenumber) — Google's canonical phone parsing, validation and formatting library. ★18.4k · Apache-2.0 · Dec 2026
+- [python-phonenumbers](https://github.com/daviddrysdale/python-phonenumbers) — Python port of libphonenumber; our E.164 normalizer. ★3.8k · Apache-2.0 · Dec 2026
+- [nameparser](https://github.com/derek73/python-nameparser) — Splits human names into title, given, middle, family, suffix, nickname. ★721 · LGPL-2.1+ · Dec 2026
+- [probablepeople](https://github.com/datamade/probablepeople) — CRF parser for western names; separates people from companies. ★623 · MIT · May 2025
+- [nicknames](https://github.com/carltonnorthern/nicknames) — US given names with nicknames and diminutives; English only. ★330 · Apache-2.0 · Oct 2026
+- [hypocoristics](https://github.com/UnravelSports/hypocoristics) — Hypocoristic lists for English, Spanish and Portuguese; tiny and unlicensed. ★1 · no license · Jul 2022
+- [RapidFuzz](https://github.com/rapidfuzz/RapidFuzz) — Fast fuzzy string metrics (Levenshtein, Jaro-Winkler, token ratios). ★4.2k · MIT · Dec 2026
+- [jellyfish](https://github.com/jamesturk/jellyfish) — Approximate and phonetic matching (Soundex, Metaphone, NYSIIS, Jaro). ★2.2k · MIT · Oct 2026
+- [abydos](https://github.com/chrislit/abydos) — Large catalogue of phonetic and distance algorithms incl. non-English; stale, copyleft. ★194 · GPL-3.0 · Nov 2022
+- [name-dataset](https://github.com/philipperemy/name-dataset) — First/last name dataset with country and gender. ★1.0k · Apache-2.0 · Apr 2025
+- [python-email-validator](https://github.com/JoshData/python-email-validator) — Email syntax validation and normalization. ★1.5k · Unlicense · Dec 2026
+
+### 3. Contacts sync and formats
+
+- [vdirsyncer](https://github.com/pimutils/vdirsyncer) — Syncs CardDAV/CalDAV to local vdir folders; simplest import and write-back transport. ★1.9k · BSD-style · Nov 2026
+- [Radicale](https://github.com/Kozea/Radicale) — Small Python CardDAV/CalDAV server; ideal local test target for write-back. ★5.3k · GPL-3.0 · Dec 2026
+- [Baïkal](https://github.com/sabre-io/Baikal) — Self-hosted contacts and calendar server on sabre/dav. ★3.4k · GPL-3.0 · Dec 2026
+- [sabre/dav](https://github.com/sabre-io/dav) — PHP CardDAV/CalDAV/WebDAV framework behind Baïkal and Nextcloud. ★1.7k · BSD-3-Clause · Dec 2026
+- [khard](https://github.com/lucc/khard) — Console vCard client over vdir; reference for field handling and merging. ★677 · GPL-3.0 · Nov 2026
+- [vobject](https://github.com/py-vobject/vobject) — Maintained Python vCard/iCalendar parser and writer. ★58 · Apache-2.0 · Dec 2026
+- [ez-vcard](https://github.com/mangstadt/ez-vcard) — Java vCard library; thorough reference for vCard 2.1/3.0/4.0 quirks. ★437 · n/a · Dec 2026
+- [Nextcloud Contacts](https://github.com/nextcloud/contacts) — CardDAV web address book; common sync endpoint. ★649 · AGPL-3.0 · Dec 2026
+- [contacts-cli](https://github.com/keith/contacts-cli) — Queries macOS Contacts from the command line. ★67 · MIT · Aug 2026
+- [cardamum](https://github.com/pimalaya/cardamum) — Rust CLI for managing contacts (Pimalaya). ★51 · Apache-2.0 · Nov 2026
+- [Google People API](https://developers.google.com/people) — Official API for Google contacts; free with quotas. n/a
+
+### 4. Personal CRM / people knowledge
+
+- [msgvault](https://github.com/kenn-io/msgvault) — Local-first archive of email, chat, calendars, contacts; identity links, CardDAV, MCP. Closest neighbour. ★2.2k · MIT · Dec 2026
+- [Monica](https://github.com/monicahq/monica) — Best-known open-source personal CRM; manual entry, no cross-source resolution. ★25.9k · AGPL-3.0 · Dec 2026
+- [Twenty](https://github.com/twentyhq/twenty) — Open-source Salesforce alternative; a CRM import/export target. ★61.9k · AGPL-3.0 + commercial files · Dec 2026
+- [Meerkat CRM](https://github.com/meerkatcrm/meerkat-crm) — Self-hosted "CRM for the personal life". ★324 · MIT · Dec 2026
+- [Bonds](https://github.com/naiba/bonds) — Go + React rewrite of Monica. ★175 · BSL 1.1 · Dec 2026
+- [PingCRM](https://github.com/sneg55/pingcrm) — AI personal networking CRM syncing Gmail, Telegram, X, LinkedIn. ★136 · AGPL-3.0 · Dec 2026
+- [harperreed/crm](https://github.com/harperreed/crm) — Personal CRM with MCP server, TUI and Google sync. ★29 · no license · Aug 2026
+- [HPI](https://github.com/karlicoss/HPI) — Python access layer over personal data exports; similar ingestion philosophy. ★1.7k · MIT · Dec 2026
+- [Dex](https://getdex.com), [Mesh (formerly Clay)](https://me.sh), [folk](https://www.folk.app), [ContactsPlus](https://www.contactsplus.com), [Cardhop](https://flexibits.com/cardhop) — **Proprietary/paid** personal CRMs and contact managers.
+
+### 5. Message export / import tools
+
+- [imessage-exporter](https://github.com/ReagentX/imessage-exporter) — Exports iMessage data from chat.db; source of handles. ★5.8k · GPL-3.0 · Dec 2026
+- [WhatsApp-Chat-Exporter](https://github.com/KnugiHK/WhatsApp-Chat-Exporter) — Parses WhatsApp databases from Android and iOS backups. ★1.3k · MIT · Dec 2026
+- [slackdump](https://github.com/rusq/slackdump) — Exports Slack messages, threads, files and users without admin rights. ★2.9k · AGPL-3.0 · Dec 2026
+- [whatsmeow](https://github.com/tulir/whatsmeow) — Go library for the WhatsApp multidevice API. ★8.0k · MPL-2.0 · Dec 2026
+- [mautrix-whatsapp](https://github.com/mautrix/whatsapp) / [mautrix-telegram](https://github.com/mautrix/telegram) / [mautrix-signal](https://github.com/mautrix/signal) — Matrix puppeting bridges with stable per-network identifiers. AGPL-3.0
+- [Beeper bridge-manager](https://github.com/beeper/bridge-manager) — Runs self-hosted mautrix bridges. ★1.5k · Apache-2.0 · Dec 2026
+
+### 6. MCP servers for contacts / people
+
+- [iMCP](https://github.com/mattt/iMCP) — macOS app exposing Messages, Contacts, Reminders over MCP. ★2.1k · MIT · Dec 2026
+- [apple-mcp](https://github.com/supermemoryai/apple-mcp) — Apple-native MCP tools incl. Contacts; archived. ★3.1k · MIT · Aug 2025
+- [icloud-mcp](https://github.com/MrGo2/icloud-mcp) — MCP server for Apple Mail, Calendar, Contacts, Messages. ★97 · MIT · Dec 2026
+- [Contactbook](https://github.com/RyanLisse/Contactbook) — macOS CLI plus MCP server for Apple Contacts. ★21 · no license · Jan 2026
+- [google_workspace_mcp](https://github.com/taylorwilsdon/google_workspace_mcp) — Broad Google Workspace MCP. ★3.6k · MIT · Dec 2026
+- [mcp-google-contacts-server](https://github.com/RayanZaki/mcp-google-contacts-server) — Google Contacts MCP server. ★33 · MIT · Oct 2025
+- [twenty-crm-mcp-server](https://github.com/mhenry3164/twenty-crm-mcp-server) — Community MCP server for Twenty CRM. ★110 · MIT · Jul 2026
+- [mcp-hubspot](https://github.com/baryhuang/mcp-hubspot) — Community MCP server for HubSpot CRM. ★129 · MIT · Nov 2025
+- [whatsapp-mcp](https://github.com/lharries/whatsapp-mcp) — WhatsApp MCP server with contact and message search. ★7.0k · MIT · Jul 2025
+- [mac_messages_mcp](https://github.com/carterlasalle/mac_messages_mcp) — MCP interface to the local iMessage database. ★346 · MIT · Dec 2026
+
+### Takeaways
+
+- **Reuse as dependencies:** `phonenumbers`, RapidFuzz, jellyfish, nameparser or probablepeople, vobject, and Splink on DuckDB for probabilistic scoring (permissive licenses except nameparser, LGPL).
+- **Learn from, don't embed:** dedupe's active-learning loop and OpenRefine's cluster-and-review UX; nomenklatura for merge provenance; Ditto and MatchGPT for LLM adjudication prompts. Run GPL/AGPL tools (abydos, khard, Zingg, imessage-exporter, slackdump, mautrix) as external programs, never link them.
+- **Integrate with:** vdirsyncer + Radicale for CardDAV round-trips and tests; imessage-exporter, WhatsApp-Chat-Exporter and slackdump as upstream extractors; msgvault as both a source and a peer.
+- **Nickname data gap:** no maintained, licensed Spanish/multilingual diminutive table exists (Pepe/José, Paco/Francisco, Lupe/Guadalupe) — an original contribution.
+- **The gap nobody fills:** ER libraries assume batch tabular data with no owner-asserted facts or merge/split history; personal CRMs rely on manual entry or closed auto-merge; contacts MCPs expose one unresolved address book. No open project combines cross-messaging-app identity resolution, an owner review queue with provenance, write-back to vCard/CardDAV, and an MCP surface.
 
 ## License
 
