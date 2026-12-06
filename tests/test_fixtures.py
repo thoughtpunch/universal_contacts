@@ -96,31 +96,17 @@ def test_company_homepage_does_not_merge_colleagues() -> None:
 
 @pytest.mark.fixture
 def test_soft_merge_fixture_determinism() -> None:
-    """Processing the same fixture twice produces identical canonical IDs and
-    soft_match_log state.
-    """
+    """Processing the same fixture twice produces the same people and the same review queue."""
     for fixture_path in (PERSONAL_WEBSITE_MATCH, COMPANY_HOMEPAGE_MATCH):
         signals = _load_signals(fixture_path)
 
         engine1 = _make_engine()
         ids1 = engine1.assert_identities(signals)
-        log1 = (
-            engine1._conn_or_raise()
-            .execute(
-                "SELECT a_canonical_id, b_canonical_id, score FROM soft_match_log ORDER BY score",
-            )
-            .fetchall()
-        )
+        queue1 = engine1.get_pending_candidates()
 
         engine2 = _make_engine()
         ids2 = engine2.assert_identities(signals)
-        log2 = (
-            engine2._conn_or_raise()
-            .execute(
-                "SELECT a_canonical_id, b_canonical_id, score FROM soft_match_log ORDER BY score",
-            )
-            .fetchall()
-        )
+        queue2 = engine2.get_pending_candidates()
 
         # Compare merge structure (group signal indices by canonical)
         def partition(ids: list) -> frozenset:
@@ -133,11 +119,12 @@ def test_soft_merge_fixture_determinism() -> None:
         assert partition(ids1) == partition(ids2), (
             f"Non-deterministic resolution for {fixture_path.name}"
         )
-        # log rows count should match (UUIDs differ so compare scores only)
-        assert len(log1) == len(log2)
-        scores1 = [r[2] for r in log1]
-        scores2 = [r[2] for r in log2]
-        assert scores1 == scores2
+        # Canonical UUIDs differ between runs, so compare each candidate's score and evidence.
+        def explained(queue: list[dict[str, object]]) -> list[tuple[object, object]]:
+            return [(c["score"], c["reasons"]["evidence"]) for c in queue]  # type: ignore[index]
+
+        assert explained(queue1) == explained(queue2)
+        assert engine1.merges_since(0) == engine2.merges_since(0) == []
 
 
 # ---------------------------------------------------------------------------

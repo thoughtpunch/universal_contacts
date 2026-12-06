@@ -1122,7 +1122,6 @@ def _resolve_blocked_hard(
 def process_signal(
     conn: sqlite3.Connection,
     signal: IdentitySignal,
-    auto_merge_threshold: float,
     now: str,
     fts_available: bool = False,
     relationship_context_reader: Any | None = None,
@@ -1132,8 +1131,7 @@ def process_signal(
 
     Must be called inside a transaction, and NEVER makes a model or network call
     (first-run-critical-path D3): soft matches are PARKED as pending merge candidates — the
-    resolve path holds no model handle. ``auto_merge_threshold`` is accepted for call
-    compatibility and ignored: no score, however high, attaches or merges.
+    resolve path holds no model handle. No score, however high, attaches or merges.
 
     Routing:
     1. Normalize all identifiers.

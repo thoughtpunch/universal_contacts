@@ -83,7 +83,7 @@ def _process(engine: PeopleEngine, signal: IdentitySignal) -> str:
     conn = engine._conn_or_raise()
     with conn:
         return resolution.process_signal(
-            conn, signal, engine.soft_merge_threshold, NOW_S, fts_available=engine._fts_available
+            conn, signal, NOW_S, fts_available=engine._fts_available
         )
 
 
@@ -112,12 +112,10 @@ def _candidates(engine: PeopleEngine) -> list[dict[str, object]]:
     ]
 
 
-def _soft_log(engine: PeopleEngine) -> list[tuple[str, str]]:
+def _merge_events(engine: PeopleEngine) -> int:
+    """Merge provenance rows written so far: a soft path must never add one."""
     conn = engine._conn_or_raise()
-    return [
-        (str(r[0]), str(r[1]))
-        for r in conn.execute("SELECT a_canonical_id, b_canonical_id FROM soft_match_log")
-    ]
+    return int(conn.execute("SELECT COUNT(*) FROM merge_log").fetchone()[0])
 
 
 def _veto_cards(engine: PeopleEngine, a: str, b: str) -> None:
@@ -242,7 +240,7 @@ def test_name_only_low_similarity_is_neither_logged_nor_queued() -> None:
     )
     created = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
     assert created != existing
-    assert _soft_log(engine) == []
+    assert _merge_events(engine) == 0
     assert _collide(engine)["inserted"] == 0
     assert _candidates(engine) == []
 
@@ -277,7 +275,7 @@ def test_name_only_determinism() -> None:
             str(r[0])
             for r in conn.execute("SELECT preferred_name FROM persons WHERE is_active = 1")
         )
-        return len(_soft_log(engine)), names
+        return _collide(engine)["inserted"], names
 
     assert run() == run()
 
@@ -364,7 +362,7 @@ def test_multiple_soft_matches_with_a_near_name_queue_each_holder() -> None:
         for c in _candidates(engine)
     }
     assert levels == {a: "exact_full_name", b: "typo_one_component"}
-    assert _soft_log(engine) == []
+    assert _merge_events(engine) == 0
 
 
 def test_multiple_soft_matches_with_unrelated_names_queue_only_the_match() -> None:
@@ -615,7 +613,7 @@ def test_name_only_candidate_far_below_review_is_not_logged() -> None:
     other = _process(engine, _sig([(E, "bq@quill.example")], "Bill QUILLFEATHER"))
     created = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
     assert created != other
-    assert _soft_log(engine) == []
+    assert _merge_events(engine) == 0
     assert _candidates(engine) == []
 
 

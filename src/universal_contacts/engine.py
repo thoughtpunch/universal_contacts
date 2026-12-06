@@ -34,7 +34,6 @@ from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
 from universal_contacts.schemas.errors import (
-    ConfigError,
     EngineNotReadyError,
     OwnerNotConfirmedError,
 )
@@ -125,7 +124,6 @@ class PeopleEngine(BaseEngine):
         self,
         db_path: str = ":memory:",
         now: datetime | None = None,
-        soft_merge_threshold: float = 0.85,
         signal_reader: Any | None = None,
         family_reader: Any | None = None,
         me_reader: Any | None = None,
@@ -137,16 +135,10 @@ class PeopleEngine(BaseEngine):
         scan_macos_identity: bool = False,
         default_phone_region: str = "US",
     ) -> None:
-        if not (0.0 < soft_merge_threshold <= 1.0):
-            raise ConfigError(
-                f"soft_merge_threshold must be in (0.0, 1.0], got {soft_merge_threshold}",
-                details={"soft_merge_threshold": soft_merge_threshold},
-            )
         self._db_path = db_path
         self.default_phone_region = validate_phone_region(default_phone_region)
         self._scan_macos_identity = scan_macos_identity
         self._now = now
-        self.soft_merge_threshold = soft_merge_threshold
         self._signal_reader = signal_reader
         self._family_reader = family_reader
         self._me_reader = me_reader
@@ -442,7 +434,6 @@ class PeopleEngine(BaseEngine):
                     canonical_id_str = resolution.process_signal(
                         conn,
                         signal,
-                        self.soft_merge_threshold,
                         emitted_at,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
@@ -655,7 +646,6 @@ class PeopleEngine(BaseEngine):
                     canonical_id_str = resolution.process_signal(
                         conn,
                         signal,
-                        self.soft_merge_threshold,
                         now,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
