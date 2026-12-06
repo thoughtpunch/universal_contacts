@@ -27,6 +27,10 @@ class AmbiguousReferenceError(PeopleError):
     """Raised when a name or alias matches several live people; ``details["candidates"]``."""
 
 
+class IdentifierConflictError(PeopleError):
+    """Raised when an identifier is already held by a different live person."""
+
+
 class MergeConfirmationError(PeopleError):
     """Raised when a confirmed merge no longer matches its preview (the records changed)."""
 

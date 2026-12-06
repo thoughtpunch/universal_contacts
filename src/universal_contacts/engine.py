@@ -8,7 +8,7 @@ import logging
 import sqlite3
 import threading
 import uuid
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -20,6 +20,7 @@ from universal_contacts.classification import classify_entity_kind
 from universal_contacts.errors import (
     AmbiguousReferenceError,
     CandidateNotFoundError,
+    IdentifierConflictError,
     IdentityProjectionVersionError,
     InvalidSplitError,
     MergeError,
@@ -1148,7 +1149,9 @@ class PeopleEngine(BaseEngine):
         if person is not None:
             return person
         conn = self._conn_or_raise()
-        ids = storage.find_live_ids_by_exact_name(conn, reference)
+        # An email or phone that matched nobody is a miss, never a name to guess with.
+        identifier_shaped = "@" in reference or sum(c.isdigit() for c in reference) >= 5
+        ids = [] if identifier_shaped else storage.find_live_ids_by_exact_name(conn, reference)
         matches = self._summaries_for_ids(conn, ids)
         forgotten = storage.get_forgotten_ids(conn)
         matches = [m for m in matches if str(m.canonical_id.value) not in forgotten]
@@ -1210,6 +1213,12 @@ class PeopleEngine(BaseEngine):
             }
 
         groups: list[dict[str, Any]] = []
+
+        def all_vetoed(ids: list[str]) -> bool:
+            """True when the owner already said every pair in the group is different people."""
+            pairs = [(x, y) for n, x in enumerate(ids) for y in ids[n + 1 :]]
+            return bool(pairs) and all(storage.person_pair_blocked(conn, x, y) for x, y in pairs)
+
         for facet, finder in (
             ("email_collision", storage.find_email_collisions),
             ("phone_collision", storage.find_phone_collisions),
@@ -1265,11 +1274,22 @@ class PeopleEngine(BaseEngine):
                             ],
                         }
                     )
-        return groups
+        return [
+            group
+            for group in groups
+            if not all_vetoed([member["canonical_id"] for member in group["members"]])
+        ]
 
     def explain_match(self, candidate_id: str) -> dict[str, Any]:
         """Read a stored merge candidate's score, status, reasons and evidence."""
-        candidate = storage.get_merge_candidate(self._conn_or_raise(), candidate_id)
+        conn = self._conn_or_raise()
+        candidate = storage.get_merge_candidate(conn, candidate_id)
+        forgotten = storage.get_forgotten_ids(conn)
+        if candidate is not None and {
+            str(candidate["a_canonical_id"]),
+            str(candidate["b_canonical_id"]),
+        } & forgotten:
+            candidate = None
         if candidate is None:
             raise CandidateNotFoundError(
                 "No merge candidate matches this ID.",
@@ -1856,6 +1876,17 @@ class PeopleEngine(BaseEngine):
             observed_at=self._get_now_dt(),
         )
         norm_val = normalize(raw_ident)
+        holder = storage.open_identifier_holder(conn, identifier_type, norm_val)
+        if holder is not None and holder != person_id:
+            raise IdentifierConflictError(
+                "Another person already has this identifier. Nothing was changed.",
+                details={
+                    "step": "add_identifier",
+                    "holder_canonical_id": holder,
+                    "user_action": "If they are the same person, merge them (propose_merge, "
+                    "then merge_people). Otherwise remove it from the other person first.",
+                },
+            )
         with conn:
             storage.insert_identifier(
                 conn,
@@ -2830,6 +2861,7 @@ class PeopleEngine(BaseEngine):
             # (FIX-010: rebuild ≡ clean-corrected). Ending a REAL tenure is a different act —
             # ``record_identifier_release`` — which CLOSES the interval and keeps history.
             conn.execute("DELETE FROM identifiers WHERE seq = ?", (identifier_id,))
+            storage.refresh_fts_for_person(conn, person_id, self._fts_available)
             # Removing an identifier rebinds what the resolver would decide for signals carrying
             # it — invalidate stored replay outcomes for this canonical so the next assertion
             # re-resolves (identity-projection-replay-contract).
@@ -2896,6 +2928,8 @@ class PeopleEngine(BaseEngine):
         person_id_b: str,
         reason: str,
         source: str,
+        *,
+        precondition: Callable[[], None] | None = None,
     ) -> str:
         """Merge canonical B into canonical A. A is kept; B is soft-deleted. Returns correction_id.
 
@@ -2943,6 +2977,9 @@ class PeopleEngine(BaseEngine):
             conn.execute("BEGIN IMMEDIATE")
             if not all(storage.is_live_person(conn, cid) for cid in (person_id_a, person_id_b)):
                 raise PersonNotFoundError("Both people must be active to merge.")
+            # Checked under the write lock, so nothing can change between check and merge.
+            if precondition is not None:
+                precondition()
             if storage.get_owner_id(conn) == person_id_b:
                 raise MergeError("The owner must be the surviving person.")
             if storage.person_pair_blocked(conn, person_id_a, person_id_b):
@@ -3429,7 +3466,7 @@ class PeopleEngine(BaseEngine):
         variant-only matches ordered by how often the variant was observed. Never re-orders or
         drops a primary match, and never exceeds ``limit``.
         """
-        text = query.lower().strip()
+        text = query.strip()
         if not text:
             return results
         known = {str(summary.canonical_id.value) for summary in results}
