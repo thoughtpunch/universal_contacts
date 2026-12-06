@@ -2041,6 +2041,18 @@ def insert_merge_log_row(
     return int(cursor.lastrowid or 0), event_id
 
 
+def identifier_key_is_held(
+    conn: sqlite3.Connection, identifier_type: str, normalized_value: str
+) -> bool:
+    """Does any person currently hold this exact identifier (an open row)?"""
+    row = conn.execute(
+        "SELECT 1 FROM identifiers WHERE identifier_type = ? AND normalized_value = ? "
+        "AND valid_until IS NULL LIMIT 1",
+        (identifier_type, normalized_value),
+    ).fetchone()
+    return row is not None
+
+
 def merge_feed_since(conn: sqlite3.Connection, min_seq: int) -> list[dict[str, Any]]:
     """The downstream merge feed: typed events with ``seq > min_seq``, oldest first.
 

@@ -553,3 +553,108 @@ def test_candidate_merge_keeps_the_survivor_the_preview_named():
     assert not result.isError, result.content
     assert result.structuredContent["canonical_id"] == b
     assert storage.is_live_person(c, b) and not storage.is_live_person(c, a)
+
+
+# ── Finding 15: the snapshot covers what the merging import itself changed ───────
+
+
+def _import_merge(engine) -> tuple[str, str, str]:
+    """A contact card that links two records, and renames the survivor in the same import."""
+    keep = assert_one(engine, signal("Robin Tannery", emails=("robin@example.com",), source="ics"))
+    gone = assert_one(engine, signal("Bob Tannery", emails=("bob.t@example.org",), source="ics"))
+    card = signal(
+        "Bob Tannery",
+        emails=("robin@example.com", "bob.t@example.org"),
+        phones=("+15550100177",),
+        cards=("CARD-1",),
+        source="apple_contacts",
+    )
+    assert assert_one(engine, card) == keep
+    (event,) = merge_events(engine)
+    return keep, gone, event["event_id"]
+
+
+def _name(engine, canonical_id: str) -> str:
+    return storage.get_person(conn(engine), canonical_id)["preferred_name"]
+
+
+@pytest.mark.unit
+def test_undo_reverses_the_rename_made_by_the_import_that_merged():
+    engine = make_engine()
+    keep, gone, event_id = _import_merge(engine)
+    assert _name(engine, keep) == "Bob Tannery"  # the card's name landed on the survivor
+
+    preview = engine.preview_undo(event_id)
+    assert preview["survivor_name_after_undo"] == "Robin Tannery"
+    assert preview["import_added_identifiers_staying"] == [
+        "apple_contact_id:CARD-1",
+        "phone_e164:+15550100177",
+    ]
+    engine.undo_merge(event_id, preview["confirmation_token"], source="test")
+
+    assert _name(engine, keep) == "Robin Tannery"
+    assert _name(engine, gone) == "Bob Tannery"
+    assert [p.preferred_name for p in engine.search("Robin Tannery")] == ["Robin Tannery"]
+    assert {p.preferred_name for p in engine.search("Tannery")} == {"Robin Tannery", "Bob Tannery"}
+
+
+@pytest.mark.unit
+def test_undo_keeps_a_survivor_name_chosen_after_the_merge():
+    engine = make_engine()
+    keep, gone, event_id = _import_merge(engine)
+    engine.set_preferred_name(keep, "Robin T. (work)")
+
+    preview = engine.preview_undo(event_id)
+    assert preview["survivor_name_after_undo"] == "Robin T. (work)"
+    engine.undo_merge(event_id, preview["confirmation_token"], source="test")
+
+    assert _name(engine, keep) == "Robin T. (work)"
+    assert _name(engine, gone) == "Bob Tannery"
+
+
+@pytest.mark.unit
+def test_undo_keeps_the_import_name_the_owner_then_confirmed():
+    engine = make_engine()
+    keep, _gone, event_id = _import_merge(engine)
+    # The owner asserts the very same name: it is theirs now, not the import's.
+    engine.correct_person(keep, "preferred_name", "Bob Tannery", "that is his name", "test")
+
+    preview = engine.preview_undo(event_id)
+    assert preview["survivor_name_after_undo"] == "Bob Tannery"
+    engine.undo_merge(event_id, preview["confirmation_token"], source="test")
+    assert _name(engine, keep) == "Bob Tannery"
+
+
+@pytest.mark.unit
+def test_owner_merge_records_no_import_effects():
+    engine = make_engine()
+    keep = add(engine, "Calla Wren", ["calla@example.com"])
+    gone = add(engine, "Calla Wrenn", ["wrenn@example.org"])
+    event_id = merge(engine, keep, gone)["merge_event_id"]
+    preview = engine.preview_undo(event_id)
+    assert preview["survivor_name_after_undo"] == "Calla Wren"
+    assert preview["import_added_identifiers_staying"] == []
+
+
+@pytest.mark.unit
+def test_undo_checks_each_moved_identifier_still_says_what_the_snapshot_says():
+    engine = make_engine()
+    keep = add(engine, "Calla Wren", ["calla@example.com"])
+    gone = add(engine, "Calla Wrenn", ["wrenn@example.org"], ["+15550100188"])
+    event_id = merge(engine, keep, gone)["merge_event_id"]
+    c = conn(engine)
+
+    # Re-keying (a normalization fix of the same value) is not a different identifier.
+    with c:
+        c.execute(
+            "UPDATE identifiers SET normalized_value = '15550100188' WHERE value = '+15550100188'"
+        )
+    preview = engine.preview_undo(event_id)
+    assert preview["blocked"] is None and preview["identifiers_rekeyed"] == 1
+
+    # A row that now holds another value is not what the merge moved: no exact undo.
+    with c:
+        c.execute("UPDATE identifiers SET value = '+15550100199' WHERE value = '+15550100188'")
+    blocked = engine.preview_undo(event_id)
+    assert [conflict["code"] for conflict in blocked["conflicts"]] == ["identifier_changed"]
+    assert blocked["confirmation_token"] is None

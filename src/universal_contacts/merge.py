@@ -105,6 +105,26 @@ class SnapshotSurvivor(_SnapshotModel):
     updated_at: str
 
 
+class SnapshotImportIdentifier(_SnapshotModel):
+    identifier_type: str
+    normalized_value: str
+
+
+class SnapshotImportEffects(_SnapshotModel):
+    """What the import that triggered an automatic merge changes besides the merge itself.
+
+    The merge is one step of that import; the same signal then attaches its own identifiers
+    to the survivor and may promote its display name there. Neither came from the absorbed
+    person, so the merge's own before/after does not cover them. They are recorded here so an
+    undo can put the survivor's name back and tell the owner which identifiers stay.
+    """
+
+    #: The display name the signal carried: the only name this import can promote.
+    display_name: str | None
+    #: Identifiers the signal carried that neither merged record held: the import adds them.
+    added_identifiers: list[SnapshotImportIdentifier]
+
+
 class MergeSnapshot(_SnapshotModel):
     """Everything a merge changed, captured before it changed — enough to reverse it exactly."""
 
@@ -121,6 +141,8 @@ class MergeSnapshot(_SnapshotModel):
     absorbed_owner_fact_ids: list[str]
     affected_candidates: list[SnapshotCandidateTransition]
     survivor_pre_merge: SnapshotSurvivor
+    #: Set on a merge an import triggered; ``None`` on an owner merge and on older events.
+    import_effects: SnapshotImportEffects | None = None
 
 
 @dataclass(frozen=True)
@@ -185,6 +207,7 @@ def execute_merge(
     require_live: bool = True,
     pair_candidate_status: str | None = None,
     fts_available: bool = True,
+    import_effects: SnapshotImportEffects | None = None,
 ) -> MergeEvent:
     """Merge ``absorbed_id`` into ``survivor_id``: the one primitive every merge path uses.
 
@@ -298,6 +321,7 @@ def execute_merge(
             for other, veto_reason in carried_vetoes
         ],
         inherited_vetoes=inherited_vetoes,
+        import_effects=import_effects,
         absorbed_owner_fact_ids=owner_fact_ids,
         affected_candidates=[
             SnapshotCandidateTransition(
@@ -439,6 +463,18 @@ def merge_persons(
     ordered = [str(row[0]) for row in rows]
     winner_id = owner_id if owner_id in ordered else ordered[0]
     losers = [cid for cid in ordered if cid != winner_id]
+    # What this import does to the survivor after the merge, recorded on each merge event.
+    name = signal.display_name.value.strip().strip("'\"") if signal.display_name else None
+    import_effects = SnapshotImportEffects(
+        display_name=name or None,
+        added_identifiers=[
+            SnapshotImportIdentifier(
+                identifier_type=ident.identifier_type.value, normalized_value=norm_val
+            )
+            for ident, norm_val in normalized_pairs
+            if not storage.identifier_key_is_held(conn, ident.identifier_type.value, norm_val)
+        ],
+    )
 
     vetoed = 0
     for loser_id in losers:
@@ -456,6 +492,7 @@ def merge_persons(
             confidence=confidence,
             require_live=False,
             fts_available=fts_available,
+            import_effects=import_effects,
         )
     if vetoed:
         logger.info("auto_merge_skipped_veto", extra={"count": vetoed, "source": signal.source})

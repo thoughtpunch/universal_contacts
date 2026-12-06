@@ -55,6 +55,9 @@ class _Plan:
     vetoes_to_remove: list[str]
     #: ``(candidate_id, status to restore)`` for review questions the merge closed or relabelled.
     reopening: list[tuple[str, str]]
+    #: The survivor's name once the undo is done (the pre-merge name when the import that
+    #: merged them renamed the survivor and nothing changed the name since).
+    survivor_name: str
 
 
 @dataclass(frozen=True)
@@ -152,6 +155,18 @@ def _identifier_conflicts(
                     "belongs to a different person.",
                     _SPLIT_ACTION,
                     current_holder=row["canonical_id"],
+                    **label,
+                )
+            )
+        elif (row["identifier_type"], row["value"]) != (ident.identifier_type, ident.value):
+            # Same row, different content: this is not the identifier the merge moved. (A
+            # changed normalized key with the same value is a re-keying and is fine.)
+            conflicts.append(
+                _conflict(
+                    "identifier_changed",
+                    f"A {ident.identifier_type} that came from the merged-away record holds "
+                    "a different value now.",
+                    _SPLIT_ACTION,
                     **label,
                 )
             )
@@ -309,7 +324,42 @@ def _evaluate(
         for transition in snapshot.affected_candidates
         if _reopens(conn, transition, snapshot, vetoes_to_remove)
     ]
-    return _Evaluation(event, [], _Plan(snapshot, survivor, vetoes_to_remove, reopening))
+    return _Evaluation(
+        event,
+        [],
+        _Plan(
+            snapshot,
+            survivor,
+            vetoes_to_remove,
+            reopening,
+            _survivor_name_after_undo(conn, snapshot, survivor),
+        ),
+    )
+
+
+def _survivor_name_after_undo(
+    conn: sqlite3.Connection, snapshot: MergeSnapshot, survivor: dict[str, Any]
+) -> str:
+    """The survivor's pre-merge name if the merging import renamed it, else its current name.
+
+    The import that triggered the merge can promote its own display name onto the survivor
+    after the snapshot was taken. That rename is part of the merge being undone, so it is
+    reversed, but only while it is still attributable: the survivor carries exactly the
+    import's name, and the owner has not asserted that name themselves. Any other name was
+    chosen later and is left alone.
+    """
+    current = str(survivor["preferred_name"])
+    effects = snapshot.import_effects
+    before = snapshot.survivor_pre_merge.preferred_name
+    if (
+        effects is None
+        or current == before
+        or current != effects.display_name
+        or storage.owner_asserted_preferred_name(conn, snapshot.survivor_pre_merge.canonical_id)
+        == current
+    ):
+        return current
+    return before
 
 
 def _row_state(row: dict[str, Any]) -> list[Any]:
@@ -368,9 +418,7 @@ def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, An
     absorbed_id = str(event["merged_from_canonical_id"])
     names = storage.person_names(conn, [survivor_id, absorbed_id])
     survivor_view = {"canonical_id": survivor_id, "preferred_name": names.get(survivor_id)}
-    merge_view = {
-        key: event[key] for key in ("merge_type", "source", "reason", "merged_at")
-    }
+    merge_view = {key: event[key] for key in ("merge_type", "source", "reason", "merged_at")}
     if plan is None:
         return {
             "blocked": " ".join(conflict["message"] for conflict in evaluation.conflicts),
@@ -381,6 +429,9 @@ def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, An
             "restore_person": None,
             "identifiers_returning": [],
             "survivor_identifiers_remaining": [],
+            "survivor_name_after_undo": survivor_view["preferred_name"],
+            "import_added_identifiers_staying": [],
+            "identifiers_rekeyed": 0,
             "candidates_reopening": [],
             "veto_will_be_recorded": False,
             "summary": "This merge cannot be undone as recorded. Nothing would change.",
@@ -393,11 +444,29 @@ def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, An
         for ident in snapshot.moved_identifiers
         if ident.valid_until is None
     )
+    survivor_rows = storage.identifier_rows_for_person(conn, survivor_id)
     remaining = sorted(
         _label(row["identifier_type"], row["value"])
-        for row in storage.identifier_rows_for_person(conn, survivor_id)
+        for row in survivor_rows
         if row["seq"] not in moved_seqs and row["valid_until"] is None
     )
+    effects = snapshot.import_effects
+    import_keys = {
+        (added.identifier_type, added.normalized_value)
+        for added in (effects.added_identifiers if effects else [])
+    }
+    import_added = sorted(
+        _label(row["identifier_type"], row["value"])
+        for row in survivor_rows
+        if row["seq"] not in moved_seqs
+        and (row["identifier_type"], row["normalized_value"]) in import_keys
+    )
+    snapshot_keys = {ident.seq: ident.normalized_value for ident in snapshot.moved_identifiers}
+    rekeyed = sum(
+        row["seq"] in moved_seqs and row["normalized_value"] != snapshot_keys[row["seq"]]
+        for row in survivor_rows
+    )
+    renamed = plan.survivor_name != survivor_view["preferred_name"]
     return {
         "blocked": None,
         "conflicts": [],
@@ -413,6 +482,10 @@ def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, An
         "identifiers_returning": returning,
         "identifier_rows_returning": len(snapshot.moved_identifiers),
         "survivor_identifiers_remaining": remaining,
+        "survivor_name_after_undo": plan.survivor_name,
+        #: Identifiers the import that merged them brought itself: they stay with the survivor.
+        "import_added_identifiers_staying": import_added,
+        "identifiers_rekeyed": rekeyed,
         "candidates_reopening": [
             candidate_id for candidate_id, status in plan.reopening if status in _OPEN_STATUSES
         ],
@@ -421,6 +494,17 @@ def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, An
             f"Undo the merge of {person.preferred_name!r} into {survivor_view['preferred_name']!r}: "
             f"{len(returning)} identifier(s) return to {person.preferred_name!r}, the two become "
             "separate people again and are marked as different people."
+            + (
+                f" {survivor_view['preferred_name']!r} is named {plan.survivor_name!r} again."
+                if renamed
+                else ""
+            )
+            + (
+                f" {len(import_added)} identifier(s) the import added stay with "
+                f"{plan.survivor_name!r}."
+                if import_added
+                else ""
+            )
         ),
     }
 
@@ -523,6 +607,8 @@ def undo_merge(
     for candidate_id, status in plan.reopening:
         storage.reopen_candidate(conn, candidate_id, status)
     storage.return_directory_cards(conn, survivor_id, absorbed_id)
+    if plan.survivor_name != plan.survivor["preferred_name"]:
+        storage.update_preferred_name(conn, survivor_id, plan.survivor_name)
     storage.touch_person(conn, survivor_id, now)
     storage.refresh_fts_for_person(conn, survivor_id, fts_available)
     storage.refresh_fts_for_person(conn, absorbed_id, fts_available)
@@ -583,7 +669,11 @@ def list_merges(
     events = storage.list_merge_events(conn, canonical_id, limit)
     names = storage.person_names(
         conn,
-        [str(e[key]) for e in events for key in ("merged_into_canonical_id", "merged_from_canonical_id")],
+        [
+            str(e[key])
+            for e in events
+            for key in ("merged_into_canonical_id", "merged_from_canonical_id")
+        ],
     )
     rebuild_seq = storage.latest_rebuild_seq(conn)
     merges: list[dict[str, Any]] = []
