@@ -790,11 +790,15 @@ def _name_pair_lines(
     return line, title_line, squashed or "mailbox" in origins
 
 
+def _observation_key(observation: NameObservation) -> tuple[str, str, str]:
+    return (observation.value, observation.source, observation.derived_from)
+
+
 def _parsed_names(record: PersonEvidence) -> list[tuple[NameObservation, ParsedName]]:
     pairs = [(obs, parse_name(obs.value)) for obs in record.names]
     return sorted(
         ((obs, p) for obs, p in pairs if p is not None),
-        key=lambda item: (item[0].value, item[0].source, item[0].derived_from),
+        key=lambda item: _observation_key(item[0]),
     )
 
 
@@ -806,21 +810,27 @@ def _name_lines(
     context_people: int | None,
     origin_weights: Mapping[str, float],
 ) -> tuple[list[EvidenceLine], bool]:
-    """Best single comparison across every name the two records carry."""
+    """Best single comparison across every name the two records carry.
+
+    The choice is a total order over the UNORDERED pair of observations, so swapping the two
+    records returns the same lines and the same flags: heaviest total first, then the
+    heavier name line, then the level, then an independently observed name over a derived
+    one, then the two observations themselves.
+    """
     names_a, names_b = _parsed_names(a), _parsed_names(b)
     if not names_a or not names_b:
         return [_neutral("name", "unavailable", "no human name on both sides")], False
-    options: list[tuple[tuple[float, float, str], list[EvidenceLine], bool]] = []
+    options: list[tuple[tuple[Any, ...], list[EvidenceLine], bool]] = []
     for name_a in names_a:
         for name_b in names_b:
             line, title_line, derived = _name_pair_lines(
                 name_a, name_b, tables, model, context_people, origin_weights
             )
             total = line.weight + (title_line.weight if title_line else 0.0)
-            # Ties break on the level name, so the choice never depends on argument order.
+            observations = sorted((_observation_key(name_a[0]), _observation_key(name_b[0])))
             options.append(
                 (
-                    (total, line.weight, line.level),
+                    (total, line.weight, line.level, not derived, observations),
                     [line, *([title_line] if title_line else [])],
                     derived,
                 )

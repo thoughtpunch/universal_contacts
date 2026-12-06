@@ -165,10 +165,29 @@ def test_scoring_is_deterministic_and_symmetric() -> None:
             score_pair(b, a, table),
         )
         assert forward == again
-        assert forward.posterior == backward.posterior
-        assert levels(forward) == levels(backward)
-        assert forward.flags == backward.flags
+        # The whole result — posterior, every line's level, weight and wording, the flags.
+        assert forward == backward
         assert 0.0 < forward.posterior < 1.0
+
+
+def test_tied_name_comparisons_explain_themselves_the_same_way_in_both_directions() -> None:
+    """Two name pairs tie on weight and level; one involves a mailbox-derived name.
+
+    Which of the tied pairs is reported must not depend on argument order, or the
+    ``mailbox_derived_name`` flag flips when the two records are swapped.
+    """
+    one = person(
+        NameObservation("Alice Vantrask", "email_local_part", "mailbox"),
+        NameObservation("Zereli Quillmere", "contacts"),
+    )
+    other = person("Vantrask, Alice", "Quillmere, Zereli")
+    table = FrequencyTables()
+    forward, backward = score_pair(one, other, table), score_pair(other, one, table)
+    assert forward == backward
+    # The tie goes to the independently observed name, whichever side it is on.
+    assert "mailbox_derived_name" not in forward.flags
+    shuffled = dataclasses.replace(one, names=tuple(reversed(one.names)))
+    assert score_pair(shuffled, other, table) == forward
 
 
 def test_adding_agreement_never_lowers_and_disagreement_never_raises() -> None:
