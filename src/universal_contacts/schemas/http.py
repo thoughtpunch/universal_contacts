@@ -63,6 +63,18 @@ def _retry_delay(response: httpx.Response, attempt: int) -> float:
     return float(_RETRY_BACKOFF_BASE ** (attempt + 1))
 
 
+def safe_error_fields(exc: BaseException) -> dict[str, Any]:
+    """Log-safe description of a failed request: the error class and, if any, the status.
+
+    An exception's text is never logged. ``httpx`` puts the request URL in it, and a lookup
+    URL carries the phone number or address being looked up.
+    """
+    fields: dict[str, Any] = {"error_type": type(exc).__name__}
+    if isinstance(exc, httpx.HTTPStatusError):
+        fields["status"] = exc.response.status_code
+    return fields
+
+
 class RetryingHTTPClient:
     """Base class for all Universal Contacts outbound HTTP clients.
 
@@ -123,6 +135,8 @@ class RetryingHTTPClient:
         record"). Exhausting retries raises ``ProviderError``.
         """
         url = self._base_url + path
+        # Logs and errors name the host only: the path and query can carry a contact's value.
+        host = httpx.URL(url).host
         headers = self._build_headers()
         extra_headers = kwargs.pop("headers", {})
         headers.update(extra_headers)
@@ -144,7 +158,8 @@ class RetryingHTTPClient:
                 last_exc = exc
                 logger.warning(
                     "http request error",
-                    extra={"method": method, "url": url, "error": str(exc)},
+                    extra={"method": method, "host": host, "attempt": attempt + 1}
+                    | safe_error_fields(exc),
                 )
                 if attempt < self._max_retries:
                     time.sleep(_RETRY_BACKOFF_BASE ** (attempt + 1))
@@ -158,7 +173,7 @@ class RetryingHTTPClient:
                 response.status_code,
                 extra={
                     "http.method": method,
-                    "http.url": url,
+                    "http.host": host,
                     "http.status": response.status_code,
                 },
             )
@@ -171,7 +186,7 @@ class RetryingHTTPClient:
                     "retry",
                     extra={
                         "method": method,
-                        "url": url,
+                        "host": host,
                         "attempt": attempt + 1,
                         "status": response.status_code,
                         "backoff_seconds": delay,
@@ -182,8 +197,15 @@ class RetryingHTTPClient:
 
             return response
 
+        details: dict[str, Any] = {
+            "step": "http_request",
+            "method": method,
+            "host": host,
+            "retries": self._max_retries,
+            "user_action": "Check the network connection and the provider's status, then retry.",
+        }
         if last_exc is not None:
-            msg = f"HTTP {method} {url} failed after {self._max_retries} retries"
-            raise ProviderError(msg) from last_exc
-        msg = f"HTTP {method} {url} returned {last_status} after {self._max_retries} retries"
-        raise ProviderError(msg)
+            msg = f"HTTP {method} to {host} failed after {self._max_retries} retries"
+            raise ProviderError(msg, details=details | safe_error_fields(last_exc)) from last_exc
+        msg = f"HTTP {method} to {host} returned {last_status} after {self._max_retries} retries"
+        raise ProviderError(msg, details=details | {"status": last_status})

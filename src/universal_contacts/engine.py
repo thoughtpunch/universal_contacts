@@ -875,8 +875,11 @@ class PeopleEngine(BaseEngine):
                 )
             except Exception as exc:
                 logger.debug(
-                    "skipped malformed owner projection seed identifier",
-                    extra={"row": dict(row), "error": str(exc)},
+                    "owner_seed_identifier_skipped",
+                    extra={
+                        "identifier_type": str(row["identifier_type"]),
+                        "error_type": type(exc).__name__,
+                    },
                 )
         if not identifiers:
             return
@@ -3539,7 +3542,10 @@ class PeopleEngine(BaseEngine):
             return self._summaries_for_ids(conn, [row[0] for row in rows])
         except sqlite3.OperationalError as exc:
             # Still a degradation worth seeing (RZI-007) — carry WHY, never a bare event name.
-            logger.warning("FTS5 search failed, falling back to LIKE", extra={"error": str(exc)})
+            logger.warning(
+                "FTS5 search failed, falling back to LIKE",
+                extra={"error_type": type(exc).__name__},
+            )
             return self._search_like(conn, query, limit)
 
     def _search_like(self, conn: sqlite3.Connection, query: str, limit: int) -> list[PersonSummary]:
@@ -3622,8 +3628,11 @@ class PeopleEngine(BaseEngine):
                 )
             except Exception as exc:
                 logger.debug(
-                    "skipped malformed identifier row",
-                    extra={"row": dict(row), "error": str(exc)},
+                    "identifier_row_skipped",
+                    extra={
+                        "identifier_type": str(row["identifier_type"]),
+                        "error_type": type(exc).__name__,
+                    },
                 )
         return result
 

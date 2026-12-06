@@ -18,6 +18,7 @@ from universal_contacts.providers.phone_enrichment._common import is_us_number, 
 from universal_contacts.providers.phone_enrichment._http import PhoneEnrichmentHTTPClient
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.errors import ProviderError
+from universal_contacts.schemas.http import safe_error_fields
 from universal_contacts.schemas.providers import ProviderAccessTier, ProviderManifest, ProviderType
 from universal_contacts.schemas.secrets import SecretStore
 
@@ -50,7 +51,7 @@ class ReversePhoneLookupProvider:
         self, number: str, context_messages: list[str], now: datetime
     ) -> EnrichmentResult | None:
         if not is_us_number(number):
-            logger.debug("reverse lookup skipped for non-US number", extra={"number": number})
+            logger.debug("reverse lookup skipped for non-US number")
             return None
         parsed = self._fetch(number)
         if parsed is None:
@@ -99,7 +100,7 @@ class ReversePhoneLookupProvider:
         try:
             data = self._http.get_json(url, params={"api_key": key, "phone": number})
         except (httpx.HTTPError, ProviderError) as exc:
-            logger.warning("whitepages lookup failed", extra={"error": str(exc)})
+            logger.warning("whitepages lookup failed", extra=safe_error_fields(exc))
             return None
         results = data.get("belongs_to") or []
         owner = results[0] if results else {}
@@ -122,7 +123,7 @@ class ReversePhoneLookupProvider:
                 url, params={"phone": number, "format": "json"}, auth=(key, secret)
             )
         except (httpx.HTTPError, ProviderError) as exc:
-            logger.warning("nextcaller lookup failed", extra={"error": str(exc)})
+            logger.warning("nextcaller lookup failed", extra=safe_error_fields(exc))
             return None
         records = data.get("records") or []
         rec = records[0] if records else {}
