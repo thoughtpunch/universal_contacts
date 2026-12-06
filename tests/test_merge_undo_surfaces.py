@@ -45,6 +45,7 @@ def test_engine_lists_merges_and_person_provenance():
         "absorbed": {"canonical_id": b, "preferred_name": "Tovias Brindle"},
         "identifiers_moved_count": 2,
         "undone_by_event_id": None,
+        "superseded_by_rebuild": False,
         "can_undo": True,
     }
     assert lineage[1]["can_undo"] is False  # blocked behind the later merge

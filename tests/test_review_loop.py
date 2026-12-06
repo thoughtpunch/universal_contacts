@@ -9,7 +9,7 @@ import pytest
 from click.testing import CliRunner
 from merge_undo_support import NOW, add, conn, live, make_engine
 
-from universal_contacts import review, storage
+from universal_contacts import storage
 from universal_contacts.cli import _fail, _prog, cli
 from universal_contacts.errors import (
     CandidateNotFoundError,
@@ -243,7 +243,7 @@ def test_review_reports_a_refused_merge_and_carries_on(store, monkeypatch):
         # Another process changed a record between the question and the answer.
         raise MergeConfirmationError(
             "This candidate changed since the preview. Nothing was merged.",
-            details={"user_action": review._PREVIEW_AGAIN},
+            details={"user_action": "Call explain_match again."},
         )
 
     monkeypatch.setattr("universal_contacts.review.accept_candidate", changed_meanwhile)
@@ -469,7 +469,8 @@ def test_rebuild_previews_and_confirms(store):
     db, _ids = store
     dry = _cli(db, "rebuild", "--dry-run")
     assert dry.output.strip() == (
-        "Dry run. This will delete 4 persons and 5 identifiers and ALL merge history."
+        "Dry run. This will delete 4 persons and 5 identifiers. "
+        "Merge history, vetoes and corrections are kept."
     )
     assert json.loads(_cli(db, "rebuild", "--dry-run", "--json").output) == {
         "dry_run": True,

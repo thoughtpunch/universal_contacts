@@ -588,6 +588,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (a_canonical_id, b_canonical_id)
         )"""
     )
+    _migrate_veto_pair_origin(conn)
 
     # Migration: entity-kind facet (pre-launch-daily-report-trust). 'person' | 'organization'
     # | 'service'; org/service entities are excluded by default from person-relationship
@@ -669,6 +670,36 @@ def _migrate_merge_log_provenance(conn: sqlite3.Connection) -> None:
     conn.execute(
         "CREATE INDEX IF NOT EXISTS idx_merge_log_from ON merge_log(merged_from_canonical_id)"
     )
+
+
+#: ``veto_pairs.origin`` for a veto that stands on a person only because a merge carried it
+#: over from someone they absorbed. ``NULL`` is a veto asserted directly on the pair.
+VETO_ORIGIN_MERGE = "merge"
+
+
+def _migrate_veto_pair_origin(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent: record who put each canonical veto there (``origin``, nullable).
+
+    An undo may take back only a veto its merge carried over, never one the owner asserted.
+    Rows written before this column are marked as carried when they still read exactly as a
+    standing merge's snapshot wrote them (the only evidence older stores kept); every other
+    existing row stays ``NULL`` — asserted — and is never removed by an undo.
+    """
+    if "origin" in {row[1] for row in conn.execute('PRAGMA table_info("veto_pairs")')}:
+        return
+    BaseDB.add_column_if_missing(conn, "veto_pairs", "origin", "TEXT")
+    rows = conn.execute(
+        "SELECT m.merged_into_canonical_id, m.pre_merge_snapshot_json FROM merge_log m "
+        f"WHERE m.pre_merge_snapshot_json IS NOT NULL AND {ACTIVE_MERGE_SQL.format(m='m')}"
+    ).fetchall()
+    for survivor_id, snapshot_json in rows:
+        for veto in json.loads(snapshot_json)["carried_vetoes"]:
+            min_id, max_id = sorted((str(survivor_id), str(veto["other_canonical_id"])))
+            conn.execute(
+                "UPDATE veto_pairs SET origin = ? WHERE a_canonical_id = ? "
+                "AND b_canonical_id = ? AND reason = ? AND vetoed_at = ?",
+                (VETO_ORIGIN_MERGE, min_id, max_id, veto["reason"], veto["vetoed_at"]),
+            )
 
 
 def _create_source_provenance_views(conn: sqlite3.Connection) -> None:
@@ -884,6 +915,15 @@ def get_owner_id(conn: sqlite3.Connection) -> str | None:
     """
     row = conn.execute("SELECT id FROM persons WHERE is_owner = 1 LIMIT 1").fetchone()
     return row[0] if row else None
+
+
+def get_owner_confirmation(conn: sqlite3.Connection) -> tuple[str, str | None] | None:
+    """``(canonical_id, confirmed_at)`` of the user-confirmed owner, or ``None``."""
+    row = conn.execute(
+        "SELECT id, owner_confirmed_at FROM persons "
+        "WHERE is_owner = 1 AND owner_source = 'user_confirmed' LIMIT 1"
+    ).fetchone()
+    return (str(row[0]), row[1]) if row is not None else None
 
 
 def get_owner_source(conn: sqlite3.Connection) -> str | None:
@@ -1119,7 +1159,10 @@ def list_identity_candidate_findings(
     )
     if where:
         sql += " WHERE " + " AND ".join(where)
-    sql += " ORDER BY icf.emitted_at ASC, icf.id ASC"
+    # Append order: within one ``emitted_at`` (a batch shares its clock) the insertion order
+    # decides, as it did live. Ordering by the content-hash ID instead would replay a signal
+    # that links two records before the signals that created them.
+    sql += " ORDER BY icf.emitted_at ASC, icf.rowid ASC"
     rows = conn.execute(sql, params).fetchall()
     return [
         {
@@ -1287,6 +1330,7 @@ def repoint_identity_projections(
     conn: sqlite3.Connection,
     from_canonical_id: str,
     to_canonical_id: str,
+    now: str,
 ) -> None:
     """Repoint stored projections when a merge collapses ``from`` into ``to``.
 
@@ -1294,7 +1338,7 @@ def repoint_identity_projections(
     absorbed person returns the winner — exactly what re-running the resolver would return,
     without running it. Uses idx_identity_projection_canonical (bounded, indexed).
     """
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = now
     conn.execute(
         "UPDATE identity_projection_state SET canonical_id = ?, updated_at = ? "
         "WHERE canonical_id = ?",
@@ -1351,17 +1395,31 @@ def identity_projection_replay_stats(conn: sqlite3.Connection) -> dict[str, Any]
     }
 
 
-def reset_identity_projection(conn: sqlite3.Connection, *, fts_available: bool) -> None:
-    """Clear rebuildable identity projections while retaining the candidate log.
+def reset_identity_projection(
+    conn: sqlite3.Connection, *, now: str, fts_available: bool
+) -> None:
+    """Clear rebuildable identity projections while retaining every ledger.
 
-    ``merge_log`` is provenance: only merge events the replay re-derives are removed. Owner
-    merges, owner-accepted candidates, splits, undo events and any merge an undo refers to
-    (with their snapshots) are kept.
+    ``merge_log`` is provenance and is never deleted from: every merge, split and undo event
+    stays, with its snapshot, as do the vetoes and corrections. One ``rebuild`` marker event
+    is appended instead. Events before the marker name people as they were before the rebuild
+    (a replay mints new records), so they are history: listed, never undoable, and reported
+    as ``superseded_by_rebuild``. Merges a replay re-derives are appended after the marker.
     """
     conn.execute("DELETE FROM identity_projection_state")
     conn.execute("DELETE FROM identifiers")
     conn.execute("DELETE FROM name_variants")
-    conn.execute(DELETE_DERIVED_MERGE_EVENTS_SQL)
+    insert_merge_log_row(
+        conn,
+        REBUILD_MARKER_ID,
+        REBUILD_MARKER_ID,
+        "identity projection rebuilt; earlier events name the records as they were before",
+        now,
+        "rebuild",
+        None,
+        None,
+        source="rebuild",
+    )
     conn.execute("DELETE FROM soft_match_log")
     conn.execute("DELETE FROM merge_candidates")
     conn.execute("DELETE FROM persons")
@@ -1915,27 +1973,26 @@ def lookup_email_any_type(
 # ── Merge log ─────────────────────────────────────────────────────────────────
 
 
-#: Merge events a projection replay re-derives from the candidate log. Everything else in
-#: ``merge_log`` is owner-authored provenance and survives ``reset_identity_projection``:
-#: owner merges, candidates a person accepted, splits, undo events, and any merge an undo
-#: event points at (its snapshot is what the undo restored from).
-DELETE_DERIVED_MERGE_EVENTS_SQL = """
-    DELETE FROM merge_log
-    WHERE COALESCE(merge_type, '') NOT IN ('owner_correction', 'split', 'undo')
-      AND (
-            source = 'auto' OR source LIKE 'import:%'
-            OR (source IS NULL AND (
-                    COALESCE(merge_type, '') IN ('hard', 'name_only', 'owner_fold')
-                    OR merged_from_canonical_id = 'incoming'))
-          )
-      AND seq NOT IN (SELECT undoes_seq FROM merge_log WHERE undoes_seq IS NOT NULL)
-"""
+#: ``merged_from`` / ``merged_into`` of a ``rebuild`` marker event: it names no person.
+REBUILD_MARKER_ID = "*"
 
 #: A forward merge that still stands: not a split, not an undo row, and not undone.
 ACTIVE_MERGE_SQL = (
-    "COALESCE({m}.merge_type, '') NOT IN ('split', 'undo') "
+    "COALESCE({m}.merge_type, '') NOT IN ('split', 'undo', 'rebuild') "
     "AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = {m}.seq)"
 )
+
+
+def latest_rebuild_seq(conn: sqlite3.Connection) -> int:
+    """``seq`` of the newest ``rebuild`` marker (0 when the store was never rebuilt).
+
+    A merge event with a smaller ``seq`` was recorded against records a rebuild has since
+    re-created under new canonical IDs.
+    """
+    row = conn.execute(
+        "SELECT COALESCE(MAX(seq), 0) FROM merge_log WHERE merge_type = 'rebuild'"
+    ).fetchone()
+    return int(row[0])
 
 
 def insert_merge_log_row(
@@ -1953,8 +2010,11 @@ def insert_merge_log_row(
     pre_merge_snapshot_json: str | None = None,
     undoes_seq: int | None = None,
 ) -> tuple[int, str]:
-    """Append one merge / split / undo event. Returns ``(seq, event_id)``."""
-    stamp = _PEOPLE_DB.now_stamp()
+    """Append one merge / split / undo event. Returns ``(seq, event_id)``.
+
+    The audit columns carry the operation's own (injected) time, ``merged_at``.
+    """
+    stamp = merged_at
     event_id = str(uuid.uuid4())
     cursor = conn.execute(
         """INSERT INTO merge_log
@@ -1982,6 +2042,65 @@ def insert_merge_log_row(
         ),
     )
     return int(cursor.lastrowid or 0), event_id
+
+
+def identifier_key_is_held(
+    conn: sqlite3.Connection, identifier_type: str, normalized_value: str
+) -> bool:
+    """Does any person currently hold this exact identifier (an open row)?"""
+    row = conn.execute(
+        "SELECT 1 FROM identifiers WHERE identifier_type = ? AND normalized_value = ? "
+        "AND valid_until IS NULL LIMIT 1",
+        (identifier_type, normalized_value),
+    ).fetchone()
+    return row is not None
+
+
+def merge_feed_since(conn: sqlite3.Connection, min_seq: int) -> list[dict[str, Any]]:
+    """The downstream merge feed: typed events with ``seq > min_seq``, oldest first.
+
+    ``merge``   ``{seq, event, merged_from, merged_into}`` — a merge that still stands.
+    ``undo``    ``{seq, event, undoes_seq, restored, survivor}`` — the merge ``undoes_seq`` was
+                reversed. Emitted only to a consumer that already read that merge
+                (``undoes_seq <= min_seq``); one that has not is never shown the undone merge,
+                so both end in the same state.
+    ``rebuild`` ``{seq, event}`` — the store was rebuilt and every canonical ID re-minted.
+                Events before the newest rebuild are not emitted; the consumer discards what
+                it derived from the feed and continues with the events that follow.
+    """
+    rebuild_seq = latest_rebuild_seq(conn)
+    events: list[dict[str, Any]] = []
+    if rebuild_seq > min_seq:
+        events.append({"seq": rebuild_seq, "event": "rebuild"})
+    rows = conn.execute(
+        "SELECT m.seq, m.merge_type, m.merged_from_canonical_id, m.merged_into_canonical_id, "
+        "m.undoes_seq FROM merge_log m WHERE m.seq > ? AND ("
+        f"({ACTIVE_MERGE_SQL.format(m='m')}) "
+        "OR (m.merge_type = 'undo' AND m.undoes_seq <= ?)) ORDER BY m.seq ASC",
+        (max(min_seq, rebuild_seq), min_seq),
+    ).fetchall()
+    for seq, merge_type, merged_from, merged_into, undoes_seq in rows:
+        if merge_type == "undo":
+            # An undo row runs survivor -> restored person.
+            events.append(
+                {
+                    "seq": int(seq),
+                    "event": "undo",
+                    "undoes_seq": int(undoes_seq),
+                    "restored": str(merged_into),
+                    "survivor": str(merged_from),
+                }
+            )
+        else:
+            events.append(
+                {
+                    "seq": int(seq),
+                    "event": "merge",
+                    "merged_from": str(merged_from),
+                    "merged_into": str(merged_into),
+                }
+            )
+    return events
 
 
 _MERGE_EVENT_COLUMNS = (
@@ -2035,7 +2154,7 @@ def list_merge_events(
     if canonical_id is None:
         rows = conn.execute(
             f"SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m "
-            "WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo') "
+            "WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild') "
             "ORDER BY m.seq DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -2050,7 +2169,7 @@ def list_merge_events(
                 WHERE {ACTIVE_MERGE_SQL.format(m="m")}
             )
             SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m
-            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild')
               AND (m.merged_into_canonical_id IN lineage
                    OR m.merged_from_canonical_id IN lineage)
             ORDER BY m.seq DESC LIMIT ?""",
@@ -2170,7 +2289,7 @@ def insert_veto_pair(
     vetoed_at: str,
     reason: str = "rejected",
 ) -> None:
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = vetoed_at  # the operation's injected time, never the wall clock
     conn.execute(
         """INSERT OR IGNORE INTO merge_veto
            (a_source_item_id, b_source_item_id, vetoed_at, reason, created_at, updated_at)
@@ -2224,15 +2343,18 @@ def open_identifier_holder(
     return str(row[0]) if row else None
 
 
-def carry_name_variants(conn: sqlite3.Connection, winner: str, loser: str) -> list[tuple[str, int]]:
+def carry_name_variants(
+    conn: sqlite3.Connection, winner: str, loser: str, now: str
+) -> list[tuple[str, int]]:
     """Keep every name the absorbed person was known by searchable on the survivor.
 
     Returns the exact ``(variant, observed_count increment)`` applied to the survivor, so an
     undo can subtract precisely what the merge added. The absorbed person's preferred name is
     carried once (not double-counted when it is already one of their variants) and a name that
-    is only a raw handle, address or number is not carried as a name.
+    is only a raw handle, address or number is not carried as a name. ``now`` is the merge's
+    injected time.
     """
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = now
     carried: dict[str, tuple[str, int, str]] = {
         str(variant): (str(source), int(count), str(created))
         for variant, source, count, created in conn.execute(
@@ -2977,15 +3099,24 @@ def veto_pair(
     b_canonical_id: str,
     reason: str,
     now: str,
+    *,
+    origin: str | None = None,
+    vetoed_at: str | None = None,
 ) -> None:
-    """Insert canonical-ordering veto into veto_pairs; mark any pending candidates as vetoed."""
+    """Insert canonical-ordering veto into veto_pairs; mark any pending candidates as vetoed.
+
+    ``origin`` stays ``None`` for a veto asserted on this pair (it replaces a carried one and
+    is never removed by an undo); a merge passes :data:`VETO_ORIGIN_MERGE` for a veto it
+    carries over from the absorbed person. ``vetoed_at`` defaults to ``now``; a rebuild
+    re-binding an earlier decision passes the time the decision was made.
+    """
     min_id, max_id = sorted((a_canonical_id, b_canonical_id))
-    stamp = _PEOPLE_DB.now_stamp()
+    stamp = now  # the operation's injected time, never the wall clock
     conn.execute(
         "INSERT OR REPLACE INTO veto_pairs"
-        " (a_canonical_id, b_canonical_id, vetoed_at, reason, created_at, updated_at)"
-        " VALUES (?, ?, ?, ?, ?, ?)",
-        (min_id, max_id, now, reason, stamp, stamp),
+        " (a_canonical_id, b_canonical_id, vetoed_at, reason, created_at, updated_at, origin)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?)",
+        (min_id, max_id, vetoed_at or now, reason, stamp, stamp, origin),
     )
     conn.execute(
         """UPDATE merge_candidates
@@ -3000,13 +3131,106 @@ def is_pair_vetoed(
     a_canonical_id: str,
     b_canonical_id: str,
 ) -> bool:
-    """Return True if the canonical pair is in veto_pairs (canonical ordering)."""
+    """True if the owner declared this pair distinct.
+
+    Either the canonical pair is in ``veto_pairs``, or the two people hold identity keys a
+    distinct-person decision was bound to (:func:`record_key_veto`). The second form is what
+    keeps a decision standing when a projection rebuild re-creates both people under new
+    canonical IDs: the keys are the same, so the replay cannot merge them automatically.
+    """
     min_id, max_id = sorted((a_canonical_id, b_canonical_id))
     row = conn.execute(
         "SELECT 1 FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?",
         (min_id, max_id),
     ).fetchone()
-    return row is not None
+    return row is not None or bool(key_veto_reasons(conn, min_id, max_id, limit=1))
+
+
+# ── Key-bound vetoes (survive a projection rebuild) ───────────────────────────
+#
+# ``veto_pairs`` names canonical IDs, and a projection rebuild mints new ones. A distinct-person
+# decision is therefore also bound to stable evidence: every identity key one side holds against
+# every identity key the other holds, stored in ``merge_veto`` as ``key:<type>:<normalized>``
+# source items (address-book cards keep their own bare card-ID rows). Shared attributes (an
+# employer, a title, a web page) identify nobody and are never used as keys.
+
+_VETO_KEY_PREFIX = "key:"
+_VETO_KEY_SQL = (
+    "'" + _VETO_KEY_PREFIX + "' || CASE WHEN {x}.identifier_type IN ("
+    + ", ".join(f"'{name}'" for name in EMAIL_FAMILY_IDENTIFIER_TYPES)
+    + ") THEN 'email' ELSE {x}.identifier_type END || ':' || {x}.normalized_value"
+)
+_VETO_KEY_ROWS_SQL = (
+    "{x}.valid_until IS NULL AND {x}.identifier_type NOT IN "
+    "('apple_contact_id', 'org', 'job_title', 'department', 'url')"
+)
+
+
+def veto_keys(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
+    """The identity keys a distinct-person decision about this person is bound to."""
+    rows = conn.execute(
+        f"SELECT DISTINCT {_VETO_KEY_SQL.format(x='i')} FROM identifiers i "
+        f"WHERE i.canonical_id = ? AND {_VETO_KEY_ROWS_SQL.format(x='i')} ORDER BY 1",
+        (canonical_id,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def record_key_veto(conn: sqlite3.Connection, a_id: str, b_id: str, reason: str, now: str) -> None:
+    """Bind a distinct-person decision to the identity keys each side holds right now."""
+    b_keys = veto_keys(conn, b_id)
+    for a_key in veto_keys(conn, a_id):
+        for b_key in b_keys:
+            insert_veto_pair(conn, a_key, b_key, now, reason)
+
+
+def key_veto_reasons(
+    conn: sqlite3.Connection, a_id: str, b_id: str, *, limit: int = -1
+) -> list[str]:
+    """Reasons of the key-bound vetoes standing between these two people (either direction)."""
+    sql = (
+        "SELECT v.reason FROM identifiers x "
+        f"JOIN merge_veto v ON v.a_source_item_id = {_VETO_KEY_SQL.format(x='x')} "
+        f"JOIN identifiers y ON v.b_source_item_id = {_VETO_KEY_SQL.format(x='y')} "
+        f"WHERE x.canonical_id = ? AND y.canonical_id = ? AND {_VETO_KEY_ROWS_SQL.format(x='x')} "
+        f"AND {_VETO_KEY_ROWS_SQL.format(x='y')} ORDER BY v.seq LIMIT ?"
+    )
+    reasons: list[str] = []
+    for first, second in ((a_id, b_id), (b_id, a_id)):
+        reasons.extend(str(row[0] or "rejected") for row in conn.execute(sql, (first, second, limit)))
+    return reasons
+
+
+def rebind_key_vetoes(conn: sqlite3.Connection, now: str) -> dict[str, int]:
+    """After a projection rebuild: put each key-bound veto back on the people who hold its keys.
+
+    Returns counts: ``bound`` (a canonical veto was written for the rebuilt pair), ``unbound``
+    (a key has no holder now, so there is nobody to bind it to yet; the key-bound veto still
+    applies whenever one appears) and ``same_person`` (both keys ended up on one record, so the
+    decision could not be honoured by the replay and needs the owner).
+    """
+    counts = {"bound": 0, "unbound": 0, "same_person": 0}
+    rows = conn.execute(
+        "SELECT a_source_item_id, b_source_item_id, vetoed_at, reason FROM merge_veto "
+        "WHERE a_source_item_id LIKE ? ORDER BY seq",
+        (_VETO_KEY_PREFIX + "%",),
+    ).fetchall()
+    for a_key, b_key, vetoed_at, reason in rows:
+        holders = [
+            open_identifier_holder(conn, *str(key)[len(_VETO_KEY_PREFIX) :].split(":", 1))
+            for key in (a_key, b_key)
+        ]
+        a_holder, b_holder = holders
+        if a_holder is None or b_holder is None:
+            counts["unbound"] += 1
+        elif a_holder == b_holder:
+            counts["same_person"] += 1
+        elif get_veto_pair(conn, a_holder, b_holder) is None:
+            veto_pair(
+                conn, a_holder, b_holder, str(reason or "rejected"), now, vetoed_at=str(vetoed_at)
+            )
+            counts["bound"] += 1
+    return counts
 
 
 def person_pair_blocked(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
@@ -3019,21 +3243,29 @@ def person_pair_blocked(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
 def record_person_veto(
     conn: sqlite3.Connection, a_id: str, b_id: str, reason: str, now: str
 ) -> None:
-    """Protect a distinct-person assertion across canonical and source-record lookups."""
-    if not is_pair_vetoed(conn, a_id, b_id):
+    """Protect a distinct-person assertion across canonical and source-record lookups.
+
+    A veto that stands on the pair only because a merge carried it over becomes the owner's
+    own here, so undoing that merge no longer removes it.
+    """
+    if get_veto_pair(conn, a_id, b_id) is None or veto_is_carried(conn, a_id, b_id):
         veto_pair(conn, a_id, b_id, reason, now)
     for a_contact in get_apple_contact_ids(conn, a_id):
         for b_contact in get_apple_contact_ids(conn, b_id):
             insert_veto_pair(conn, a_contact, b_contact, now, reason)
+    record_key_veto(conn, a_id, b_id, reason, now)
     invalidate_identity_projections_for_canonicals(conn, [a_id, b_id])
 
 
 def carry_person_vetoes(
     conn: sqlite3.Connection, winner: str, loser: str, now: str
-) -> list[tuple[str, str]]:
+) -> tuple[list[tuple[str, str]], list[str]]:
     """Keep existing veto history and extend the loser’s exclusions to its survivor.
 
-    Returns the ``(other_canonical_id, reason)`` vetoes newly placed on the survivor.
+    Returns the ``(other_canonical_id, reason)`` vetoes newly placed on the survivor, and
+    every ``other_canonical_id`` the loser was vetoed against: the survivor's veto against
+    each of those is supported by this merge for as long as the merge stands, whether or not
+    the row had to be written.
     """
     rows = conn.execute(
         "SELECT CASE WHEN a_canonical_id = ? THEN b_canonical_id ELSE a_canonical_id END, "
@@ -3042,11 +3274,15 @@ def carry_person_vetoes(
         (loser, loser, loser),
     ).fetchall()
     carried: list[tuple[str, str]] = []
+    inherited: list[str] = []
     for other, reason in rows:
-        if other != winner and not is_pair_vetoed(conn, winner, other):
-            veto_pair(conn, winner, other, reason, now)
+        if other == winner:
+            continue
+        inherited.append(str(other))
+        if get_veto_pair(conn, winner, other) is None:
+            veto_pair(conn, winner, other, reason, now, origin=VETO_ORIGIN_MERGE)
             carried.append((str(other), str(reason)))
-    return carried
+    return carried, inherited
 
 
 def pair_veto_reasons(conn: sqlite3.Connection, a_id: str, b_id: str) -> list[str]:
@@ -3071,6 +3307,7 @@ def pair_veto_reasons(conn: sqlite3.Connection, a_id: str, b_id: str) -> list[st
                     (a_card, b_card, b_card, a_card),
                 )
             )
+    reasons.extend(key_veto_reasons(conn, a_id, b_id))
     return list(dict.fromkeys(reasons))
 
 
@@ -3099,7 +3336,7 @@ _NAME_KEYS_CTE = """
         UNION
         SELECT m.merged_into_canonical_id, a.variant FROM owner_aliases a
         JOIN merge_log m ON m.merged_from_canonical_id = a.canonical_id
-        WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+        WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild')
           AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)
     ), names AS (
         SELECT canonical_id, variant, observed_count FROM name_variants
@@ -3233,7 +3470,7 @@ def read_owner_facts(conn: sqlite3.Connection, person_id: str) -> list[dict[str,
             UNION
             SELECT m.merged_from_canonical_id FROM merge_log m
             JOIN lineage l ON m.merged_into_canonical_id = l.id
-            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo', 'rebuild')
               AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)
         )
         SELECT correction_id, entity_canonical_id, entity_b_canonical_id, field, new_value,
@@ -5668,6 +5905,30 @@ def get_veto_pair(conn: sqlite3.Connection, a_id: str, b_id: str) -> dict[str, s
         (min_id, max_id),
     ).fetchone()
     return {"reason": str(row[0]), "vetoed_at": str(row[1])} if row is not None else None
+
+
+def veto_is_carried(conn: sqlite3.Connection, a_id: str, b_id: str) -> bool:
+    """True when the pair's veto stands only because a merge carried it (never asserted)."""
+    min_id, max_id = sorted((a_id, b_id))
+    row = conn.execute(
+        "SELECT origin FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?",
+        (min_id, max_id),
+    ).fetchone()
+    return row is not None and row[0] == VETO_ORIGIN_MERGE
+
+
+def standing_merge_snapshots_into(
+    conn: sqlite3.Connection, survivor_id: str, *, except_seq: int
+) -> list[str]:
+    """Snapshots of the other merges into this person that still stand (not undone)."""
+    rows = conn.execute(
+        "SELECT m.pre_merge_snapshot_json FROM merge_log m "
+        "WHERE m.merged_into_canonical_id = ? AND m.seq <> ? "
+        f"AND m.pre_merge_snapshot_json IS NOT NULL AND {ACTIVE_MERGE_SQL.format(m='m')} "
+        "ORDER BY m.seq",
+        (survivor_id, except_seq),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
 
 
 def delete_veto_pair(conn: sqlite3.Connection, a_id: str, b_id: str) -> None:

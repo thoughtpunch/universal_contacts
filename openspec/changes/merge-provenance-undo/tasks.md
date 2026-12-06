@@ -1,5 +1,5 @@
 ## 1. Decide
-- [ ] 1.1 Owner decides the open question in proposal.md (merge_log through projection reset) — implemented the conservative option meanwhile (reset keeps owner merges, accepted candidates, splits, undo events and their snapshots; see proposal.md); awaiting the owner's confirmation
+- [ ] 1.1 Owner decides the open question in proposal.md (merge_log through projection reset) — implemented "keep all events" meanwhile (a reset and the CLI `rebuild` delete no merge event, veto or correction; a `rebuild` marker separates history from re-derived merges; see proposal.md); awaiting the owner's confirmation
 
 ## 2. One merge primitive
 - [x] 2.1 `merge.execute_merge` (BEGIN IMMEDIATE, live/owner/veto checks, `MergeSnapshot` v1, soft delete, exact `seq` repoint, FTS, projection, one `merge_log` event)

@@ -35,7 +35,10 @@ from universal_contacts.file_contacts import (
     ingest_records,
     preview_import,
 )
-from universal_contacts.same_person import confirm_merge, preview_merge
+from universal_contacts.same_person import (
+    confirm_merge,
+    preview_merge,
+)
 from universal_contacts.schemas.errors import UniversalContactsError
 from universal_contacts.schemas.identity import IdentifierType
 

@@ -9,19 +9,17 @@ same preview token and merge machinery as every other confirmed merge.
 
 from __future__ import annotations
 
-import hmac
 import re
 from typing import Any
 
 from universal_contacts import matching
 from universal_contacts.engine import PeopleEngine
-from universal_contacts.errors import InvalidCandidateStateError, MergeConfirmationError
-from universal_contacts.same_person import preview_merge
+from universal_contacts.errors import InvalidCandidateStateError
+from universal_contacts.same_person import confirm_candidate_merge
 from universal_contacts.schemas.errors import UniversalContactsError
 from universal_contacts.schemas.identity import PersonSummary
 
 OPEN_STATUSES = ("pending", "asked")
-_PREVIEW_AGAIN = "Preview the match again (explain_match) and use the new token."
 
 # ── Owner-language explanations ───────────────────────────────────────────────
 
@@ -235,13 +233,7 @@ def accept_candidate(
     """
     candidate = open_candidate(engine, candidate_id)
     a_id, b_id = str(candidate["a_canonical_id"]), str(candidate["b_canonical_id"])
-    expected = preview_merge(engine, a_id, b_id)["confirmation_token"]
-    if expected is None or not hmac.compare_digest(confirmation_token, expected):
-        raise MergeConfirmationError(
-            "This candidate changed since the preview, or the token is wrong. Nothing was merged.",
-            details={"step": "accept_candidate", "user_action": _PREVIEW_AGAIN},
-        )
-    winner = str(engine.accept_merge(candidate_id, source=source, confirmation_token=expected))
+    winner = confirm_candidate_merge(engine, candidate_id, confirmation_token, source=source)
     if preferred_name:
         engine.correct_person(
             winner, "preferred_name", preferred_name, "Owner chose this name at merge", source
@@ -272,7 +264,7 @@ _WORDING: dict[str, tuple[tuple[str, str], ...]] = {
         ("; on the command line, --phone-region)", ")"),
     ),
     "cli": (
-        (_PREVIEW_AGAIN, "Try again."),
+        ("Call explain_match again.", "Try again."),
         ("merge them (propose_merge, then merge_people)", "merge them with `{prog} same-person`"),
         ("set-owner <id> --confirm", "set-owner <id> --yes"),
         ("universal-contacts ", "{prog} "),

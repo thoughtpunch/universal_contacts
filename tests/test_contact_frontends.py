@@ -480,3 +480,17 @@ def test_source_and_tests_use_generic_naming():
             if pattern.search(path.name) or pattern.search(content):
                 offenders.append(str(path.relative_to(project)))
     assert not offenders
+
+
+def test_whois_blank_lookups_match_nothing(whois_store):
+    _, engine, _, _ = whois_store
+    conn = engine._conn_or_raise()
+    assert engine.lookup_person("   ") == (None, [])
+    assert storage.find_live_people_by_lookup_name(conn, "  ", 5) == []
+    assert (
+        storage.find_live_people_by_lookup_identifier(
+            conn, {"email": " "}, as_of=NOW.isoformat(), limit=5
+        )
+        == []
+    )
+    assert storage._lookup_fold(None) == ""

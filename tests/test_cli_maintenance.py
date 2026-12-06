@@ -552,12 +552,15 @@ def test_rebuild_prompt_yes_flushes_and_no_aborts(tmp_path: Path) -> None:
 
     aborted = _run(["rebuild", "--db", db], input="no\n")
     assert aborted.exit_code == 0
-    assert "This will delete 1 persons and 1 identifiers and ALL merge history." in aborted.output
+    assert (
+        "This will delete 1 persons and 1 identifiers. "
+        "Merge history, vetoes and corrections are kept."
+    ) in aborted.output
     assert "Aborted." in aborted.output
 
     done = _run(["rebuild", "--db", db], input="YES\n")
     assert done.exit_code == 0, done.output
-    assert "Flushed 1 persons, 1 identifiers." in done.output
+    assert "Flushed 1 persons, 1 identifiers. Merge history" in done.output
     fresh = PeopleEngine(db_path=db, now=FROZEN_NOW)
     fresh.initialize()
     assert storage.count_persons(fresh._conn_or_raise()) == 0

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 import json
 import sqlite3
@@ -1947,9 +1946,10 @@ def rescore(db_path: str | None, as_json: bool) -> None:
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def rebuild(confirmed: bool, dry_run: bool, db_path: str | None, as_json: bool) -> None:
-    """Delete every person, identifier, merge and candidate, ready for a clean re-import.
+    """Delete every person, identifier and review candidate, ready for a clean re-import.
 
-    This cannot be undone. Take a snapshot first, then run `sync` or `import` afterwards.
+    Merge history (every merge, undo and snapshot), vetoes and corrections are kept: they are
+    provenance. Take a snapshot first, then run `sync` or `import` afterwards.
     """
     import universal_contacts.storage as _storage
 
@@ -1961,8 +1961,8 @@ def rebuild(confirmed: bool, dry_run: bool, db_path: str | None, as_json: bool) 
         "identifiers": _storage.count_identifiers(conn),
     }
     warning = (
-        f"This will delete {counts['persons']} persons and {counts['identifiers']} identifiers "
-        "and ALL merge history."
+        f"This will delete {counts['persons']} persons and {counts['identifiers']} identifiers. "
+        "Merge history, vetoes and corrections are kept."
     )
     if dry_run:
         click.echo(_jdump({"dry_run": True, **counts}) if as_json else f"Dry run. {warning}")
@@ -1970,33 +1970,20 @@ def rebuild(confirmed: bool, dry_run: bool, db_path: str | None, as_json: bool) 
     if not confirmed and not as_json:
         click.echo(warning)
         _snapshot_hint(engine)
-    if not _confirmed("Delete everything?", confirmed, as_json):
+    if not _confirmed("Delete them?", confirmed, as_json):
         click.echo("Aborted.")
         return
 
-    with conn:
-        # Delete in FK-safe order
-        for table in (
-            "merge_candidates",
-            "soft_match_log",
-            "merge_log",
-            "name_variants",
-            "merge_veto",
-            "identifiers",
-            "persons",
-        ):
-            conn.execute(f"DELETE FROM {table}")
-
-        # Clear FTS if available (table may not exist on older DBs)
-        with contextlib.suppress(sqlite3.OperationalError):
-            conn.execute("DELETE FROM persons_fts")
-
+    engine.flush_identity_projection()
     conn.execute("VACUUM")
 
     if as_json:
         click.echo(_jdump({"deleted": counts}))
         return
-    click.echo(f"Flushed {counts['persons']} persons, {counts['identifiers']} identifiers.")
+    click.echo(
+        f"Flushed {counts['persons']} persons, {counts['identifiers']} identifiers. "
+        "Merge history, vetoes and corrections were kept."
+    )
     click.echo(f"Run '{_prog()} sync' or '{_prog()} import' to rebuild from sources.")
 
 

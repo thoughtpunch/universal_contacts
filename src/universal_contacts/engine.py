@@ -596,16 +596,19 @@ class PeopleEngine(BaseEngine):
         are not changed; this only changes timing and replayability.
         """
         now_str = (now or self._get_now_dt()).isoformat()
+        confirmed_owner: tuple[str | None, set[str]] | None = None
         if reset:
+            confirmed_owner = self._confirmed_owner_binding()
             self._append_owner_projection_seed(now_str)
-            with self._conn_or_raise() as conn:
-                storage.reset_identity_projection(conn, fts_available=self._fts_available)
+            self.flush_identity_projection(now_str)
 
         projected = self._project_identity_candidates(
             finding_ids=None,
             now=now_str,
             include_projected=reset,
         )
+        if reset:
+            self._rebind_owner_decisions(confirmed_owner, now_str)
         # Stamp the entity-kind facet (classifier + durable owner assertions) on the freshly
         # projected persons. Runs on every beat — including a reset rebuild — so an owner
         # person↔service reclassification survives recompute (pre-launch-daily-report-trust).
@@ -622,6 +625,62 @@ class PeopleEngine(BaseEngine):
             "identity_candidates_processed": projected,
             "person_count": storage.count_persons(conn),
         }
+
+    def flush_identity_projection(self, now: str | None = None) -> None:
+        """Clear the rebuildable identity tables; keep every ledger.
+
+        People, identifiers, name variants, review candidates and the replay cache are derived
+        and are removed. Merge history (every event, undo and snapshot), vetoes, corrections
+        and the candidate log are provenance and stay; one ``rebuild`` marker event is appended
+        to the merge log.
+        """
+        with self._conn_or_raise() as conn:
+            storage.reset_identity_projection(
+                conn, now=now or self._get_now(), fts_available=self._fts_available
+            )
+
+    def _confirmed_owner_binding(self) -> tuple[str | None, set[str]] | None:
+        """The confirmed owner's ``(confirmed_at, identity keys)`` before a rebuild, if any."""
+        conn = self._conn_or_raise()
+        confirmation = storage.get_owner_confirmation(conn)
+        if confirmation is None:
+            return None
+        owner_id, confirmed_at = confirmation
+        return confirmed_at, set(storage.veto_keys(conn, owner_id))
+
+    def _rebind_owner_decisions(
+        self, confirmed_owner: tuple[str | None, set[str]] | None, now: str
+    ) -> None:
+        """Put the owner's decisions back on the records a rebuild re-created (owner facts win).
+
+        The replay minted new canonical IDs. Distinct-person decisions were bound to identity
+        keys and already held during the replay; here they get their canonical veto rows back.
+        A confirmed owner stays confirmed on the rebuilt record that holds the owner's keys.
+        """
+        conn = self._conn_or_raise()
+        with conn:
+            vetoes = storage.rebind_key_vetoes(conn, now)
+            owner_rebound = False
+            if confirmed_owner is not None:
+                confirmed_at, keys = confirmed_owner
+                new_owner = storage.get_owner_id(conn)
+                if new_owner is not None and keys & set(storage.veto_keys(conn, new_owner)):
+                    storage.set_owner(
+                        conn, new_owner, source="user_confirmed", confirmed_at=confirmed_at
+                    )
+                    owner_rebound = True
+        log = logger.warning if vetoes["same_person"] or (
+            confirmed_owner is not None and not owner_rebound
+        ) else logger.info
+        log(
+            "owner_decisions_rebound_after_rebuild",
+            extra={
+                "vetoes_bound": vetoes["bound"],
+                "vetoes_without_holder": vetoes["unbound"],
+                "vetoes_on_one_record": vetoes["same_person"],
+                "confirmed_owner_rebound": owner_rebound if confirmed_owner is not None else None,
+            },
+        )
 
     def _project_identity_candidates(
         self,
@@ -1647,24 +1706,22 @@ class PeopleEngine(BaseEngine):
         return results
 
     def merges_since(self, min_seq: int) -> list[dict[str, Any]]:
-        """Return merge_log rows with ``seq > min_seq``, oldest first (identity-merge healing).
+        """The downstream merge feed: typed events with ``seq > min_seq``, oldest first.
 
-        The merge log is the durable event stream of "person A became person B"; downstream
-        stores (relationships, perception) consume it through a watermark to repoint derived
-        rows off merged-away canonicals. Each row: ``seq``, ``merged_from``, ``merged_into``.
+        Downstream stores (relationships, perception) keep a watermark — the last ``seq`` they
+        applied — and repoint their own rows as people merge. Every event has ``seq`` and
+        ``event``:
+
+        - ``merge``: ``merged_from`` became ``merged_into``.
+        - ``undo``: the merge ``undoes_seq`` was reversed; ``restored`` is a person again,
+          separate from ``survivor``. Sent only to a consumer whose watermark is at or past
+          that merge; a consumer that never read the merge is not shown it at all, so an
+          incremental consumer and one starting from zero end in the same state. Reverse what
+          that merge event caused (rows attributed to it), not everything on the survivor.
+        - ``rebuild``: the store was rebuilt and every canonical ID re-minted; discard what
+          was derived from earlier events. Earlier events are no longer sent.
         """
-        conn = self._conn_or_raise()
-        # Forward merges that still stand: a split or an undo row is not "A became B", and a
-        # merge that was undone never should be applied downstream.
-        rows = conn.execute(
-            "SELECT m.seq, m.merged_from_canonical_id, m.merged_into_canonical_id "
-            f"FROM merge_log m WHERE m.seq > ? AND {storage.ACTIVE_MERGE_SQL.format(m='m')} "
-            "ORDER BY m.seq ASC",
-            (int(min_seq),),
-        ).fetchall()
-        return [
-            {"seq": int(r[0]), "merged_from": str(r[1]), "merged_into": str(r[2])} for r in rows
-        ]
+        return storage.merge_feed_since(self._conn_or_raise(), int(min_seq))
 
     def split_person(self, canonical_id: str, contact_ids_to_split_off: list[str]) -> str:
         """Re-point a subset of contact IDs to a new canonical person.
@@ -1692,11 +1749,14 @@ class PeopleEngine(BaseEngine):
         *,
         source: str = "owner",
         confirmation_token: str | None = None,
+        precondition: Callable[[], None] | None = None,
     ) -> CanonicalID:
         """Accept a pending merge candidate, execute the merge, and return the winner.
 
         ``source`` (``cli``, ``mcp``, …) and the confirmation token, if the caller previewed
-        the merge, are recorded on the merge event.
+        the merge, are recorded on the merge event. ``precondition`` runs under the write
+        lock before anything is read or written (a caller re-validates its token there); if
+        it raises, nothing is merged.
 
         Raises:
             CandidateNotFoundError: candidate_id does not exist.
@@ -1707,6 +1767,8 @@ class PeopleEngine(BaseEngine):
         now = self._get_now()
         with conn:
             conn.execute("BEGIN IMMEDIATE")
+            if precondition is not None:
+                precondition()
             winner_id = merge_ops.accept_merge(
                 conn,
                 candidate_id,
@@ -3166,7 +3228,16 @@ class PeopleEngine(BaseEngine):
             MergeEventNotFoundError: no merge event has this ID.
 
         """
-        return merge_undo.preview_undo(self._conn_or_raise(), merge_event_id)
+        conn = self._conn_or_raise()
+        if conn.in_transaction:  # the caller's transaction already gives one consistent view
+            return merge_undo.preview_undo(conn, merge_event_id)
+        # One read transaction: every read below sees the same state even while another
+        # connection writes, so the token describes exactly what the preview shows.
+        conn.execute("BEGIN")
+        try:
+            return merge_undo.preview_undo(conn, merge_event_id)
+        finally:
+            conn.rollback()
 
     def undo_merge(
         self,

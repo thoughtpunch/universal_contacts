@@ -55,6 +55,9 @@ class _Plan:
     vetoes_to_remove: list[str]
     #: ``(candidate_id, status to restore)`` for review questions the merge closed or relabelled.
     reopening: list[tuple[str, str]]
+    #: The survivor's name once the undo is done (the pre-merge name when the import that
+    #: merged them renamed the survivor and nothing changed the name since).
+    survivor_name: str
 
 
 @dataclass(frozen=True)
@@ -155,6 +158,18 @@ def _identifier_conflicts(
                     **label,
                 )
             )
+        elif (row["identifier_type"], row["value"]) != (ident.identifier_type, ident.value):
+            # Same row, different content: this is not the identifier the merge moved. (A
+            # changed normalized key with the same value is a re-keying and is fine.)
+            conflicts.append(
+                _conflict(
+                    "identifier_changed",
+                    f"A {ident.identifier_type} that came from the merged-away record holds "
+                    "a different value now.",
+                    _SPLIT_ACTION,
+                    **label,
+                )
+            )
         elif (row["valid_from"], row["valid_until"]) != (ident.valid_from, ident.valid_until):
             conflicts.append(
                 _conflict(
@@ -168,6 +183,13 @@ def _identifier_conflicts(
                 )
             )
     return conflicts
+
+
+def _veto_support(snapshot: MergeSnapshot) -> set[str]:
+    """Everyone the survivor is vetoed against on account of this merge."""
+    return {veto.other_canonical_id for veto in snapshot.carried_vetoes} | set(
+        snapshot.inherited_vetoes
+    )
 
 
 def _returning_card_ids(snapshot: MergeSnapshot) -> list[str]:
@@ -222,14 +244,21 @@ def _reopens(
     )
 
 
-def _evaluate(conn: sqlite3.Connection, event_id: str) -> _Evaluation:
-    """Read the event and decide whether it can be undone exactly, right now."""
+def _evaluate(
+    conn: sqlite3.Connection, event_id: str, rebuild_seq: int | None = None
+) -> _Evaluation:
+    """Read the event and decide whether it can be undone exactly, right now.
+
+    ``rebuild_seq`` is :func:`storage.latest_rebuild_seq`, for a caller evaluating many events.
+    """
     event = _load_event(conn, event_id)
+    if rebuild_seq is None:
+        rebuild_seq = storage.latest_rebuild_seq(conn)
 
     def blocked(*conflicts: dict[str, Any]) -> _Evaluation:
         return _Evaluation(event, list(conflicts), None)
 
-    if (event["merge_type"] or "") in ("split", "undo"):
+    if (event["merge_type"] or "") in ("split", "undo", "rebuild"):
         return blocked(
             _conflict(
                 "not_a_merge",
@@ -245,6 +274,16 @@ def _evaluate(conn: sqlite3.Connection, event_id: str) -> _Evaluation:
                 "This merge was already undone.",
                 "Nothing to do. To merge the two again, preview the merge with the veto override.",
                 undone_by_event_id=undone_by["event_id"],
+            )
+        )
+    if int(event["seq"]) < rebuild_seq:
+        return blocked(
+            _conflict(
+                "superseded_by_rebuild",
+                "This merge was recorded before the store was rebuilt; the records it names "
+                "were re-created since.",
+                "It is kept as history. List current merges with `universal-contacts merges`; "
+                + _SPLIT_ACTION,
             )
         )
     if event["pre_merge_snapshot_json"] is None or event["snapshot_version"] != 1:
@@ -267,43 +306,101 @@ def _evaluate(conn: sqlite3.Connection, event_id: str) -> _Evaluation:
     if identifier_conflicts:
         return blocked(*identifier_conflicts)
 
-    vetoes_to_remove: list[str] = []
-    for veto in snapshot.carried_vetoes:
-        standing = storage.get_veto_pair(conn, survivor_id, veto.other_canonical_id)
-        # Only a carried veto that still reads exactly as the merge wrote it is removed; one
-        # the owner re-asserted since is the owner's own decision and stays.
-        if standing == {"reason": veto.reason, "vetoed_at": veto.vetoed_at}:
-            vetoes_to_remove.append(veto.other_canonical_id)
+    # A veto leaves the survivor only when it stands there purely because merges carried it
+    # (the owner never asserted it on the survivor) and no other standing merge into the
+    # survivor brought the same veto: this undo withdraws its own support, nothing more.
+    supported_elsewhere: set[str] = set()
+    for other_json in storage.standing_merge_snapshots_into(
+        conn, survivor_id, except_seq=int(event["seq"])
+    ):
+        supported_elsewhere |= _veto_support(MergeSnapshot.model_validate_json(other_json))
+    vetoes_to_remove = [
+        other
+        for other in sorted(_veto_support(snapshot))
+        if other not in supported_elsewhere and storage.veto_is_carried(conn, survivor_id, other)
+    ]
     reopening = [
         (transition.candidate_id, transition.previous_status)
         for transition in snapshot.affected_candidates
         if _reopens(conn, transition, snapshot, vetoes_to_remove)
     ]
-    return _Evaluation(event, [], _Plan(snapshot, survivor, vetoes_to_remove, reopening))
+    return _Evaluation(
+        event,
+        [],
+        _Plan(
+            snapshot,
+            survivor,
+            vetoes_to_remove,
+            reopening,
+            _survivor_name_after_undo(conn, snapshot, survivor),
+        ),
+    )
 
 
-def _token(conn: sqlite3.Connection, event: dict[str, Any], plan: _Plan) -> str:
-    """Bind the confirmation to the current state of everything the undo reads or rewrites."""
+def _survivor_name_after_undo(
+    conn: sqlite3.Connection, snapshot: MergeSnapshot, survivor: dict[str, Any]
+) -> str:
+    """The survivor's pre-merge name if the merging import renamed it, else its current name.
+
+    The import that triggered the merge can promote its own display name onto the survivor
+    after the snapshot was taken. That rename is part of the merge being undone, so it is
+    reversed, but only while it is still attributable: the survivor carries exactly the
+    import's name, and the owner has not asserted that name themselves. Any other name was
+    chosen later and is left alone.
+    """
+    current = str(survivor["preferred_name"])
+    effects = snapshot.import_effects
+    before = snapshot.survivor_pre_merge.preferred_name
+    if (
+        effects is None
+        or current == before
+        or current != effects.display_name
+        or storage.owner_asserted_preferred_name(conn, snapshot.survivor_pre_merge.canonical_id)
+        == current
+    ):
+        return current
+    return before
+
+
+def _row_state(row: dict[str, Any]) -> list[Any]:
+    """One identifier row as the token sees it: who holds it, what it says, and for how long."""
+    return [
+        row["seq"], row["canonical_id"], row["identifier_type"], row["value"],
+        row["normalized_value"], row["valid_from"], row["valid_until"],
+    ]  # fmt: skip
+
+
+def _token(
+    conn: sqlite3.Connection, event: dict[str, Any], plan: _Plan, shown: dict[str, Any]
+) -> str:
+    """Bind the confirmation to the plan as previewed and to everything the undo reads or rewrites.
+
+    ``shown`` is the preview exactly as the caller saw it. The rest is state the undo depends
+    on that the preview does not spell out: each moved row and each row the survivor holds
+    (value, key and tenure, not only row IDs), the carried name counts, the vetoes it removes
+    and the one it writes over, and the review questions it reopens or closes.
+    """
     snapshot = plan.snapshot
     survivor_id = snapshot.survivor_pre_merge.canonical_id
+    absorbed_id = snapshot.absorbed_person.canonical_id
     moved = storage.identifier_rows_by_seq(conn, [i.seq for i in snapshot.moved_identifiers])
     payload = {
+        "shown": shown,
         "event_id": event["event_id"],
         "survivor_id": survivor_id,
-        "absorbed_id": snapshot.absorbed_person.canonical_id,
+        "absorbed_id": absorbed_id,
         "survivor": [plan.survivor["preferred_name"], plan.survivor["updated_at"]],
-        "moved": [
-            [seq, row["canonical_id"], row["valid_from"], row["valid_until"]]
-            for seq, row in sorted(moved.items())
-        ],
-        "survivor_identifier_seqs": [
-            row["seq"] for row in storage.identifier_rows_for_person(conn, survivor_id)
+        "moved": [_row_state(row) for _seq, row in sorted(moved.items())],
+        "survivor_identifiers": [
+            _row_state(row) for row in storage.identifier_rows_for_person(conn, survivor_id)
         ],
         "carried_names": storage.name_variant_counts(
             conn, survivor_id, [d.variant for d in snapshot.carried_name_variant_deltas]
         ),
         "vetoes_to_remove": plan.vetoes_to_remove,
+        "pair_veto": storage.get_veto_pair(conn, survivor_id, absorbed_id),
         "reopening": plan.reopening,
+        "candidates": storage.candidate_statuses_naming(conn, (survivor_id, absorbed_id)),
     }
     text = json.dumps(payload, sort_keys=True, ensure_ascii=False)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
@@ -313,17 +410,15 @@ def _label(identifier_type: str, value: str) -> str:
     return f"{identifier_type}:{value}"
 
 
-def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
-    """Describe undoing one merge. Writes nothing; a blocked undo gets no confirmation token."""
-    evaluation = _evaluate(conn, event_id)
+def _describe(conn: sqlite3.Connection, evaluation: _Evaluation) -> dict[str, Any]:
+    """The preview without its token: exactly what the caller is shown and asked to confirm."""
     event, plan = evaluation.event, evaluation.plan
+    event_id = str(event["event_id"])
     survivor_id = str(event["merged_into_canonical_id"])
     absorbed_id = str(event["merged_from_canonical_id"])
     names = storage.person_names(conn, [survivor_id, absorbed_id])
     survivor_view = {"canonical_id": survivor_id, "preferred_name": names.get(survivor_id)}
-    merge_view = {
-        key: event[key] for key in ("merge_type", "source", "reason", "merged_at")
-    }
+    merge_view = {key: event[key] for key in ("merge_type", "source", "reason", "merged_at")}
     if plan is None:
         return {
             "blocked": " ".join(conflict["message"] for conflict in evaluation.conflicts),
@@ -334,10 +429,12 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
             "restore_person": None,
             "identifiers_returning": [],
             "survivor_identifiers_remaining": [],
+            "survivor_name_after_undo": survivor_view["preferred_name"],
+            "import_added_identifiers_staying": [],
+            "identifiers_rekeyed": 0,
             "candidates_reopening": [],
             "veto_will_be_recorded": False,
             "summary": "This merge cannot be undone as recorded. Nothing would change.",
-            "confirmation_token": None,
         }
     snapshot = plan.snapshot
     person = snapshot.absorbed_person
@@ -347,11 +444,29 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
         for ident in snapshot.moved_identifiers
         if ident.valid_until is None
     )
+    survivor_rows = storage.identifier_rows_for_person(conn, survivor_id)
     remaining = sorted(
         _label(row["identifier_type"], row["value"])
-        for row in storage.identifier_rows_for_person(conn, survivor_id)
+        for row in survivor_rows
         if row["seq"] not in moved_seqs and row["valid_until"] is None
     )
+    effects = snapshot.import_effects
+    import_keys = {
+        (added.identifier_type, added.normalized_value)
+        for added in (effects.added_identifiers if effects else [])
+    }
+    import_added = sorted(
+        _label(row["identifier_type"], row["value"])
+        for row in survivor_rows
+        if row["seq"] not in moved_seqs
+        and (row["identifier_type"], row["normalized_value"]) in import_keys
+    )
+    snapshot_keys = {ident.seq: ident.normalized_value for ident in snapshot.moved_identifiers}
+    rekeyed = sum(
+        row["seq"] in moved_seqs and row["normalized_value"] != snapshot_keys[row["seq"]]
+        for row in survivor_rows
+    )
+    renamed = plan.survivor_name != survivor_view["preferred_name"]
     return {
         "blocked": None,
         "conflicts": [],
@@ -367,6 +482,10 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
         "identifiers_returning": returning,
         "identifier_rows_returning": len(snapshot.moved_identifiers),
         "survivor_identifiers_remaining": remaining,
+        "survivor_name_after_undo": plan.survivor_name,
+        #: Identifiers the import that merged them brought itself: they stay with the survivor.
+        "import_added_identifiers_staying": import_added,
+        "identifiers_rekeyed": rekeyed,
         "candidates_reopening": [
             candidate_id for candidate_id, status in plan.reopening if status in _OPEN_STATUSES
         ],
@@ -375,9 +494,32 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
             f"Undo the merge of {person.preferred_name!r} into {survivor_view['preferred_name']!r}: "
             f"{len(returning)} identifier(s) return to {person.preferred_name!r}, the two become "
             "separate people again and are marked as different people."
+            + (
+                f" {survivor_view['preferred_name']!r} is named {plan.survivor_name!r} again."
+                if renamed
+                else ""
+            )
+            + (
+                f" {len(import_added)} identifier(s) the import added stay with "
+                f"{plan.survivor_name!r}."
+                if import_added
+                else ""
+            )
         ),
-        "confirmation_token": _token(conn, event, plan),
     }
+
+
+def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
+    """Describe undoing one merge. Writes nothing; a blocked undo gets no confirmation token.
+
+    The caller should hold one read transaction around this call so every read sees the same
+    state (:meth:`PeopleEngine.preview_undo` does).
+    """
+    evaluation = _evaluate(conn, event_id)
+    shown = _describe(conn, evaluation)
+    plan = evaluation.plan
+    token = None if plan is None else _token(conn, evaluation.event, plan, shown)
+    return {**shown, "confirmation_token": token}
 
 
 def undo_merge(
@@ -408,7 +550,10 @@ def undo_merge(
                 "user_action": first["user_action"],
             },
         )
-    if not hmac.compare_digest(str(confirmation_token), _token(conn, event, plan)):
+    # Under the caller's write lock: the plan is described again from the state the writes
+    # will act on, and the token must match that description, not an earlier one.
+    expected = _token(conn, event, plan, _describe(conn, evaluation))
+    if not hmac.compare_digest(str(confirmation_token), expected):
         raise MergeConfirmationError(
             "These records changed since the preview, or the token is wrong. Nothing was changed.",
             details={
@@ -462,6 +607,8 @@ def undo_merge(
     for candidate_id, status in plan.reopening:
         storage.reopen_candidate(conn, candidate_id, status)
     storage.return_directory_cards(conn, survivor_id, absorbed_id)
+    if plan.survivor_name != plan.survivor["preferred_name"]:
+        storage.update_preferred_name(conn, survivor_id, plan.survivor_name)
     storage.touch_person(conn, survivor_id, now)
     storage.refresh_fts_for_person(conn, survivor_id, fts_available)
     storage.refresh_fts_for_person(conn, absorbed_id, fts_available)
@@ -504,8 +651,9 @@ def undo_merge(
 def history_rows(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
     """One person's raw ``merge_log`` history (merges, splits, undos) plus undo status."""
     rows = storage.get_merge_history_for_canonical(conn, canonical_id)
+    rebuild_seq = storage.latest_rebuild_seq(conn)
     for row in rows:
-        row["can_undo"] = _evaluate(conn, str(row["event_id"])).plan is not None
+        row["can_undo"] = _evaluate(conn, str(row["event_id"]), rebuild_seq).plan is not None
     return rows
 
 
@@ -521,8 +669,13 @@ def list_merges(
     events = storage.list_merge_events(conn, canonical_id, limit)
     names = storage.person_names(
         conn,
-        [str(e[key]) for e in events for key in ("merged_into_canonical_id", "merged_from_canonical_id")],
+        [
+            str(e[key])
+            for e in events
+            for key in ("merged_into_canonical_id", "merged_from_canonical_id")
+        ],
     )
+    rebuild_seq = storage.latest_rebuild_seq(conn)
     merges: list[dict[str, Any]] = []
     for event in events:
         survivor_id = str(event["merged_into_canonical_id"])
@@ -546,7 +699,8 @@ def list_merges(
                 },
                 "identifiers_moved_count": _moved_count(event),
                 "undone_by_event_id": undone_by["event_id"] if undone_by else None,
-                "can_undo": _evaluate(conn, str(event["event_id"])).plan is not None,
+                "superseded_by_rebuild": int(event["seq"]) < rebuild_seq,
+                "can_undo": _evaluate(conn, str(event["event_id"]), rebuild_seq).plan is not None,
             }
         )
     return merges
