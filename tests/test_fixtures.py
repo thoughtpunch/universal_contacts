@@ -119,6 +119,7 @@ def test_soft_merge_fixture_determinism() -> None:
         assert partition(ids1) == partition(ids2), (
             f"Non-deterministic resolution for {fixture_path.name}"
         )
+
         # Canonical UUIDs differ between runs, so compare each candidate's score and evidence.
         def explained(queue: list[dict[str, object]]) -> list[tuple[object, object]]:
             return [(c["score"], c["reasons"]["evidence"]) for c in queue]  # type: ignore[index]

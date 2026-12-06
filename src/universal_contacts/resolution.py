@@ -783,9 +783,7 @@ def _blocked_pairs(
             if only_id is not None
             else combinations(members, 2)
         )
-        pairs.update(
-            (min(a, b), max(a, b)) for a, b in candidates if full_name[a] or full_name[b]
-        )
+        pairs.update((min(a, b), max(a, b)) for a, b in candidates if full_name[a] or full_name[b])
     return sorted(pairs), truncated
 
 

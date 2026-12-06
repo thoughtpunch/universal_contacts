@@ -82,9 +82,7 @@ def _sig(
 def _process(engine: PeopleEngine, signal: IdentitySignal) -> str:
     conn = engine._conn_or_raise()
     with conn:
-        return resolution.process_signal(
-            conn, signal, NOW_S, fts_available=engine._fts_available
-        )
+        return resolution.process_signal(conn, signal, NOW_S, fts_available=engine._fts_available)
 
 
 def _live_ids(engine: PeopleEngine) -> set[str]:

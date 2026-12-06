@@ -33,6 +33,7 @@ _US_POPULATION: int = 310_000_000
 # (absent from our top-N table means the name is rare, not mid-frequency).
 _FALLBACK_COUNT: int = 5_000
 
+
 def given_name_frequency(first: str) -> float:
     """Reference share of people carrying this given name (count / reference population).
 

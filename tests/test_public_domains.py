@@ -68,7 +68,14 @@ def test_registry_is_substantial_bundled_data_and_covers_provider_aliases() -> N
     registry = public_domains.public_mail_domains()
     assert len(registry) > 10_000
     # Aliases a short hand-kept list misses, and the hand-kept list itself.
-    assert {"protonmail.ch", "gmail.com", "ymail.com", "live.co.uk", "web.de", "duck.com"} <= registry
+    assert {
+        "protonmail.ch",
+        "gmail.com",
+        "ymail.com",
+        "live.co.uk",
+        "web.de",
+        "duck.com",
+    } <= registry
     assert FREE_EMAIL_PROVIDERS <= registry
     assert all(domain == domain.strip().lower() and "." in domain for domain in registry)
     assert not any(domain.startswith("#") for domain in registry)
