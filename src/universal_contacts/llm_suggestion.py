@@ -1,10 +1,10 @@
 """Optional, flag-gated LLM merge-candidate suggestion (architecture v2 N7).
 
-The LLM may **propose** candidate pairs the deterministic blockers (token + phonetic) miss. It
-never **resolves**: proposals are queued into the SAME ``merge_candidates`` review queue and flow
-through the existing corroborator gate (``run_deep_dive``: merge only when *allowed AND
-corroborated AND the LLM did not veto*) and the owner-confirmation bridge. This module only adds a
-candidate *source* — off by default — plus provenance. No merge decision is made here.
+The LLM may **propose** candidate pairs the deterministic blockers miss. It never **resolves**
+and its confidence never enters the score: every proposal is scored by the same probabilistic
+matcher as any other pair (``resolution.queue_scored_pair``) and is queued only when the
+deterministic evidence reaches the review threshold and no owner veto stands. This module only
+adds a candidate *source* — off by default — plus provenance. No merge decision is made here.
 """
 
 from __future__ import annotations
@@ -13,8 +13,7 @@ import sqlite3
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
-from universal_contacts import merge as merge_ops
-from universal_contacts import storage
+from universal_contacts import resolution, storage
 
 
 @dataclass(frozen=True)
@@ -44,54 +43,58 @@ def suggest_llm_candidates(
 
     Returns the ids of newly-queued candidates. When ``enabled`` is False this is a no-op
     (returns ``[]``) — candidate generation is off by default. Each queued candidate carries the
-    LLM rationale (and ``source_run_id`` when produced by a perceiver) for audit; it is QUEUED
-    only — merging still requires the deterministic corroborator gate or owner confirmation.
+    scorer's explanation plus the LLM rationale (and ``source_run_id`` when produced by a
+    perceiver) for audit; it is QUEUED only — merging still requires a hard identifier link or
+    owner confirmation.
     """
     if not enabled:
         return []
 
     queued: list[str] = []
+    context: resolution.MatchContext | None = None
     for pair in proposer(conn):
-        reasons: dict[str, object] = {
+        if context is None:
+            context = resolution.match_context(conn)
+        extra: dict[str, object] = {
             "source": "llm",
             "rationale": pair.rationale,
             "llm_confidence": pair.confidence,
         }
         if source_run_id is not None:
-            reasons["source_run_id"] = source_run_id
-        inserted = merge_ops.queue_merge_candidate(
+            extra["source_run_id"] = source_run_id
+        outcome = resolution.queue_scored_pair(
             conn,
+            context,
             pair.a_canonical_id,
             pair.b_canonical_id,
-            pair.confidence,
-            reasons,
             now,
+            producer="llm_suggestion",
+            extra=extra,
         )
-        if not inserted:
-            continue  # pair already queued — idempotent, no duplicate suggestion
+        if outcome != "queued":
+            # Already queued, vetoed, or the deterministic evidence does not earn review:
+            # a model's opinion alone never puts a pair in front of the owner.
+            continue
         candidate_id = _candidate_id_for_pair(conn, pair.a_canonical_id, pair.b_canonical_id)
-        if candidate_id is not None:
-            storage.append_candidate_evidence(
-                conn,
-                candidate_id,
-                {
-                    "source": "llm",
-                    "rationale": pair.rationale,
-                    "ts": now,
-                    "source_run_id": source_run_id,
-                },
-                pair.confidence,
-            )
-            queued.append(candidate_id)
+        candidate = storage.get_merge_candidate(conn, candidate_id)
+        storage.append_candidate_evidence(
+            conn,
+            candidate_id,
+            {
+                "source": "llm",
+                "rationale": pair.rationale,
+                "ts": now,
+                "source_run_id": source_run_id,
+            },
+            candidate["score"],
+        )
+        queued.append(candidate_id)
     return queued
 
 
-def _candidate_id_for_pair(conn: sqlite3.Connection, a: str, b: str) -> str | None:
+def _candidate_id_for_pair(conn: sqlite3.Connection, a: str, b: str) -> str:
     row = conn.execute(
-        "SELECT id FROM merge_candidates "
-        "WHERE (a_canonical_id = ? AND b_canonical_id = ?) "
-        "OR (a_canonical_id = ? AND b_canonical_id = ?) "
-        "ORDER BY created_at DESC LIMIT 1",
-        (a, b, b, a),
+        "SELECT id FROM merge_candidates WHERE canonical_pair_key = ?",
+        (storage.canonical_pair_key(a, b),),
     ).fetchone()
-    return str(row[0]) if row else None
+    return str(row[0])

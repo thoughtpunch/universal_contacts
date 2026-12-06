@@ -696,6 +696,25 @@ class PeopleEngine(BaseEngine):
         logger.info("identity_merge_candidate_generation_complete", extra=summary)
         return summary
 
+    def rescore_merge_candidates(self, *, apply: bool = False) -> dict[str, Any]:
+        """Re-score pending candidates with the current match model; dry-run unless ``apply``.
+
+        Candidates queued by an older scorer that the current one would not queue (relatives,
+        first-name-only pairs) are retired as ``superseded`` with their history intact. See
+        ``resolution.rescore_pending_candidates``.
+        """
+        conn = self._conn_or_raise()
+        with conn:
+            summary = resolution.rescore_pending_candidates(conn, self._get_now(), apply=apply)
+        logger.info(
+            "merge_candidates_rescored",
+            extra={
+                key: summary[key]
+                for key in ("applied", "pending", "legacy", "kept", "retired", "skipped_policy")
+            },
+        )
+        return summary
+
     def _generate_merge_candidates_or_raise(
         self,
         conn: sqlite3.Connection,
