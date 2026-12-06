@@ -48,7 +48,7 @@ def _rich_pair(engine):
             cards=("card-2",),
         ),
     )
-    stranger = add(engine, "Tova Brindley", ["tova@example.com"])
+    stranger = add(engine, "Tov Brindel", ["tova@example.com"])
     add(engine, "Tovias Brindle", ["tovias@example.org"])  # name seen twice
     engine.assert_fact("not_same", gone, other_person_id=stranger)
     engine.assert_fact("alias", gone, value="Tobes")

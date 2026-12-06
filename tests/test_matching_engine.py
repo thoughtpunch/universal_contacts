@@ -606,3 +606,31 @@ def test_llm_proposal_with_supporting_evidence_records_both_explanations() -> No
     assert "source_run_id" not in reasons
     # The score is the scorer's posterior — the model's confidence never enters it.
     assert candidate["score"] == reasons["posterior"] != 0.4
+
+
+def test_relationship_gate_allows_a_first_name_pair_in_one_sphere_but_the_drain_still_queues() -> (
+    None
+):
+    """The gate's answer is context for the owner; without a hard link nothing merges."""
+    engine = make_engine()
+    a, b = ingest(
+        engine,
+        sig("Zorvan", (T.email, "zorvan@quillworks.example")),
+        sig("Zorvan Quillabrook", (T.email, "zq@quillworks.example")),
+    )
+    [candidate] = queue(engine)
+
+    class SameSphere:
+        def get_sphere(self, _canonical_id: CanonicalID) -> str:
+            return "work"
+
+        def share_thread(self, _a: CanonicalID, _b: CanonicalID) -> bool:
+            return False
+
+    assert resolution.relationship_merge_allowed(
+        SameSphere(), a, b, has_identifier_link=False, first_name_only=True
+    ) == (True, "allowed")
+    conn = engine._conn_or_raise()
+    with conn:
+        outcome = resolution.run_deep_dive(conn, str(candidate["id"]), NOW_S, reader=SameSphere())
+    assert outcome == "queued" and no_merge_happened(engine)
