@@ -2602,6 +2602,15 @@ def is_live_person(conn: sqlite3.Connection, canonical_id: str) -> bool:
     return row is not None and not is_person_forgotten(conn, canonical_id)
 
 
+def _live_person_sql(alias: str = "p") -> str:
+    """SQL twin of :func:`is_live_person` for set queries: active (not merged away), not forgotten.
+
+    Report/dupe queries over ``persons`` must use it — a merged-away or forgotten row is not a
+    distinct person, so surfacing it is a false finding (and re-surfaces a forgotten person).
+    """
+    return f"COALESCE({alias}.is_active, 1) = 1 AND {alias}.forgotten_at IS NULL"
+
+
 def supersede_candidates_for(
     conn: sqlite3.Connection, canonical_id: str, *, survivor: str | None = None
 ) -> int:
@@ -2799,8 +2808,9 @@ def update_fts(
             " (canonical_id, preferred_name, identifier_values) VALUES (?, ?, ?)",
             (canonical_id, preferred_name, identifier_values),
         )
-    except sqlite3.Error:
-        pass
+    except sqlite3.Error as exc:
+        # Never silent (RZI-007): a person missing from the index is a visible search defect.
+        logger.warning("fts_update_failed", extra={"canonical_id": canonical_id, "error": str(exc)})
 
 
 def refresh_fts_for_person(
@@ -2847,13 +2857,14 @@ def find_email_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     under two IDs, but different types can share the same normalized_value.)
     """
     rows = conn.execute(
-        """
+        f"""
         SELECT i.normalized_value,
                GROUP_CONCAT(DISTINCT i.canonical_id) AS canonical_ids,
                GROUP_CONCAT(DISTINCT p.preferred_name) AS preferred_names
         FROM identifiers i
         JOIN persons p ON p.id = i.canonical_id
         WHERE i.identifier_type IN ('email', 'calendar_email')
+          AND {_live_person_sql()}
         GROUP BY i.normalized_value
         HAVING COUNT(DISTINCT i.canonical_id) > 1
         ORDER BY i.normalized_value
@@ -2876,13 +2887,14 @@ def find_phone_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     future schema changes that relax the constraint.
     """
     rows = conn.execute(
-        """
+        f"""
         SELECT i.normalized_value,
                GROUP_CONCAT(DISTINCT i.canonical_id) AS canonical_ids,
                GROUP_CONCAT(DISTINCT p.preferred_name) AS preferred_names
         FROM identifiers i
         JOIN persons p ON p.id = i.canonical_id
         WHERE i.identifier_type = 'phone_e164'
+          AND {_live_person_sql()}
         GROUP BY i.normalized_value
         HAVING COUNT(DISTINCT i.canonical_id) > 1
         ORDER BY i.normalized_value
@@ -2899,10 +2911,11 @@ def find_phone_collisions(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 def find_exact_name_dupes(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     """Return groups of canonical IDs with identical preferred_name (case-insensitive)."""
     rows = conn.execute(
-        """
+        f"""
         SELECT LOWER(preferred_name) AS name_key,
                GROUP_CONCAT(id) AS canonical_ids
-        FROM persons
+        FROM persons p
+        WHERE {_live_person_sql()}
         GROUP BY LOWER(preferred_name)
         HAVING COUNT(*) > 1
         ORDER BY name_key
@@ -2930,7 +2943,9 @@ def get_quality_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     issues: list[dict[str, Any]] = []
 
     # junk_name
-    for row in conn.execute("SELECT id, preferred_name FROM persons").fetchall():
+    for row in conn.execute(
+        f"SELECT p.id, p.preferred_name FROM persons p WHERE {_live_person_sql()}"
+    ).fetchall():
         cid, name = row[0], row[1]
         is_short = len(name.strip()) <= 2
         is_junk_pattern = bool(_JUNK_NAME_RE.match(name.strip()))
@@ -2946,10 +2961,11 @@ def get_quality_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
     # no_email
     for row in conn.execute(
-        """
+        f"""
         SELECT p.id, p.preferred_name
         FROM persons p
-        WHERE NOT EXISTS (
+        WHERE {_live_person_sql()}
+          AND NOT EXISTS (
             SELECT 1 FROM identifiers i
             WHERE i.canonical_id = p.id
               AND i.identifier_type IN ('email', 'calendar_email')
@@ -2968,10 +2984,11 @@ def get_quality_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
     # single_identifier
     for row in conn.execute(
-        """
+        f"""
         SELECT p.id, p.preferred_name, COUNT(*) AS cnt
         FROM persons p
         JOIN identifiers i ON i.canonical_id = p.id
+        WHERE {_live_person_sql()}
         GROUP BY p.id
         HAVING cnt = 1
         ORDER BY p.preferred_name
@@ -2988,10 +3005,11 @@ def get_quality_issues(conn: sqlite3.Connection) -> list[dict[str, Any]]:
 
     # email_as_name
     for row in conn.execute(
-        """
+        f"""
         SELECT p.id, p.preferred_name
         FROM persons p
         WHERE p.preferred_name LIKE '%@%'
+          AND {_live_person_sql()}
         ORDER BY p.preferred_name
         """,
     ).fetchall():
