@@ -6,7 +6,7 @@ The HTTP boundary (``httpx.Client``) and ``time.sleep`` are faked; no network is
 from __future__ import annotations
 
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, Self
 
 import httpx
 import pytest
@@ -27,7 +27,7 @@ class _Script:
     def factory(self, **_: object) -> _Script:
         return self
 
-    def __enter__(self) -> _Script:
+    def __enter__(self) -> Self:
         return self
 
     def __exit__(self, *_: object) -> bool:
