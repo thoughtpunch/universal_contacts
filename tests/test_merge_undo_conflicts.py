@@ -256,7 +256,7 @@ def test_override_flag_on_an_unvetoed_pair_changes_nothing():
 
 
 @pytest.mark.unit
-def test_projection_reset_keeps_owner_merges_and_undos_and_drops_derived_ones():
+def test_projection_reset_keeps_every_merge_event_and_marks_the_rebuild():
     engine = make_engine()
     a = add(engine, "Hollis Tarn", ["hollis@example.com"])
     b = add(engine, "Hollis Tarne", ["tarne@example.com"])
@@ -294,27 +294,26 @@ def test_projection_reset_keeps_owner_merges_and_undos_and_drops_derived_ones():
                 c.execute("UPDATE merge_log SET merge_type = NULL WHERE seq = last_insert_rowid()")
     assert auto_event in {ev["event_id"] for ev in merge_events(engine)}
 
+    before = [ev["event_id"] for ev in merge_events(engine)]
+
     engine.project_identities(reset=True)
 
-    after = [(ev["merge_type"], ev["source"]) for ev in merge_events(engine)]
-    kept, rederived = after[:6], after[6:]
-    # The replay re-derives automatic merges from the candidate log as fresh events.
-    assert rederived and set(rederived) == {("hard", "import:test")}
-    assert kept == [
-        ("owner_correction", "test"),
-        ("hard", "import:test"),   # the undone automatic merge: its undo refers to it
-        ("undo", "test"),
-        ("soft", "cli"),           # a person accepted this candidate
-        ("soft", None),
-        ("split", None),
-    ]
-    by_id = {ev["event_id"]: ev for ev in merge_events(engine)}
+    # Contract change (undo hardening, finding 8): a reset deletes NO merge event. It appends a
+    # ``rebuild`` marker; everything before it is history, the replay's merges come after it.
+    after = merge_events(engine)
+    assert [ev["event_id"] for ev in after][: len(before)] == before
+    marker, *rederived = after[len(before) :]
+    assert (marker["merge_type"], marker["source"]) == ("rebuild", "rebuild")
+    assert rederived and {(ev["merge_type"], ev["source"]) for ev in rederived} == {
+        ("hard", "import:test")
+    }
+    by_id = {ev["event_id"]: ev for ev in after}
     assert by_id[owner_event]["pre_merge_snapshot_json"]
     assert by_id[undone_auto]["pre_merge_snapshot_json"]
-    assert auto_event not in by_id
+    assert by_id[auto_event]["pre_merge_snapshot_json"]
     # The replay minted new records; the retained owner merge is history, not an undoable event.
     (conflict,) = engine.preview_undo(owner_event)["conflicts"]
-    assert conflict["code"] == "survivor_not_live"
+    assert conflict["code"] == "superseded_by_rebuild"
     assert engine.merges_since(0)  # still reported to downstream readers
 
 
@@ -380,7 +379,9 @@ def test_legacy_store_migrates_additively_and_legacy_merges_fail_closed(tmp_path
     (history,) = engine.get_merge_history_for_person(keep)
     assert history["contact_ids_snapshot"] == ["card-9"]
     assert (history["identifiers_moved"], history["can_undo"]) == (None, False)
-    assert engine.merges_since(0) == [{"seq": 1, "merged_from": gone, "merged_into": keep}]
+    assert engine.merges_since(0) == [
+        {"seq": 1, "event": "merge", "merged_from": gone, "merged_into": keep}
+    ]
     (conflict,) = _assert_blocked(engine, "legacy-1", ["no_snapshot"])
     assert "split" in conflict["user_action"]
 

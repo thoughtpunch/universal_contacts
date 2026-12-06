@@ -12,6 +12,7 @@ import logging
 import sqlite3
 from collections.abc import Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import uuid4
 
@@ -104,6 +105,26 @@ class SnapshotSurvivor(_SnapshotModel):
     updated_at: str
 
 
+class SnapshotImportIdentifier(_SnapshotModel):
+    identifier_type: str
+    normalized_value: str
+
+
+class SnapshotImportEffects(_SnapshotModel):
+    """What the import that triggered an automatic merge changes besides the merge itself.
+
+    The merge is one step of that import; the same signal then attaches its own identifiers
+    to the survivor and may promote its display name there. Neither came from the absorbed
+    person, so the merge's own before/after does not cover them. They are recorded here so an
+    undo can put the survivor's name back and tell the owner which identifiers stay.
+    """
+
+    #: The display name the signal carried: the only name this import can promote.
+    display_name: str | None
+    #: Identifiers the signal carried that neither merged record held: the import adds them.
+    added_identifiers: list[SnapshotImportIdentifier]
+
+
 class MergeSnapshot(_SnapshotModel):
     """Everything a merge changed, captured before it changed — enough to reverse it exactly."""
 
@@ -112,10 +133,16 @@ class MergeSnapshot(_SnapshotModel):
     absorbed_name_variants: list[SnapshotNameVariant]
     carried_name_variant_deltas: list[SnapshotNameVariantDelta]
     moved_identifiers: list[SnapshotIdentifier]
+    #: Vetoes the merge had to write on the survivor (they did not stand there before).
     carried_vetoes: list[SnapshotVeto]
+    #: Every person the absorbed record was vetoed against. The survivor's veto against each
+    #: is supported by this merge while it stands; an undo withdraws only that support.
+    inherited_vetoes: list[str] = []
     absorbed_owner_fact_ids: list[str]
     affected_candidates: list[SnapshotCandidateTransition]
     survivor_pre_merge: SnapshotSurvivor
+    #: Set on a merge an import triggered; ``None`` on an owner merge and on older events.
+    import_effects: SnapshotImportEffects | None = None
 
 
 @dataclass(frozen=True)
@@ -143,6 +170,28 @@ def _require_person(conn: sqlite3.Connection, canonical_id: str, *, live: bool) 
     return person
 
 
+def _instant(value: object) -> datetime:
+    stamp = datetime.fromisoformat(str(value))
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
+def pick_survivor(conn: sqlite3.Connection, a_id: str, b_id: str) -> tuple[str, str]:
+    """``(survivor, absorbed)`` for a merge a person confirms: the owner, else the older record.
+
+    The one rule for both the preview a person is shown and the merge that follows it, so the
+    record the preview names as kept is the record that is kept. Creation times are compared
+    as instants, not as text; a tie goes to the row stored first.
+    """
+    owner = storage.get_owner_id(conn)
+    if owner in (a_id, b_id):
+        return (a_id, b_id) if owner == a_id else (b_id, a_id)
+    rows = conn.execute(
+        "SELECT id, created_at, rowid FROM persons WHERE id IN (?, ?)", (a_id, b_id)
+    ).fetchall()
+    oldest = min(rows, key=lambda row: (_instant(row[1]), row[2]))
+    return (a_id, b_id) if str(oldest[0]) == a_id else (b_id, a_id)
+
+
 def execute_merge(
     conn: sqlite3.Connection,
     *,
@@ -158,6 +207,7 @@ def execute_merge(
     require_live: bool = True,
     pair_candidate_status: str | None = None,
     fts_available: bool = True,
+    import_effects: SnapshotImportEffects | None = None,
 ) -> MergeEvent:
     """Merge ``absorbed_id`` into ``survivor_id``: the one primitive every merge path uses.
 
@@ -213,15 +263,17 @@ def execute_merge(
     )
 
     # ── Mutate ──
-    carried_vetoes = storage.carry_person_vetoes(conn, survivor_id, absorbed_id, now)
-    variant_deltas = storage.carry_name_variants(conn, survivor_id, absorbed_id)
+    carried_vetoes, inherited_vetoes = storage.carry_person_vetoes(
+        conn, survivor_id, absorbed_id, now
+    )
+    variant_deltas = storage.carry_name_variants(conn, survivor_id, absorbed_id, now)
     for row in moved:
         storage.move_identifier_row(
             conn, int(row["seq"]), absorbed_id, survivor_id, now, step="execute_merge"
         )
     # Keep the projection replay cache truthful through the merge: stored outcomes for the
     # absorbed canonical now answer with the survivor (identity-projection-replay-contract).
-    storage.repoint_identity_projections(conn, absorbed_id, survivor_id)
+    storage.repoint_identity_projections(conn, absorbed_id, survivor_id, now)
     storage.repoint_directory_cards(conn, absorbed_id, survivor_id)
     if pair_candidate_status is not None:
         conn.execute(
@@ -268,6 +320,8 @@ def execute_merge(
             SnapshotVeto(other_canonical_id=other, reason=veto_reason, vetoed_at=now)
             for other, veto_reason in carried_vetoes
         ],
+        inherited_vetoes=inherited_vetoes,
+        import_effects=import_effects,
         absorbed_owner_fact_ids=owner_fact_ids,
         affected_candidates=[
             SnapshotCandidateTransition(
@@ -409,6 +463,18 @@ def merge_persons(
     ordered = [str(row[0]) for row in rows]
     winner_id = owner_id if owner_id in ordered else ordered[0]
     losers = [cid for cid in ordered if cid != winner_id]
+    # What this import does to the survivor after the merge, recorded on each merge event.
+    name = signal.display_name.value.strip().strip("'\"") if signal.display_name else None
+    import_effects = SnapshotImportEffects(
+        display_name=name or None,
+        added_identifiers=[
+            SnapshotImportIdentifier(
+                identifier_type=ident.identifier_type.value, normalized_value=norm_val
+            )
+            for ident, norm_val in normalized_pairs
+            if not storage.identifier_key_is_held(conn, ident.identifier_type.value, norm_val)
+        ],
+    )
 
     vetoed = 0
     for loser_id in losers:
@@ -426,6 +492,7 @@ def merge_persons(
             confidence=confidence,
             require_live=False,
             fts_available=fts_available,
+            import_effects=import_effects,
         )
     if vetoed:
         logger.info("auto_merge_skipped_veto", extra={"count": vetoed, "source": signal.source})
@@ -590,13 +657,7 @@ def accept_merge(
     if storage.person_pair_blocked(conn, a_canonical_id, b_canonical_id):
         raise InvalidCandidateStateError("An owner veto prohibits this merge.")
 
-    rows = conn.execute(
-        "SELECT id, created_at FROM persons WHERE id IN (?, ?) ORDER BY created_at ASC, rowid ASC",
-        (a_canonical_id, b_canonical_id),
-    ).fetchall()
-    winner_id, loser_id = str(rows[0][0]), str(rows[1][0])
-    if storage.get_owner_id(conn) == loser_id:
-        winner_id, loser_id = loser_id, winner_id
+    winner_id, loser_id = pick_survivor(conn, str(a_canonical_id), str(b_canonical_id))
     execute_merge(
         conn,
         survivor_id=winner_id,
@@ -665,6 +726,14 @@ def reject_merge(
     )
     # Also record canonical-level veto in the new veto_pairs table
     storage.veto_pair(
+        conn,
+        candidate["a_canonical_id"],
+        candidate["b_canonical_id"],
+        f"rejected merge candidate {candidate_id}",
+        now,
+    )
+    # Bound to each side's identity keys too, so the rejection outlives a projection rebuild.
+    storage.record_key_veto(
         conn,
         candidate["a_canonical_id"],
         candidate["b_canonical_id"],
