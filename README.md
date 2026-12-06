@@ -79,16 +79,24 @@ evidence into one confidence between 0 and 1.
 - A name's weight depends on how common it is in your own store: an uncommon full name
   counts for much more than a common one.
 - A first name alone counts for nothing, unless both records sit at one small mail domain
-  (50 people or fewer).
+  (50 people or fewer) — and only when the shared word is a first name, not a surname,
+  a role ("Support") or the organisation's own name.
+- Public mail providers are never an employer or a small context. The list ships as data
+  (`data/public_mail_domains.txt`, about 35,000 free and disposable domains); a domain
+  whose holders carry more than 50 different surnames in your store counts as public too.
 - The same surname with different first names, or "Uncle" or "Jr." on one side only, counts
-  against a match.
-- Evidence that repeats itself is counted once: a name read off a mailbox adds nothing on
-  top of that mailbox, and a phone and its WhatsApp account are one number.
+  against a match. First names that only resemble each other (one letter apart) under one
+  surname are not enough on their own.
+- Evidence that repeats itself is counted once: a name read off a mailbox both records
+  hold adds nothing on top of that mailbox, and a phone and its WhatsApp account are one
+  number. Stronger agreement never scores lower than weaker agreement.
 
 Pairs at 0.20 or higher go to the review queue (`candidates`, `review`) with the full
-explanation; a rejected pair is never proposed again. A record carrying your own name at a
-mail domain you already use is listed first as "this looks like you". Nothing in the queue
-merges until you confirm it.
+explanation, and so does every pair of people with the same full name, however common:
+it is ranked by its confidence, so a very common name lists last. Relatives, a shared
+first name and names that only sound alike stay out. A rejected pair is never proposed
+again. A record carrying your own name at a non-public mail domain already on your record
+is listed first as "this looks like you". Nothing in the queue merges until you confirm it.
 
 ## CLI
 

@@ -24,12 +24,17 @@ Rules the scorer enforces:
   the store's own counts, shrunk toward the bundled reference tables so a value seen once
   cannot dominate. A given name alone is worth nothing — unless the two records also share a
   small context (a small company's mail domain), where the weight comes from the expected
-  number of chance namesakes: given-name frequency × context size.
-* **Symmetric.** ``score_pair(a, b) == score_pair(b, a)``.
+  number of chance namesakes: given-name frequency × context size. Only a word that is
+  plausibly a given name earns it — not a surname, a role or the organisation's own name.
+* **Public mailbox providers are nobody's employer.** A listed provider, or a domain whose
+  holders carry many unrelated surnames in this store, gives no weight and no context.
+* **Monotonic.** Stronger agreement never lowers the posterior.
+* **Symmetric.** ``score_pair(a, b) == score_pair(b, a)``, whole result, ties included.
 
 The posterior is a model estimate, not a calibrated probability, and it never authorises a
 merge: only an exact hard identifier merges automatically (see ``resolution.py``). The
-scorer decides what is worth the owner's review, and explains why.
+scorer decides what is worth the owner's review (``reaches_review``: the posterior reaches
+the threshold, or the two records carry the same full name), and explains why.
 """
 
 from __future__ import annotations
