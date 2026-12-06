@@ -372,8 +372,6 @@ def _identifier_review_context(conn: sqlite3.Connection, canonical_id: str) -> l
         normalized = str(
             identifier.get("normalized_value") or identifier.get("value") or ""
         ).lower()
-        if not identifier_type or not normalized:
-            continue
         digest = hashlib.sha256(f"{identifier_type}:{normalized}".encode()).hexdigest()[:12]
         context.append(
             {
@@ -450,8 +448,6 @@ def generate_name_collision_merge_candidates(
             continue
         norm_name = normalize_name_for_scoring(name).lower()
         parts = norm_name.split()
-        if len(parts) < 2:
-            continue
         expected = full_name_expected_count(parts[0], parts[-1])
         if expected > NAME_COLLISION_REVIEW_MAX_EXPECTED:
             skipped_common_name += 1
@@ -496,9 +492,6 @@ def generate_name_collision_merge_candidates(
                 right_keys = _identifier_key_set(conn, right_id)
                 if left_keys & right_keys:
                     summary["skipped_shared_identifier"] += 1
-                    continue
-                if storage.candidate_pair_exists(conn, left_id, right_id):
-                    summary["skipped_existing"] += 1
                     continue
                 score, breakdown = score_name_only_merge(
                     str(left["preferred_name"]),
@@ -619,14 +612,9 @@ def resolve_soft_matches(
                 )
                 return existing_id
 
-            # Task 2.7: check canonical-level veto before queueing
-            # (We'll create the person then check — veto means we create without queuing)
             new_person_id = _create_person(
                 conn, signal, normalized_pairs, person_name, now, fts_available
             )
-            if storage.is_pair_vetoed(conn, existing_id, new_person_id):
-                return new_person_id
-
             merge_ops.queue_merge_candidate(conn, existing_id, new_person_id, score, breakdown, now)
             conn.execute(
                 """INSERT INTO soft_match_log
@@ -738,8 +726,6 @@ def attempt_name_only_merge(
 
     norm_name = normalize_name_for_scoring(person_name)
     parts = norm_name.split()
-    if len(parts) < 2:
-        return (None, None)
     first, last = parts[0], parts[-1]
 
     expected = full_name_expected_count(first, last)
@@ -1228,16 +1214,11 @@ def process_signal(
     # ── Soft-key lookups ───────────────────────────────
     soft_matched: list[str] = []
     for ident, norm_val in soft_pairs:
-        if ident.identifier_type.value in storage._EMAIL_IDENTIFIER_TYPES:
-            soft_matched.extend(
-                storage.lookup_email_any_type(conn, norm_val, as_of=iso_utc(ident.observed_at))
-            )
-        else:
-            cid = storage.lookup_identifier(
-                conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
-            )
-            if cid:
-                soft_matched.append(cid)
+        cid = storage.lookup_identifier(
+            conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
+        )
+        if cid:
+            soft_matched.append(cid)
 
     unique_soft = list(dict.fromkeys(soft_matched))
 
@@ -1416,8 +1397,6 @@ def _record_name_variant(
     if signal.display_name is None or signal.display_name.kind == IdentityNameKind.geo_label:
         return
     name = signal.display_name.value.strip()
-    if not name:
-        return
     # Strip quoting artifacts from older provider labels.
     name = name.strip("'\"")
     if not _is_valid_name_variant(name):
