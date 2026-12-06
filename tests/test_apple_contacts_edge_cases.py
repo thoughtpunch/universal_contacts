@@ -274,6 +274,7 @@ def test_relation_evidence_cases() -> None:
             (IdentifierType.apple_contact_id, "me"): owner,
             (IdentifierType.email, "kin@example.com"): kin,
             (IdentifierType.apple_contact_id, "fan"): fan,
+            (IdentifierType.apple_contact_id, "fan2"): CanonicalID.new(),
         },
         person=SimpleNamespace(preferred_name="Pell Ostrander"),
     )

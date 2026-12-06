@@ -968,7 +968,8 @@ def _lookup_by_name(name: str, name_map: dict[str, CanonicalID]) -> CanonicalID 
         return name_map[key]
     # Strip single-char initials (e.g. "Alice B. Example" → "alice example")
     parts = key.split()
-    filtered = [p for p in parts if len(p) > 1 or not p.replace(".", "").isalpha()]
+    bare = {p: p.replace(".", "") for p in parts}  # "b." and "b" are both initials
+    filtered = [p for p in parts if len(bare[p]) > 1 or not bare[p].isalpha()]
     if filtered and len(filtered) < len(parts):
         short_key = " ".join(filtered)
         if short_key in name_map:
