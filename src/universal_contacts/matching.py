@@ -579,46 +579,44 @@ def _norm_set(values: Iterable[str]) -> set[str]:
     return {" ".join(v.lower().split()) for v in values} - {""}
 
 
+def _small_context(
+    a: PersonEvidence, b: PersonEvidence, tables: FrequencyTables, model: MatchModel
+) -> int | None:
+    """People in the smallest small context the two records share, or ``None``.
+
+    Computed from the shared work domains alone, independently of which email level is
+    chosen: two records holding the SAME mailbox share that mailbox's domain too, so exact
+    agreement never loses the context a mere domain agreement would have had.
+    """
+    shared = _work_domains(a, tables) & _work_domains(b, tables)
+    people = min((tables.people_at(d) for d in shared), default=model.small_context_max + 1)
+    return people if people <= model.small_context_max else None
+
+
 def _email_line(
     a: PersonEvidence, b: PersonEvidence, tables: FrequencyTables, model: MatchModel
-) -> tuple[EvidenceLine, int | None]:
-    """Email / employer family. Also returns the size of the smallest shared small context."""
+) -> EvidenceLine:
+    """Email / employer family: exactly one level."""
     if _norm_set(a.emails) & _norm_set(b.emails):
-        return _line(model, "email", "exact_mailbox", "both records hold the same mailbox"), None
+        return _line(model, "email", "exact_mailbox", "both records hold the same mailbox")
     domains_a, domains_b = _work_domains(a, tables), _work_domains(b, tables)
     shared = domains_a & domains_b
     if shared:
         people = min(tables.people_at(d) for d in shared)
-        if people <= model.small_context_max:
-            return (
-                _line(
-                    model,
-                    "email",
-                    "same_small_domain",
-                    f"different mailboxes at one mail domain held by {people} people",
-                ),
-                people,
-            )
-        return (
-            _line(
-                model,
-                "email",
-                "same_large_domain",
-                f"different mailboxes at one mail domain held by {people} people",
-            ),
-            None,
+        level = "same_small_domain" if people <= model.small_context_max else "same_large_domain"
+        return _line(
+            model,
+            "email",
+            level,
+            f"different mailboxes at one mail domain held by {people} people",
         )
     orgs_a, orgs_b = _norm_set(a.orgs), _norm_set(b.orgs)
     if orgs_a & orgs_b:
-        return _line(model, "email", "same_employer", "both records name the same employer"), None
+        return _line(model, "email", "same_employer", "both records name the same employer")
     if (domains_a or orgs_a) and (domains_b or orgs_b):
-        return (
-            _line(model, "email", "conflict", "work mail domains and employers all differ"),
-            None,
-        )
-    return (
-        _neutral("email", "not_comparable", "no comparable work mailbox or employer on both sides"),
-        None,
+        return _line(model, "email", "conflict", "work mail domains and employers all differ")
+    return _neutral(
+        "email", "not_comparable", "no comparable work mailbox or employer on both sides"
     )
 
 
@@ -873,7 +871,8 @@ def score_pair(
     model: MatchModel = DEFAULT_MODEL,
 ) -> MatchResult:
     """Score two records. Pure, deterministic, symmetric."""
-    email_line, context_people = _email_line(a, b, tables, model)
+    email_line = _email_line(a, b, tables, model)
+    context_people = _small_context(a, b, tables, model)
     phone_line = _phone_line(a, b, model)
     account_line = _account_line(a, b, model)
     city_line = _city_line(a, b, model, max(phone_line.weight, 0.0))

@@ -615,6 +615,38 @@ def test_name_parsed_from_one_shared_mailbox_scores_as_the_mailbox_alone() -> No
     assert not matching.reaches_review(result)
 
 
+def test_same_mailbox_scores_at_least_as_high_as_two_mailboxes_at_its_domain() -> None:
+    """Review #21, through storage: a full name and a bare given name, independently written
+    down, at one small company. Sharing the mailbox itself must not score below sharing only
+    the domain. (Neither name is the mailbox's local part, so neither is mailbox-derived.)"""
+
+    def score(second_type: str, second_mailbox: str) -> matching.MatchResult:
+        engine = make_engine()
+        a = bare_person(
+            engine,
+            "00000000-0000-4000-8000-0000000000b1",
+            "Liora Quillmere",
+            "contacts",
+            ("email", "lq@quillworks.example"),
+        )
+        b = bare_person(
+            engine,
+            "00000000-0000-4000-8000-0000000000b2",
+            "Liora",
+            "chat",
+            (second_type, second_mailbox),
+        )
+        conn = engine._conn_or_raise()
+        return resolution._score_candidate(conn, resolution.match_context(conn), a, b)[0]
+
+    domain_only = score("email", "frontdesk@quillworks.example")
+    same_mailbox = score("calendar_email", "lq@quillworks.example")
+    assert domain_only.line("email").level == "same_small_domain"  # type: ignore[union-attr]
+    assert same_mailbox.line("email").level == "exact_mailbox"  # type: ignore[union-attr]
+    assert same_mailbox.line("name").level == "given_only_small_context"  # type: ignore[union-attr]
+    assert same_mailbox.posterior > domain_only.posterior >= matching.REVIEW_THRESHOLD
+
+
 def test_whatsapp_privacy_id_with_a_phone_numbers_digits_is_not_that_phone() -> None:
     """Review #20: an ``@lid`` account id is not a telephone number, whatever its digits."""
     engine = make_engine()

@@ -212,6 +212,64 @@ def test_adding_agreement_never_lowers_and_disagreement_never_raises() -> None:
     assert conflict < base
 
 
+def test_exact_mailbox_never_scores_below_two_mailboxes_at_one_small_domain() -> None:
+    """Review #21: stronger agreement must not lower the posterior.
+
+    A full name and a bare given name at two mailboxes of one 12-person domain scored 0.569;
+    making the second mailbox the SAME mailbox dropped the pair to 0.010, because the exact
+    mailbox level threw away the small context that gave the given name its weight.
+    """
+    table = FrequencyTables(population=5000, domain_people={"quillworks.example": 12})
+    full = person("Liora Quillmere", emails=("liora@quillworks.example",))
+    two_mailboxes = score_pair(full, person("Liora", emails=("lq@quillworks.example",)), table)
+    same_mailbox = score_pair(full, person("Liora", emails=("liora@quillworks.example",)), table)
+
+    assert round(two_mailboxes.posterior, 3) == 0.569
+    assert levels(two_mailboxes)["email"] == "same_small_domain"
+    assert levels(same_mailbox)["email"] == "exact_mailbox"
+    # The shared small context is still there when the mailbox itself is shared.
+    assert levels(same_mailbox)["name"] == levels(two_mailboxes)["name"]
+    assert weights(same_mailbox)["name"] == weights(two_mailboxes)["name"]
+    assert same_mailbox.posterior > two_mailboxes.posterior
+
+
+@pytest.mark.parametrize(
+    "domain", ["quillworks.example", "bigco.example", "mail.example", "unseen.example"]
+)
+@pytest.mark.parametrize(
+    ("name_a", "name_b"),
+    [
+        ("Liora Quillmere", "Liora"),
+        ("Liora Quillmere", "Liora Quillmere"),
+        ("Liora", "Liora"),
+        ("Liora Quillmere", "Lia Quillmere"),
+        ("Liora Quillmere", "Maren Quillmere"),
+        ("Liora Quillmere", "Maren Vantrask"),
+        ("Liora Quillmere", "liora@quillworks.example"),
+    ],
+)
+def test_email_agreement_ladder_is_monotonic(domain: str, name_a: str, name_b: str) -> None:
+    """Different domains < no mailbox < one shared domain < the same mailbox, for any names."""
+    table = FrequencyTables(
+        population=5000,
+        domain_people={"quillworks.example": 12, "bigco.example": 900, "mail.example": 3000},
+        public_domains=PUBLIC,
+    )
+
+    def score(emails_a: tuple[str, ...], emails_b: tuple[str, ...]) -> float:
+        pair = person(name_a, emails=emails_a), person(name_b, emails=emails_b)
+        return score_pair(*pair, table).posterior
+
+    ladder = [
+        score((f"a@{domain}",), ("b@elsewhere.example",)),
+        score((), ()),
+        score((f"a@{domain}",), (f"b@{domain}",)),
+        score((f"a@{domain}",), (f"a@{domain}",)),
+    ]
+    assert ladder == sorted(ladder)
+    assert ladder[-1] > ladder[1]
+
+
 def test_missing_evidence_is_zero_not_negative() -> None:
     result = score_pair(person("Zorvan Quillabrook", phones=("+15550100",)), person(), tables())
     assert all(weight == 0.0 for weight in weights(result).values())
