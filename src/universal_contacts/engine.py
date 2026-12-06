@@ -2966,34 +2966,13 @@ class PeopleEngine(BaseEngine):
         event with a pre-merge snapshot is appended, so the merge can be undone
         (:meth:`preview_undo` / :meth:`undo_merge`). ``override_veto`` lets the owner merge a
         pair an earlier veto blocks; the override is recorded as a ``veto_override`` correction.
+        The ``merge`` correction's ``new_value`` is the merge event ID.
 
         Raises:
             PersonNotFoundError: either ID not found or inactive.
             MergeError: A==B, B is the owner, or a veto blocks the pair.
 
         """
-        return self._merge_persons(
-            person_id_a,
-            person_id_b,
-            reason,
-            source,
-            precondition=precondition,
-            confirmation_token=confirmation_token,
-            override_veto=override_veto,
-        )[0]
-
-    def _merge_persons(
-        self,
-        person_id_a: str,
-        person_id_b: str,
-        reason: str,
-        source: str,
-        *,
-        precondition: Callable[[], None] | None = None,
-        confirmation_token: str | None = None,
-        override_veto: bool = False,
-    ) -> tuple[str, str]:
-        """:meth:`merge_persons`, returning ``(correction_id, merge_event_id)``."""
         if person_id_a == person_id_b:
             raise MergeError(
                 "Cannot merge a person into themselves.",
@@ -3072,7 +3051,7 @@ class PeopleEngine(BaseEngine):
                 "veto_overridden": bool(overridden),
             },
         )
-        return correction_id, event.event_id
+        return correction_id
 
     # ── Merge provenance and undo ─────────────────────────────────────────────
 
@@ -3091,22 +3070,14 @@ class PeopleEngine(BaseEngine):
         """The merges this person was party to, newest first, each with a one-line summary."""
         return merge_undo.person_merge_provenance(self._conn_or_raise(), canonical_id)
 
-    def get_merge_history_rows(self, reference: str) -> tuple[str, str, list[dict[str, Any]]]:
-        """``(canonical_id, name, merge_log rows)`` for a person, live or merged away.
+    def get_merge_history_for_person(self, canonical_id: str) -> list[dict[str, Any]]:
+        """Every ``merge_log`` row naming this person, newest first — merges, splits and undos.
 
-        Unlike most lookups this also accepts the canonical ID (or ID prefix) of a person who
-        was merged into someone else: their history is exactly what the caller is asking for.
+        Works for a person who was merged away too (their history is the point). Each row
+        carries its ``event_id``, ``source``, ``identifiers_moved``, ``undone_by_event_id`` and
+        ``can_undo``.
         """
-        conn = self._conn_or_raise()
-        try:
-            canonical_id = self.require_person_id(reference)
-        except PersonNotFoundError:
-            match = storage.find_person_id_any_state(conn, reference.strip())
-            if match is None:
-                raise
-            canonical_id = match
-        name = storage.person_names(conn, [canonical_id])[canonical_id]
-        return canonical_id, name, storage.get_merge_history_for_canonical(conn, canonical_id)
+        return merge_undo.history_rows(self._conn_or_raise(), canonical_id)
 
     def preview_undo(self, merge_event_id: str) -> dict[str, Any]:
         """Describe what undoing one merge would restore, without writing anything.

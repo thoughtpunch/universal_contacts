@@ -497,6 +497,14 @@ def undo_merge(
     }
 
 
+def history_rows(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
+    """One person's raw ``merge_log`` history (merges, splits, undos) plus undo status."""
+    rows = storage.get_merge_history_for_canonical(conn, canonical_id)
+    for row in rows:
+        row["can_undo"] = _evaluate(conn, str(row["event_id"])).plan is not None
+    return rows
+
+
 def _moved_count(event: dict[str, Any]) -> int | None:
     raw = event["pre_merge_snapshot_json"]
     return len(json.loads(raw)["moved_identifiers"]) if raw else None

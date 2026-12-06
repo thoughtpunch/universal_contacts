@@ -10,8 +10,10 @@ client support:
    either record changed in between (an identifier added, a rename, an intervening merge), the
    token no longer matches and nothing is written.
 
-A pair the owner previously declared distinct (a veto) is reported as blocked and gets no token:
-this module never overrides an earlier owner decision.
+A pair the owner previously declared distinct (a veto, including the veto an undone merge leaves
+behind) is reported as blocked and gets no token. Only an explicit ``override_veto=True`` from
+the owner lifts that: the preview then shows the earlier reason, the override is bound into the
+token, and the merge records a ``veto_override`` correction.
 """
 
 from __future__ import annotations
@@ -42,11 +44,14 @@ def _person_view(person: PersonSummary) -> dict[str, Any]:
     }
 
 
-def _merge_state(engine: PeopleEngine, keep_id: str, merge_id: str) -> dict[str, Any]:
+def _merge_state(
+    engine: PeopleEngine, keep_id: str, merge_id: str, *, overriding: bool
+) -> dict[str, Any]:
     """Everything else the merge reads or rewrites, so a change to any of it voids the token."""
     conn = engine._conn_or_raise()
     ids = (keep_id, merge_id)
     return {
+        "override_veto": overriding,
         "owner": storage.get_owner_id(conn),
         "names": sorted(
             (str(r[0]), str(r[1]))
@@ -100,8 +105,14 @@ def _discard(fn: Any) -> Any:
     return run
 
 
-def preview_merge(engine: PeopleEngine, reference_a: str, reference_b: str) -> dict[str, Any]:
-    """Describe the merge of two people without writing anything."""
+def preview_merge(
+    engine: PeopleEngine, reference_a: str, reference_b: str, *, override_veto: bool = False
+) -> dict[str, Any]:
+    """Describe the merge of two people without writing anything.
+
+    ``override_veto`` is the owner saying "I know I marked these as different (or undid this
+    merge); merge them anyway". It only has an effect on a vetoed pair.
+    """
     a = engine.resolve_reference(reference_a)
     b = engine.resolve_reference(reference_b)
     if a.canonical_id == b.canonical_id:
@@ -110,28 +121,36 @@ def preview_merge(engine: PeopleEngine, reference_a: str, reference_b: str) -> d
     keep, merge = _survivor_first(engine, a, b)
     keep_view, merge_view = _person_view(keep), _person_view(merge)
     conn = engine._conn_or_raise()
-    blocked = (
-        _BLOCKED_VETO
-        if storage.person_pair_blocked(conn, keep_view["canonical_id"], merge_view["canonical_id"])
-        else None
-    )
+    keep_id, merge_id = keep_view["canonical_id"], merge_view["canonical_id"]
+    vetoed = storage.person_pair_blocked(conn, keep_id, merge_id)
+    overriding = vetoed and override_veto
+    blocked = _BLOCKED_VETO if vetoed and not overriding else None
     moving = [i for i in merge_view["identifiers"] if i not in keep_view["identifiers"]]
+    summary = (
+        f"Merge {merge_view['preferred_name']!r} into {keep_view['preferred_name']!r}: "
+        f"{len(moving)} identifier(s) move and one person remains."
+    )
+    veto_override = None
+    if overriding:
+        reasons = storage.pair_veto_reasons(conn, keep_id, merge_id)
+        veto_override = {"reasons": reasons}
+        summary += " This overrides your earlier decision that they are different people: " + (
+            "; ".join(reasons) + "."
+        )
     return {
         "blocked": blocked,
         "keep": keep_view,
         "merge": merge_view,
         "result_name": keep_view["preferred_name"],
         "identifiers_moving": moving,
-        "summary": (
-            f"Merge {merge_view['preferred_name']!r} into {keep_view['preferred_name']!r}: "
-            f"{len(moving)} identifier(s) move and one person remains."
-        ),
+        "veto_override": veto_override,
+        "summary": summary,
         "confirmation_token": None
         if blocked
         else _token(
             keep_view,
             merge_view,
-            _merge_state(engine, keep_view["canonical_id"], merge_view["canonical_id"]),
+            _merge_state(engine, keep_id, merge_id, overriding=overriding),
         ),
     }
 
@@ -143,15 +162,17 @@ def confirm_merge(
     confirmation_token: str,
     *,
     source: str,
+    override_veto: bool = False,
 ) -> dict[str, Any]:
     """Merge the pair previewed with ``confirmation_token``; refuse if anything changed.
 
     The token is checked twice: once up front (a cheap early refusal) and again under the
-    merge's write lock, so no write can land between the check and the merge.
+    merge's write lock, so no write can land between the check and the merge. Pass the same
+    ``override_veto`` the preview was made with.
     """
 
     def check() -> dict[str, Any]:
-        preview = preview_merge(engine, reference_a, reference_b)
+        preview = preview_merge(engine, reference_a, reference_b, override_veto=override_veto)
         if preview["blocked"]:
             raise MergeError(
                 preview["blocked"],
@@ -177,9 +198,16 @@ def confirm_merge(
         "Owner confirmed these are the same person",
         source,
         precondition=_discard(check),
+        confirmation_token=str(confirmation_token),
+        override_veto=preview["veto_override"] is not None,
     )
+    # The merge correction points at the merge event it recorded (what an undo takes).
+    merge_event_id = engine._conn_or_raise().execute(
+        "SELECT new_value FROM corrections WHERE correction_id = ?", (correction_id,)
+    ).fetchone()[0]
     return {
         "canonical_id": keep_id,
         "merged_canonical_id": merge_id,
         "correction_id": correction_id,
+        "merge_event_id": merge_event_id,
     }

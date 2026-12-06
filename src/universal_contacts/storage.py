@@ -2087,15 +2087,6 @@ def person_names(conn: sqlite3.Connection, canonical_ids: Collection[str]) -> di
     return {str(row[0]): str(row[1]) for row in rows}
 
 
-def find_person_id_any_state(conn: sqlite3.Connection, prefix: str) -> str | None:
-    """Resolve a UUID prefix among ALL person rows (merged-away ones still have history)."""
-    prefix = prefix.lower()
-    if len(prefix) < MIN_ID_PREFIX or any(char not in "0123456789abcdef-" for char in prefix):
-        return None
-    rows = conn.execute("SELECT id FROM persons WHERE id LIKE ? LIMIT 2", (prefix + "%",)).fetchall()
-    return str(rows[0][0]) if len(rows) == 1 else None
-
-
 def get_merge_history_for_canonical(
     conn: sqlite3.Connection,
     canonical_id: str,
@@ -2136,7 +2127,9 @@ def get_merge_history_for_canonical(
                 "contact_ids_snapshot": json.loads(snapshot_raw) if snapshot_raw else [],
                 "event_id": row[7],
                 "source": row[8],
-                "has_snapshot": row[9] is not None,
+                "identifiers_moved": (
+                    len(json.loads(row[9])["moved_identifiers"]) if row[9] else None
+                ),
                 "undone_by_event_id": row[10],
             }
         )

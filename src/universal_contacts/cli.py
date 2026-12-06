@@ -852,6 +852,8 @@ def show_person(
     facts = engine.get_owner_facts(cid_str)
     result["is_owner"] = is_owner
     result["owner_facts"] = facts
+    provenance = engine.get_person_merge_provenance(cid_str)
+    result["merge_provenance"] = provenance
 
     if as_json:
         click.echo(_jdump(result))
@@ -871,6 +873,10 @@ def show_person(
                 peer = fact["other_person_id"] if fact["person_id"] == cid_str else fact["person_id"]
                 detail = f" [{peer}]" if peer else ""
                 click.echo(f"    {fact['kind']} {fact['value'] or ''}{detail}".rstrip())
+        if provenance:
+            click.echo("\n  Merge provenance:")
+            for merge_event in provenance:
+                click.echo(f"    {merge_event['summary']}  [{merge_event['event_id']}]")
         if calendar_appearances:
             click.echo(f"\n  Calendar appearances ({len(calendar_appearances)} events):")
             for app in calendar_appearances:
@@ -1268,7 +1274,7 @@ def accept(candidate_id: str, db_path: str | None, as_json: bool) -> None:
 
     engine = _make_engine(db_path)
     try:
-        winner = engine.accept_merge(candidate_id)
+        winner = engine.accept_merge(candidate_id, source="cli")
     except CandidateNotFoundError:
         click.echo(f"Candidate not found: {candidate_id}", err=True)
         sys.exit(1)
@@ -1422,7 +1428,7 @@ def merge(candidate_id: str, db_path: str | None, as_json: bool) -> None:
 
     engine = _make_engine(db_path)
     try:
-        winner = engine.accept_merge(candidate_id)
+        winner = engine.accept_merge(candidate_id, source="cli")
     except CandidateNotFoundError:
         click.echo(f"Candidate not found: {candidate_id}", err=True)
         sys.exit(1)
@@ -1532,23 +1538,31 @@ def rebuild(confirmed: bool, db_path: str | None) -> None:
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def history(canonical_id: str, db_path: str | None, as_json: bool) -> None:
-    """Show full merge provenance for a person (by canonical ID prefix).
+    """Show full merge provenance for a person.
 
-    Displays every merge this person was party to — who was absorbed, when,
-    with what confidence, and which source contact IDs were involved.
-    The contact_ids_snapshot values are what you pass to 'universal-contacts split'
-    to undo a specific merge.
+    CANONICAL_ID may be a canonical ID or prefix (a merged-away person's too), an email, a
+    phone, or an exact name. Displays every merge this person was party to — who was
+    absorbed, when, by what, with what confidence — and each event's ID. Pass an event ID
+    marked [undoable] to 'universal-contacts undo-merge' to reverse that merge exactly;
+    'universal-contacts split' carves selected identifiers off instead.
     """
     import universal_contacts.storage as _storage
+    from universal_contacts.errors import AmbiguousReferenceError, PersonNotFoundError
 
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
 
-    cid = _resolve_canonical(conn, canonical_id)
+    try:
+        cid = engine.require_person_id(canonical_id)
+    except AmbiguousReferenceError as exc:
+        raise click.ClickException(str(exc)) from exc
+    except PersonNotFoundError:
+        # A merged-away person is not an active reference, but their history is the point.
+        cid = _resolve_canonical(conn, canonical_id)
     person = _storage.get_person(conn, cid)
     name = person["preferred_name"] if person else cid
 
-    rows = _storage.get_merge_history_for_canonical(conn, cid)
+    rows = engine.get_merge_history_for_person(cid)
 
     if as_json:
         click.echo(_jdump(rows))
@@ -1569,9 +1583,89 @@ def history(canonical_id: str, db_path: str | None, as_json: bool) -> None:
             direction = f"absorbed into [{row['merged_into_canonical_id'][:8]}…]"
         click.echo(f"  {date}  {mtype}  {conf}  {direction}")
         click.echo(f"             reason: {row['reason']}")
+        status = (
+            "  [undone]" if row["undone_by_event_id"] else "  [undoable]" if row["can_undo"] else ""
+        )
+        click.echo(
+            f"             event: {row['event_id']}  source: {row['source'] or '—'}{status}"
+        )
+        if row["identifiers_moved"] is not None:
+            click.echo(f"             identifiers_moved: {row['identifiers_moved']}")
         snapshot = row["contact_ids_snapshot"]
         if snapshot:
             click.echo(f"             contact_ids: {', '.join(snapshot)}")
+
+
+@cli.command("merges")
+@click.option("--person", "reference", default=None, help="Only merges in this person's lineage.")
+@click.option("--limit", default=20, show_default=True, help="Max merge events to show.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def merges_cmd(reference: str | None, limit: int, as_json: bool) -> None:
+    """List recent merges, newest first: who was merged into whom, by what, and its status.
+
+    Use an event ID with 'universal-contacts undo-merge' to reverse that merge.
+    """
+    engine = _make_engine()
+    try:
+        merges = engine.list_merges(reference, limit=limit)
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    if as_json:
+        click.echo(_jdump(merges))
+        return
+    if not merges:
+        click.echo("No merges recorded.")
+        return
+    for merge_event in merges:
+        status = "undone" if merge_event["undone_by_event_id"] else "active"
+        absorbed, survivor = merge_event["absorbed"], merge_event["survivor"]
+        click.echo(
+            f"{merge_event['event_id']}  {str(merge_event['merged_at'])[:10]}  "
+            f"{(merge_event['merge_type'] or 'unknown'):<16}  "
+            f"{(merge_event['source'] or '—'):<16}  {status}"
+            f"{'  [undoable]' if merge_event['can_undo'] else ''}"
+        )
+        click.echo(
+            f"    {absorbed['preferred_name'] or absorbed['canonical_id']} -> "
+            f"{survivor['preferred_name'] or survivor['canonical_id']}  ({merge_event['reason']})"
+        )
+
+
+@cli.command("undo-merge")
+@click.argument("event_id")
+@click.option("--reason", default="Owner undid merge", show_default=True, help="Why (recorded).")
+@click.option("--yes", is_flag=True, help="Undo without asking (scripts).")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def undo_merge_cmd(event_id: str, reason: str, yes: bool, as_json: bool) -> None:
+    """Undo one merge exactly, after showing what will be restored.
+
+    EVENT_ID comes from 'universal-contacts merges' or 'history'. The merged-away person
+    returns with exactly the identifiers that came from them; the two are then marked as
+    different people so a later import does not merge them again.
+    """
+    engine = _make_engine()
+    try:
+        preview = engine.preview_undo(event_id)
+        if preview["blocked"]:
+            actions = "".join(f"\n  {c['code']}: {c['user_action']}" for c in preview["conflicts"])
+            raise click.ClickException(f"Not undone: {preview['blocked']}{actions}")
+        if not as_json:
+            click.echo(preview["summary"])
+            for identifier in preview["identifiers_returning"]:
+                click.echo(f"    returns: {identifier}")
+        if not yes and not click.confirm("Undo this merge?", default=False):
+            raise click.ClickException("Not undone.")
+        result = engine.undo_merge(
+            event_id, preview["confirmation_token"], source="cli", reason=reason
+        )
+    except UniversalContactsError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(
+        _jdump(result)
+        if as_json
+        else f"Undone. Restored {result['restored_canonical_id']} "
+        f"({result['identifiers_restored']} identifier(s)); undo event {result['undo_event_id']}"
+    )
 
 
 @cli.command("split")
@@ -1844,8 +1938,15 @@ def export_cmd(format: ContactFormat) -> None:
 @click.argument("person_a")
 @click.argument("person_b")
 @click.option("--yes", is_flag=True, help="Merge without asking (scripts).")
+@click.option(
+    "--override-veto",
+    is_flag=True,
+    help="Merge even though you marked these as different people or un-merged them before.",
+)
 @click.option("--json", "as_json", is_flag=True, help="Output JSON.")
-def same_person_cmd(person_a: str, person_b: str, yes: bool, as_json: bool) -> None:
+def same_person_cmd(
+    person_a: str, person_b: str, yes: bool, override_veto: bool, as_json: bool
+) -> None:
     """Merge two people you know are the same, after showing what will happen.
 
     PERSON_A and PERSON_B may be a canonical ID, email, phone, or exact name or alias.
@@ -1854,7 +1955,7 @@ def same_person_cmd(person_a: str, person_b: str, yes: bool, as_json: bool) -> N
 
     engine = _make_engine()
     try:
-        preview = preview_merge(engine, person_a, person_b)
+        preview = preview_merge(engine, person_a, person_b, override_veto=override_veto)
         if preview["blocked"]:
             raise click.ClickException(f"Not merged: {preview['blocked']}")
         if not as_json:
@@ -1867,7 +1968,12 @@ def same_person_cmd(person_a: str, person_b: str, yes: bool, as_json: bool) -> N
         if not yes and not click.confirm("Merge them?", default=False):
             raise click.ClickException("Not merged.")
         result = confirm_merge(
-            engine, person_a, person_b, preview["confirmation_token"], source="cli"
+            engine,
+            person_a,
+            person_b,
+            preview["confirmation_token"],
+            source="cli",
+            override_veto=override_veto,
         )
     except UniversalContactsError as exc:
         raise click.ClickException(str(exc)) from exc
