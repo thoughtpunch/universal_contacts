@@ -10,32 +10,15 @@ Tracing can be re-added behind this same seam without touching call sites.
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
 import logging.handlers
 from collections.abc import Callable
-from contextvars import ContextVar
 from typing import Any
-from uuid import UUID
 
 #: Root logger name for the whole package.
 LOGGER_NAME = "universal_contacts"
 
 _boundary_logger = logging.getLogger(f"{LOGGER_NAME}.boundary")
-
-# Context variable for correlation ID propagation
-_correlation_id: ContextVar[str | None] = ContextVar("correlation_id", default=None)
-
-
-def set_correlation_id(correlation_id: UUID | str | None) -> None:
-    """Set the current correlation ID in context."""
-    _correlation_id.set(str(correlation_id) if correlation_id is not None else None)
-
-
-def current_correlation_id() -> str | None:
-    """Return the current correlation ID or None."""
-    return _correlation_id.get()
-
 
 def _resolve_level(config: Any) -> int:
     raw = config if isinstance(config, str) else getattr(config, "log_level", None)
@@ -79,20 +62,11 @@ def setup_logging(
 
 
 def log_boundary[F: Callable[..., Any]](func: F) -> F:
-    """Wrap a public Protocol method with a DEBUG boundary log (sync or async).
+    """Wrap a public Protocol method with a DEBUG boundary log.
 
     Exceptions propagate unmodified.
     """
     span_name = f"{func.__module__}.{func.__qualname__}"
-
-    if inspect.iscoroutinefunction(func):
-
-        @functools.wraps(func)
-        async def async_wrapper(*args: Any, **kwargs: Any) -> Any:
-            _boundary_logger.debug(span_name)
-            return await func(*args, **kwargs)
-
-        return async_wrapper  # type: ignore[return-value]
 
     @functools.wraps(func)
     def sync_wrapper(*args: Any, **kwargs: Any) -> Any:
