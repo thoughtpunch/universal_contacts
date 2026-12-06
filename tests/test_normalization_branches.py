@@ -1,4 +1,4 @@
-"""Branch coverage for the deterministic normalizers, classifier and name-only scorer."""
+"""Branch coverage for the deterministic normalizers and classifier."""
 
 from __future__ import annotations
 
@@ -10,7 +10,6 @@ from universal_contacts.classification import classify_entity_kind
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.normalization import normalize, normalize_email
 from universal_contacts.schemas.identity import EntityKind, IdentifierType, RawIdentifier
-from universal_contacts.scoring import score_name_only_merge
 
 NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -92,20 +91,3 @@ def test_calendar_only_personal_mailbox_stays_person() -> None:
         "Quill Orvane", [_ident(IdentifierType.calendar_email, "quill@calendar.example")]
     )
     assert kind is EntityKind.person
-
-
-# ── scoring ───────────────────────────────────────────────────────────────────
-
-
-def test_name_only_score_for_unparseable_name_is_zero() -> None:
-    score, breakdown = score_name_only_merge("\U0001f642", "Quill Orvane")
-    assert score == 0.0
-    assert breakdown["rarity_weight"] == 0.0
-    assert breakdown["expected_count"] == 0.0
-
-
-def test_name_only_score_single_token_name_uses_first_name_rarity() -> None:
-    score, breakdown = score_name_only_merge("Quillon", "Quillon")
-    assert breakdown["name_similarity"] == pytest.approx(1.0)
-    assert breakdown["rarity_weight"] > 0.0
-    assert score == pytest.approx(breakdown["final_score"])

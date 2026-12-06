@@ -165,10 +165,29 @@ def test_scoring_is_deterministic_and_symmetric() -> None:
             score_pair(b, a, table),
         )
         assert forward == again
-        assert forward.posterior == backward.posterior
-        assert levels(forward) == levels(backward)
-        assert forward.flags == backward.flags
+        # The whole result — posterior, every line's level, weight and wording, the flags.
+        assert forward == backward
         assert 0.0 < forward.posterior < 1.0
+
+
+def test_tied_name_comparisons_explain_themselves_the_same_way_in_both_directions() -> None:
+    """Two name pairs tie on weight and level; one involves a mailbox-derived name.
+
+    Which of the tied pairs is reported must not depend on argument order, or the
+    ``mailbox_derived_name`` flag flips when the two records are swapped.
+    """
+    one = person(
+        NameObservation("Alice Vantrask", "email_local_part", "mailbox"),
+        NameObservation("Zereli Quillmere", "contacts"),
+    )
+    other = person("Vantrask, Alice", "Quillmere, Zereli")
+    table = FrequencyTables()
+    forward, backward = score_pair(one, other, table), score_pair(other, one, table)
+    assert forward == backward
+    # The tie goes to the independently observed name, whichever side it is on.
+    assert "mailbox_derived_name" not in forward.flags
+    shuffled = dataclasses.replace(one, names=tuple(reversed(one.names)))
+    assert score_pair(shuffled, other, table) == forward
 
 
 def test_adding_agreement_never_lowers_and_disagreement_never_raises() -> None:
@@ -191,6 +210,64 @@ def test_adding_agreement_never_lowers_and_disagreement_never_raises() -> None:
         table,
     ).posterior
     assert conflict < base
+
+
+def test_exact_mailbox_never_scores_below_two_mailboxes_at_one_small_domain() -> None:
+    """Review #21: stronger agreement must not lower the posterior.
+
+    A full name and a bare given name at two mailboxes of one 12-person domain scored 0.569;
+    making the second mailbox the SAME mailbox dropped the pair to 0.010, because the exact
+    mailbox level threw away the small context that gave the given name its weight.
+    """
+    table = FrequencyTables(population=5000, domain_people={"quillworks.example": 12})
+    full = person("Liora Quillmere", emails=("liora@quillworks.example",))
+    two_mailboxes = score_pair(full, person("Liora", emails=("lq@quillworks.example",)), table)
+    same_mailbox = score_pair(full, person("Liora", emails=("liora@quillworks.example",)), table)
+
+    assert round(two_mailboxes.posterior, 3) == 0.569
+    assert levels(two_mailboxes)["email"] == "same_small_domain"
+    assert levels(same_mailbox)["email"] == "exact_mailbox"
+    # The shared small context is still there when the mailbox itself is shared.
+    assert levels(same_mailbox)["name"] == levels(two_mailboxes)["name"]
+    assert weights(same_mailbox)["name"] == weights(two_mailboxes)["name"]
+    assert same_mailbox.posterior > two_mailboxes.posterior
+
+
+@pytest.mark.parametrize(
+    "domain", ["quillworks.example", "bigco.example", "mail.example", "unseen.example"]
+)
+@pytest.mark.parametrize(
+    ("name_a", "name_b"),
+    [
+        ("Liora Quillmere", "Liora"),
+        ("Liora Quillmere", "Liora Quillmere"),
+        ("Liora", "Liora"),
+        ("Liora Quillmere", "Lia Quillmere"),
+        ("Liora Quillmere", "Maren Quillmere"),
+        ("Liora Quillmere", "Maren Vantrask"),
+        ("Liora Quillmere", "liora@quillworks.example"),
+    ],
+)
+def test_email_agreement_ladder_is_monotonic(domain: str, name_a: str, name_b: str) -> None:
+    """Different domains < no mailbox < one shared domain < the same mailbox, for any names."""
+    table = FrequencyTables(
+        population=5000,
+        domain_people={"quillworks.example": 12, "bigco.example": 900, "mail.example": 3000},
+        public_domains=PUBLIC,
+    )
+
+    def score(emails_a: tuple[str, ...], emails_b: tuple[str, ...]) -> float:
+        pair = person(name_a, emails=emails_a), person(name_b, emails=emails_b)
+        return score_pair(*pair, table).posterior
+
+    ladder = [
+        score((f"a@{domain}",), ("b@elsewhere.example",)),
+        score((), ()),
+        score((f"a@{domain}",), (f"b@{domain}",)),
+        score((f"a@{domain}",), (f"a@{domain}",)),
+    ]
+    assert ladder == sorted(ladder)
+    assert ladder[-1] > ladder[1]
 
 
 def test_missing_evidence_is_zero_not_negative() -> None:
@@ -352,14 +429,53 @@ def test_term_frequency_ranks_exact_full_names_by_rarity() -> None:
     rare = score_pair(person("Zorvan Quillabrook"), person("Zorvan Quillabrook"), table)
     common = score_pair(person("John Smith"), person("John Smith"), table)
     assert rare.posterior > common.posterior
-    assert matching.reaches_review(rare)
-    assert not matching.reaches_review(common)
+    assert rare.posterior >= matching.REVIEW_THRESHOLD > common.posterior
 
     # The same rare name carried by many local records reads as common in THIS store.
     crowd = [person("Zorvan Quillabrook") for _ in range(40)]
     crowded = score_pair(crowd[0], crowd[1], tables(*crowd))
     assert crowded.posterior < rare.posterior
     assert "full name on 40 of 40 people" in crowded.line("name").why  # type: ignore[union-attr]
+
+
+def test_every_exact_full_name_pair_reaches_review_ranked_by_rarity() -> None:
+    """Owner decision: an exact full-name pair is always worth a look. A very common name
+    ranks low — its posterior stays far below the threshold — but it is not dropped."""
+    table = tables()
+    rare = score_pair(person("Zorvan Quillabrook"), person("Zorvan Quillabrook"), table)
+    common = score_pair(person("John Smith"), person("John Smith"), table)
+    squashed = score_pair(person("johnsmith"), person("John Smith"), table)
+    reordered = score_pair(person("Smith, John"), person("Dr. John Smith"), table)
+
+    assert common.posterior < matching.REVIEW_THRESHOLD < rare.posterior
+    for result in (rare, common, squashed, reordered):
+        assert matching.EXACT_FULL_NAME_FLAG in result.flags
+        assert matching.reaches_review(result)
+    # The exemption is for the exact name only. Everything weaker still needs the threshold.
+    for a, b in [
+        ("John Smith", "Jack Smith"),  # nickname
+        ("John Smith", "Jon Smyth"),  # sounds alike
+        ("John Smith", "Mary Smith"),  # relatives
+        ("John", "John Smith"),  # given name only
+        ("John", "John"),
+        ("Tim Smith", "Tom Smith"),  # phonetic resemblance
+        ("John Smith", "John Smith Jr."),  # a generational title: two records
+        ("Uncle John Smith", "John Smith"),
+    ]:
+        result = score_pair(person(a), person(b), table)
+        assert matching.EXACT_FULL_NAME_FLAG not in result.flags, (a, b)
+        assert not matching.reaches_review(result), (a, b)
+
+
+def test_exact_full_name_is_flagged_whichever_name_pair_scores_best() -> None:
+    """One record's exact namesake variant must be seen even when another of its names
+    produces the heavier line (a given name inside a small shared context)."""
+    table = FrequencyTables(population=5000, domain_people={"quillworks.example": 12})
+    a = person("John Smith", "Zorvan", emails=("a@quillworks.example",))
+    b = person("John Smith", "Zorvan Quillabrook", emails=("b@quillworks.example",))
+    forward, backward = score_pair(a, b, table), score_pair(b, a, table)
+    assert forward == backward
+    assert matching.EXACT_FULL_NAME_FLAG in forward.flags
 
 
 def test_name_frequency_helpers_fall_back_for_unknown_names() -> None:
@@ -516,30 +632,87 @@ def test_city_from_a_phone_number_adds_nothing_once_the_phone_is_counted() -> No
 # ── Correlated evidence ───────────────────────────────────────────────────────
 
 
-def test_name_derived_from_a_mailbox_adds_only_the_remainder() -> None:
+def test_name_parsed_from_the_shared_mailbox_adds_nothing_beyond_the_mailbox() -> None:
+    """Review #20: one mailbox seen twice is one piece of evidence, however rare the name in it.
+
+    Contract change: the derived name used to add "the remainder" of its full-name weight,
+    which lifted a 0.010 pair to 0.957 on nothing but the mailbox restated.
+    """
     table = tables()
     mailbox = ("zorvan.quillabrook@quillworks.example",)
-    derived = NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox")
+    derived = NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox", mailbox)
 
     same_mailbox = score_pair(person(emails=mailbox), person(emails=mailbox), table)
-    with_derived_name = score_pair(
+    derived_both = score_pair(
         person(derived, emails=mailbox), person(derived, emails=mailbox), table
     )
-    independent_name = score_pair(
+    derived_one = score_pair(
+        person(derived, emails=mailbox), person("Zorvan Quillabrook", emails=mailbox), table
+    )
+    independent = score_pair(
         person("Zorvan Quillabrook", emails=mailbox),
         person("Zorvan Quillabrook", emails=mailbox),
         table,
     )
 
-    name_line = with_derived_name.line("name")
-    assert name_line is not None and name_line.suppressed
-    full_weight = weights(independent_name)["name"]
-    assert name_line.weight == pytest.approx(full_weight - weights(same_mailbox)["email"])
-    assert same_mailbox.posterior < with_derived_name.posterior < independent_name.posterior
-    assert set(with_derived_name.flags) == {
-        "mailbox_derived_name",
-        "correlated_evidence_counted_once",
-    }
+    for restated in (derived_both, derived_one):
+        name_line = restated.line("name")
+        assert name_line is not None and name_line.suppressed
+        assert name_line.level == "exact_full_name" and name_line.weight == 0.0
+        assert restated.posterior == same_mailbox.posterior
+        assert set(restated.flags) == {"mailbox_derived_name", "correlated_evidence_counted_once"}
+    assert not matching.reaches_review(derived_both)
+    # Two sources that each wrote the name down are independent of the mailbox.
+    assert independent.posterior > same_mailbox.posterior
+    assert not independent.line("name").suppressed  # type: ignore[union-attr]
+
+
+def test_derived_name_counts_when_its_origin_is_not_the_shared_evidence() -> None:
+    table = tables()
+    shared = "shared.inbox@quillworks.example"
+    own_a, own_b = "zorvan.quillabrook@one.example", "zorvanquillabrook@two.example"
+
+    def derived(origin: str) -> NameObservation:
+        return NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox", (origin,))
+
+    # Each name was parsed from a mailbox the other record does not hold: two observations.
+    result = score_pair(
+        person(derived(own_a), emails=(shared, own_a)),
+        person(derived(own_b), emails=(shared, own_b)),
+        table,
+    )
+    name_line = result.line("name")
+    assert name_line is not None and not name_line.suppressed and name_line.weight > 0
+    assert "correlated_evidence_counted_once" not in result.flags
+
+    # Origin not recorded: with a shared mailbox the name cannot be shown to be independent.
+    unknown = NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox")
+    cautious = score_pair(
+        person(unknown, emails=(shared, own_a)), person(unknown, emails=(shared, own_b)), table
+    )
+    assert cautious.line("name").weight == 0.0  # type: ignore[union-attr]
+    assert cautious.line("name").suppressed  # type: ignore[union-attr]
+
+
+def test_name_looked_up_from_the_shared_phone_adds_nothing_beyond_the_phone() -> None:
+    table = tables()
+    looked_up = NameObservation("Zorvan Quillabrook", "caller_id", "phone", ("+15550100",))
+    phone_only = score_pair(person(phones=("+15550100",)), person(phones=("+15550100",)), table)
+    with_names = score_pair(
+        person(looked_up, phones=("+15550100",)),
+        person(looked_up, phones=("15550100@s.whatsapp.net",)),
+        table,
+    )
+    assert with_names.posterior == phone_only.posterior
+    assert with_names.line("name").suppressed  # type: ignore[union-attr]
+    assert "mailbox_derived_name" not in with_names.flags
+    # Looked up from two different numbers, the same rare name is two observations.
+    other = NameObservation("Zorvan Quillabrook", "caller_id", "phone", ("+15550101",))
+    apart = score_pair(
+        person(looked_up, phones=("+15550100",)), person(other, phones=("+15550101",)), table
+    )
+    assert apart.line("name").weight > 0  # type: ignore[union-attr]
+    assert not apart.line("name").suppressed  # type: ignore[union-attr]
 
 
 def test_mailbox_derived_name_is_not_discounted_by_a_merely_shared_domain() -> None:
@@ -624,14 +797,20 @@ def test_reasons_carry_model_version_prior_and_every_family() -> None:
 
 
 def test_looks_like_owner_needs_the_owners_name_and_the_owners_domain() -> None:
+    """Contract change (review #23): a public provider the owner also uses no longer counts
+    as "the owner's domain"; see tests/test_public_domains.py for the public-domain cases."""
+    table = FrequencyTables(public_domains=PUBLIC)
     owner = person("Zorvan Quillabrook", emails=("zorvan@quillworks.example", "zq@mail.example"))
-    looks = matching.looks_like_owner
 
-    assert looks(owner, person("Zorvan Quillabrook", emails=("zq2@quillworks.example",)))
-    assert looks(owner, person("zorvanquillabrook", emails=("other@mail.example",)))
-    assert not looks(owner, person("Zorvan Quillabrook", emails=("z@elsewhere.example",)))
-    assert not looks(owner, person("Zorvan Quillabrook"))
-    assert not looks(owner, person("Maren Quillabrook", emails=("m@quillworks.example",)))
-    assert not looks(owner, person("Zorvan", emails=("z@quillworks.example",)))
-    assert not looks(owner, person("Zorvan Quillabrook Jr.", emails=("jr@quillworks.example",)))
-    assert not looks(owner, person("U0ABC123XYZ", emails=("x@quillworks.example",)))
+    def looks(other: PersonEvidence) -> bool:
+        return matching.looks_like_owner(owner, other, table)
+
+    assert looks(person("Zorvan Quillabrook", emails=("zq2@quillworks.example",)))
+    assert looks(person("zorvanquillabrook", emails=("other@quillworks.example",)))
+    assert not looks(person("zorvanquillabrook", emails=("other@mail.example",)))
+    assert not looks(person("Zorvan Quillabrook", emails=("z@elsewhere.example",)))
+    assert not looks(person("Zorvan Quillabrook"))
+    assert not looks(person("Maren Quillabrook", emails=("m@quillworks.example",)))
+    assert not looks(person("Zorvan", emails=("z@quillworks.example",)))
+    assert not looks(person("Zorvan Quillabrook Jr.", emails=("jr@quillworks.example",)))
+    assert not looks(person("U0ABC123XYZ", emails=("x@quillworks.example",)))

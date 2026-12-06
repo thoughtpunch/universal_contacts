@@ -61,7 +61,7 @@ Multi-way hard-key merges (`[A, B, C]` -> `A`) execute sequentially in determini
 
 **Lineage and `merges_since` compatibility:**
 - `_NAME_KEYS_CTE` and `read_owner_facts` (`storage.py`) traverse `merge_log` edges where `COALESCE(m.merge_type, '') NOT IN ('split', 'undo') AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)`. Undoing a merge immediately detaches `absorbed`'s owner facts and aliases from `survivor` back to `absorbed` without editing `corrections` or `merge_log`.
-- `merges_since(min_seq)` filters `COALESCE(merge_type, '') NOT IN ('split', 'undo')` so existing watermark consumers never misinterpret an undo row as a forward merge.
+- `merges_since(min_seq)` is a typed feed (`event`: `merge`, `undo`, `rebuild`). A standing merge is `{seq, event, merged_from, merged_into}`. An undo is `{seq, event, undoes_seq, restored, survivor}` (no `merged_from`/`merged_into`, so it cannot be misread as a forward merge) and is sent only to a consumer that already read the merge it reverses; a consumer that has not is shown neither, so incremental and from-zero consumers converge.
 
 ---
 
@@ -70,7 +70,7 @@ Multi-way hard-key merges (`[A, B, C]` -> `A`) execute sequentially in determini
 Both `preview_undo(event_id)` and `undo_merge(event_id, confirmation_token, *, source, reason)` share one read/check helper; `undo_merge` runs the check, token comparison, and write inside a **single `BEGIN IMMEDIATE` transaction** (no TOCTOU gap).
 
 **Token binding:**
-`confirmation_token = sha256(canonical_json({event_id, survivor_id, absorbed_id, survivor_updated_at, moved_identifier_seqs_and_state, reopened_candidate_ids}))[:16]`, checked via `hmac.compare_digest`. Any concurrent mutation to the survivor or moved identifiers invalidates the token and raises `MergeConfirmationError`.
+`confirmation_token = sha256(canonical_json({shown, event_id, survivor_id, absorbed_id, survivor name and updated_at, every moved row and every row the survivor holds (holder, type, value, normalized key, tenure), carried name counts, vetoes to remove, the pair's standing veto, reopening candidates, statuses of every candidate naming either person}))[:16]`, where `shown` is the preview exactly as returned to the caller. It is checked via `hmac.compare_digest` against a plan recomputed under the write lock. `preview_undo` reads inside one read transaction. Any change to what the preview showed, or to state the undo reads or rewrites, invalidates the token and raises `MergeConfirmationError`.
 
 **Transactional execution of `undo_merge`:**
 1. Re-run conflict checks (see §3); verify `confirmation_token`.
@@ -200,7 +200,7 @@ CREATE INDEX IF NOT EXISTS idx_merge_log_from
 
 - `idx_merge_log_undoes_seq` enforces at the SQLite layer that no merge event can be undone twice, even under concurrent writers.
 - `merge_log` remains `TableCategory.LOG_APPEND` and strictly append-only (no `UPDATE`/`DELETE` on merge events after insert; legacy `event_id` backfill runs once during migration).
-- `reset_identity_projection` must NOT delete `merge_log` (preserving Invariant 3).
+- `reset_identity_projection` must NOT delete from `merge_log` (preserving Invariant 3); it appends a `rebuild` marker event instead.
 
 ---
 
@@ -212,13 +212,13 @@ this change keeps it through a reset (AGENTS.md invariant 3). The rebuild then h
 replayed merges with retained events. Decide before apply: keep all events, or keep only owner
 merges and undos and re-derive automatic ones.
 
-**Implemented pending the owner's answer (the conservative option):** a reset never deletes an
-owner merge, a candidate a person accepted, a split, an undo event, a merge an undo refers to,
-or their snapshots. It deletes only merge events the replay re-derives (automatic hard, name-only
-and soft merges, owner folds). A retained event names canonical IDs from before the reset; the
-replay mints new ones, so a retained event is history and `preview_undo` reports it as blocked
-(`survivor_not_live` / `absorbed_missing`). Replaying owner merges onto rebuilt records is not
-part of this change.
+**Implemented (keep all events; hardening after review):** neither a projection reset nor the CLI
+`rebuild` deletes anything from `merge_log`, `merge_veto`, `veto_pairs` or `corrections`. A reset
+appends one `rebuild` marker event. Every event before the newest marker names canonical IDs from
+before the rebuild (the replay mints new ones), so it is history: listed with
+`superseded_by_rebuild`, and `preview_undo` reports it as blocked (`superseded_by_rebuild`).
+Merges the replay re-derives are appended after the marker as new events. Replaying owner merges
+onto rebuilt records is not part of this change.
 
 ## Test plan
 1. **Unified provenance across all 4 merge paths**: Execute (a) `same_person.confirm_merge`, (b) `accept_merge`, (c) automatic hard-key merge via `assert_identities`, and (d) `_apply_owner_projection` fold; verify each soft-deletes the absorbed row (no hard delete), records `event_id`, `source`, `reason`, `confirmation_token`, `snapshot_version=1`, and a valid `MergeSnapshot`.

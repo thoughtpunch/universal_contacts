@@ -151,7 +151,7 @@ def test_reset_projection_without_fts_clears_canonical_tables() -> None:
     engine = _engine()
     engine.assert_identities([_signal("a@quill.example")])
     conn = engine._conn_or_raise()
-    storage.reset_identity_projection(conn, fts_available=False)
+    storage.reset_identity_projection(conn, now=NOW_S, fts_available=False)
     assert storage.count_persons(conn) == 0
     assert conn.execute("SELECT COUNT(*) FROM identifiers").fetchone()[0] == 0
     assert storage.count_identity_candidates(conn) == 1  # the log is retained

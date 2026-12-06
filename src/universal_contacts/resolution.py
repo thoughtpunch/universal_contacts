@@ -9,8 +9,9 @@ Thin helpers accepting ``conn`` for:
 
 Decision rule (invariant 2): only an exact, valid, unambiguous HARD identifier attaches or
 merges automatically. Every softer signal — names, nicknames, shared soft keys, a shared
-relationship sphere, a model's opinion — is scored by ``matching.score_pair`` and, at or
-above ``matching.REVIEW_THRESHOLD``, queued in ``merge_candidates`` for the owner.
+relationship sphere, a model's opinion — is scored by ``matching.score_pair`` and, when
+``matching.reaches_review`` says so (posterior at or above ``matching.REVIEW_THRESHOLD``, or
+the same full name on both records), queued in ``merge_candidates`` for the owner.
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ import logging
 import re
 import sqlite3
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from difflib import SequenceMatcher
 from itertools import combinations
 from typing import Any
@@ -32,6 +33,7 @@ from universal_contacts import matching, storage
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.name_utils import best_preferred_name
 from universal_contacts.normalization import is_usable_key, normalize
+from universal_contacts.public_domains import public_mail_domains
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
     MERGE_TIER,
@@ -47,7 +49,6 @@ from universal_contacts.schemas.name_inference import (
     EMAIL_FAMILY_IDENTIFIER_TYPES,
     LLM_NAME_INFERENCE_SOURCE,
 )
-from universal_contacts.schemas.name_utils import FREE_EMAIL_PROVIDERS
 from universal_contacts.schemas.timestamps import iso_utc
 
 logger = logging.getLogger("universal_contacts")
@@ -63,13 +64,11 @@ FM_DISAMBIGUATION_THRESHOLD = 0.70
 # FM result confidence must be >= this to act on it (merge or split).
 FM_CONFIDENCE_THRESHOLD = 0.75
 
-# Blocks larger than this are truncated (stable order) so one very common token cannot make
-# candidate generation quadratic. The truncation is counted, never silent.
+# A block keeps at most this many members, so one very common name cannot make candidate
+# generation quadratic: at most MAX_BLOCK_MEMBERS * (MAX_BLOCK_MEMBERS - 1) / 2 pairs per
+# block. Members that share a corroborator (a work mail domain, an employer, a city) with
+# another member are kept first, then the rest in id order. The cut is counted, never silent.
 MAX_BLOCK_MEMBERS = 200
-
-# Frequency tables shared across a batch are rebuilt after the store changes by this many
-# people (or a tenth of its size, whichever is larger).
-FREQUENCY_CACHE_SLACK = 25
 
 # A soft-key signal is scored against at most this many holders of its soft keys.
 MAX_SOFT_MATCHES_SCORED = 5
@@ -408,9 +407,12 @@ def _sources_for_review_context(context: list[dict[str, str]]) -> list[str]:
 
 # ── Evidence for the probabilistic scorer ─────────────────────────────────────
 
-_PHONE_IDENTIFIER_TYPES = frozenset(
-    {"phone_e164", "whatsapp_phone", "whatsapp_user_jid", "whatsapp_jid"}
-)
+_PHONE_IDENTIFIER_TYPES = frozenset({"phone_e164", "whatsapp_phone"})
+_WHATSAPP_JID_TYPES = frozenset({"whatsapp_user_jid", "whatsapp_jid"})
+# A WhatsApp JID is a phone number only on the phone-based servers. A privacy id
+# ("<digits>@lid") or a group id is an account handle whose digits are not a number.
+_WHATSAPP_PHONE_JID = re.compile(r"\d+@(s\.whatsapp\.net|c\.us)")
+_WHATSAPP_ACCOUNT_NAMESPACE = "whatsapp_account"
 _ACCOUNT_IDENTIFIER_TYPES = frozenset(
     {
         "slack_uid",
@@ -434,9 +436,11 @@ def _evidence_from_rows(
 ) -> matching.PersonEvidence:
     """Build one record's evidence from ``(variant, source)`` and ``(type, normalized)`` rows.
 
-    A phone and a WhatsApp account land in the same family; an iMessage id is a mailbox or a
-    number depending on its shape. A name is marked mailbox-derived when its source says so
-    or when a single-word name is just the record's own mailbox local part.
+    A phone and a phone-based WhatsApp account land in the same family; a WhatsApp privacy
+    id is an account handle, never a number; an iMessage id is a mailbox or a number
+    depending on its shape. A name is marked mailbox-derived when its source says so or when
+    a single-word name is just the record's own mailbox local part, and it keeps the
+    mailboxes it can have come from so the scorer counts a shared origin once.
     """
     emails: list[str] = []
     phones: list[str] = []
@@ -447,29 +451,38 @@ def _evidence_from_rows(
             emails.append(value)
         elif identifier_type in _PHONE_IDENTIFIER_TYPES:
             phones.append(value)
+        elif identifier_type in _WHATSAPP_JID_TYPES:
+            if _WHATSAPP_PHONE_JID.fullmatch(value):
+                phones.append(value)
+            else:
+                accounts.append((_WHATSAPP_ACCOUNT_NAMESPACE, value))
         elif identifier_type == "imessage_id":
             (emails if "@" in value else phones).append(value)
         elif identifier_type == "org":
             orgs.append(value)
         elif identifier_type in _ACCOUNT_IDENTIFIER_TYPES:
             accounts.append((identifier_type, value))
-    local_parts = {matching.letters_only(email.split("@", 1)[0]) for email in emails}
+    by_local_part: dict[str, list[str]] = {}
+    for email in sorted(emails):
+        by_local_part.setdefault(matching.letters_only(email.split("@", 1)[0]), []).append(email)
     sources = dict(variants)
     sources.setdefault(preferred_name, "preferred_name")
-    names = tuple(
-        matching.NameObservation(
-            value=name,
-            source=source,
-            derived_from="mailbox"
-            if source in DERIVED_NAME_SOURCES
-            or (" " not in name.strip() and matching.letters_only(name) in local_parts)
-            else "",
+    names: list[matching.NameObservation] = []
+    for name, source in sorted(sources.items()):
+        if not name.strip():
+            continue
+        origins = tuple(by_local_part.get(matching.letters_only(name), ()))
+        derived = source in DERIVED_NAME_SOURCES or (" " not in name.strip() and bool(origins))
+        names.append(
+            matching.NameObservation(
+                value=name,
+                source=source,
+                derived_from="mailbox" if derived else "",
+                origins=origins if derived else (),
+            )
         )
-        for name, source in sorted(sources.items())
-        if name.strip()
-    )
     return matching.PersonEvidence(
-        names=names,
+        names=tuple(names),
         emails=tuple(sorted(emails)),
         phones=tuple(sorted(phones)),
         orgs=tuple(sorted(orgs)),
@@ -529,31 +542,24 @@ def match_context(conn: sqlite3.Connection) -> MatchContext:
     }
     return MatchContext(
         evidence=evidence,
-        tables=matching.FrequencyTables.from_evidence(evidence.values(), FREE_EMAIL_PROVIDERS),
+        tables=matching.FrequencyTables.from_evidence(evidence.values(), public_mail_domains()),
         owner_id=storage.get_confirmed_owner_id(conn),
     )
 
 
 @dataclass
-class FrequencyCache:
-    """Frequency tables reused across one batch of incoming signals.
+class DeferredSoftPairs:
+    """Soft-key pairs met while one batch of signals is ingested, scored after the batch.
 
-    Building the tables reads every live person, so doing it per signal makes a large import
-    quadratic. A batch shares one cache; the tables are rebuilt once the store has grown or
-    shrunk by more than a tenth (or ``FREQUENCY_CACHE_SLACK`` people) since they were built.
-    Per-person evidence is never cached here — it is always read fresh.
+    Scoring each pair as its signal arrives would judge early pairs against a store the rest
+    of the batch then changes (a mail domain that looked like a two-person company and ends
+    the batch with sixty people), and the answer would depend on arrival order. The batch
+    collects ``(new person, soft-key holder, the signal's own evidence)`` here and
+    ``generate_name_collision_merge_candidates`` scores them, with every blocked pair,
+    against ONE snapshot taken once the batch is in.
     """
 
-    tables: matching.FrequencyTables | None = None
-    population: int = 0
-
-    def current(self, conn: sqlite3.Connection) -> matching.FrequencyTables:
-        population = int(conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0])
-        drift = abs(population - self.population)
-        if self.tables is None or drift > max(FREQUENCY_CACHE_SLACK, self.population // 10):
-            self.tables = match_context(conn).tables
-            self.population = population
-        return self.tables
+    pairs: list[tuple[str, str, matching.PersonEvidence]] = field(default_factory=list)
 
 
 def _evidence_of(
@@ -590,9 +596,9 @@ def _score_candidate(
     result = matching.score_pair(evidence_a, evidence_b, context.tables)
     like_owner = False
     if context.owner_id == a_canonical_id:
-        like_owner = matching.looks_like_owner(evidence_a, evidence_b)
+        like_owner = matching.looks_like_owner(evidence_a, evidence_b, context.tables)
     elif context.owner_id == b_canonical_id:
-        like_owner = matching.looks_like_owner(evidence_b, evidence_a)
+        like_owner = matching.looks_like_owner(evidence_b, evidence_a, context.tables)
     return result, like_owner
 
 
@@ -671,53 +677,113 @@ def queue_scored_pair(
     return "queued" if inserted else "existing"
 
 
-def _block_keys(record: matching.PersonEvidence) -> set[tuple[str, str]]:
+def _block_keys(
+    record: matching.PersonEvidence, tables: matching.FrequencyTables
+) -> dict[tuple[str, str], bool]:
     """Blocking keys — cheap groupings that contain every pair the scorer could queue.
 
-    - ``name``: the whole name with spaces removed — exact and squashed names.
-    - ``surname``: nicknames and spelling variants of the given name (and relatives, which
-      the scorer then discards).
+    Maps each key to whether this record files a FULL name (given + family) under it.
+
+    - ``name``: the whole name with spaces removed — exact full names, and a full name
+      against the same name written without a space. Two single words under one ``name`` key
+      are a shared given name at most, which only counts inside a shared context, so that
+      pair is left to ``given@domain``.
+    - ``alias``: surname plus each form the given name can take (itself, its nicknames, its
+      sound) — nicknames and spelling variants. Relatives share a surname but no alias, so
+      they are never paired and cannot crowd a block.
     - ``given+initial``: same given name, surnames starting alike — surname typos.
-    - ``given@domain``: same given name at one non-public mail domain — a given name alone
-      only counts inside a shared context, so it is only blocked there.
+    - ``given@domain``: same given name at one small non-public mail domain — the only place
+      a given name alone carries weight.
     """
-    domains = {matching.email_domain(email) for email in record.emails} - FREE_EMAIL_PROVIDERS
-    keys: set[tuple[str, str]] = set()
+    model = matching.DEFAULT_MODEL
+    contexts = sorted(
+        domain
+        for domain in matching.work_domains(record, tables, model)
+        if tables.people_at(domain) <= model.small_context_max
+    )
+    keys: dict[tuple[str, str], bool] = {}
     for observation in record.names:
         parsed = matching.parse_name(observation.value)
         if parsed is None:
             continue
-        keys.add(("name", parsed.given + parsed.surname))
-        keys.update(("given@domain", f"{parsed.given}@{domain}") for domain in domains if domain)
-        if parsed.surname:
-            keys.add(("surname", parsed.surname))
-            keys.add(("given+initial", f"{parsed.given} {parsed.surname[0]}"))
+        full = bool(parsed.surname)
+        name_key = ("name", parsed.given + parsed.surname)
+        keys[name_key] = keys.get(name_key, False) or full
+        for domain in contexts:
+            keys[("given@domain", f"{parsed.given}@{domain}")] = True
+        if full:
+            keys[("given+initial", f"{parsed.given} {parsed.surname[0]}")] = True
+            for alias in matching.given_name_block_keys(parsed.given):
+                keys[("alias", f"{parsed.surname}:{alias}")] = True
     return keys
 
 
+def _corroborator_keys(
+    record: matching.PersonEvidence, tables: matching.FrequencyTables
+) -> set[tuple[str, str]]:
+    """What, besides a name, two records can have in common without sharing an identifier."""
+    keys = {("domain", d) for d in matching.work_domains(record, tables, matching.DEFAULT_MODEL)}
+    keys.update(("org", " ".join(org.lower().split())) for org in record.orgs)
+    keys.update(("city", " ".join(city.value.lower().split())) for city in record.cities)
+    return keys
+
+
+def _kept_members(
+    members: list[str],
+    evidence: Mapping[str, matching.PersonEvidence],
+    tables: matching.FrequencyTables,
+    anchor: str | None,
+) -> list[str]:
+    """The members of an oversized block worth keeping, at most ``MAX_BLOCK_MEMBERS``.
+
+    Deterministic: the anchor (activation's one person) first, then members that share a
+    corroborator — with the anchor when there is one, otherwise with any other member — then
+    everyone else, each group in id order. A corroborated pair is therefore never cut off
+    just because its ids sort late.
+    """
+    holders: dict[tuple[str, str], list[str]] = {}
+    for member in members:
+        for key in _corroborator_keys(evidence[member], tables):
+            holders.setdefault(key, []).append(member)
+    if anchor is None:
+        corroborated = {m for group in holders.values() if len(group) > 1 for m in group}
+    else:
+        corroborated = {
+            m for key in _corroborator_keys(evidence[anchor], tables) for m in holders[key]
+        }
+    ordered = sorted(members, key=lambda m: (m != anchor, m not in corroborated, m))
+    return ordered[:MAX_BLOCK_MEMBERS]
+
+
 def _blocked_pairs(
-    evidence: Mapping[str, matching.PersonEvidence], only_id: str | None = None
+    evidence: Mapping[str, matching.PersonEvidence],
+    tables: matching.FrequencyTables,
+    only_id: str | None = None,
 ) -> tuple[list[tuple[str, str]], int]:
-    """Candidate pairs sharing a blocking key, in stable order, plus truncated-block count."""
-    blocks: dict[tuple[str, str], list[str]] = {}
+    """Candidate pairs sharing a blocking key, in stable order, plus truncated-block count.
+
+    Bounded: no block contributes more than ``MAX_BLOCK_MEMBERS`` members' worth of pairs.
+    """
+    blocks: dict[tuple[str, str], dict[str, bool]] = {}
     for canonical_id in sorted(evidence):
-        for key in _block_keys(evidence[canonical_id]):
-            blocks.setdefault(key, []).append(canonical_id)
+        for key, full in _block_keys(evidence[canonical_id], tables).items():
+            blocks.setdefault(key, {})[canonical_id] = full
     pairs: set[tuple[str, str]] = set()
     truncated = 0
     for key in sorted(blocks):
-        members = blocks[key]
-        if only_id is not None:
-            if only_id not in members:
-                continue
-            members = [only_id, *(m for m in members if m != only_id)]
+        full_name = blocks[key]
+        members = list(full_name)
+        if only_id is not None and only_id not in full_name:
+            continue
         if len(members) > MAX_BLOCK_MEMBERS:
             truncated += 1
-            members = members[:MAX_BLOCK_MEMBERS]
-        if only_id is not None:
-            pairs.update((min(only_id, m), max(only_id, m)) for m in members[1:])
-        else:
-            pairs.update(combinations(members, 2))
+            members = _kept_members(members, evidence, tables, only_id)
+        candidates = (
+            ((only_id, other) for other in members if other != only_id)
+            if only_id is not None
+            else combinations(members, 2)
+        )
+        pairs.update((min(a, b), max(a, b)) for a, b in candidates if full_name[a] or full_name[b])
     return sorted(pairs), truncated
 
 
@@ -730,21 +796,56 @@ _OUTCOME_COUNTER = {
 }
 
 
+def _queue_soft_pairs(
+    conn: sqlite3.Connection,
+    context: MatchContext,
+    pairs: Iterable[tuple[str, str, matching.PersonEvidence]],
+    now: str,
+) -> int:
+    """Score soft-key pairs against one snapshot; returns how many were queued.
+
+    The new person is scored on the SIGNAL's own evidence: the shared soft key stays with its
+    holder, so the stored record does not carry it. A pair whose either side is no longer a
+    live person (merged or retired since the signal arrived) is dropped.
+    """
+    queued = 0
+    for new_person_id, existing_id, signal_evidence in pairs:
+        if new_person_id not in context.evidence or existing_id not in context.evidence:
+            continue
+        outcome = queue_scored_pair(
+            conn,
+            context,
+            new_person_id,
+            existing_id,
+            now,
+            producer="soft_key",
+            override=signal_evidence,
+        )
+        queued += outcome == "queued"
+    return queued
+
+
 def generate_name_collision_merge_candidates(
     conn: sqlite3.Connection,
     now: str,
     *,
     only_id: str | None = None,
+    deferred: DeferredSoftPairs | None = None,
 ) -> dict[str, int]:
     """Score every blocked pair of live people and queue the ones worth the owner's review.
 
     The ONE deterministic candidate producer: ingest, activation (``only_id``) and the bulk
-    pass all end here, with frequency tables computed once from the store as it stands. It
-    never merges. A pair that already has a candidate row — pending, decided or retired — is
-    not proposed again, and neither is a vetoed pair or one that shares an identifier.
+    pass all end here, with frequency tables computed once from the store as it stands — and
+    a batch's ``deferred`` soft-key pairs are scored here too, against that same snapshot.
+    It never merges. A pair that already has a candidate row — pending, decided or retired —
+    is not proposed again, and neither is a vetoed pair or one that shares an identifier.
     """
     context = match_context(conn)
-    pairs, truncated = _blocked_pairs(context.evidence, only_id)
+    soft_key_inserted = 0
+    if deferred is not None:
+        soft_key_inserted = _queue_soft_pairs(conn, context, deferred.pairs, now)
+        deferred.pairs.clear()
+    pairs, truncated = _blocked_pairs(context.evidence, context.tables, only_id)
     summary = {
         "pairs_evaluated": len(pairs),
         "inserted": 0,
@@ -753,6 +854,7 @@ def generate_name_collision_merge_candidates(
         "skipped_shared_identifier": 0,
         "skipped_below_review": 0,
         "blocks_truncated": truncated,
+        "soft_key_inserted": soft_key_inserted,
     }
     for a_id, b_id in pairs:
         if storage.candidate_pair_exists(conn, a_id, b_id):
@@ -802,7 +904,7 @@ def resolve_soft_matches(
     person_name: str,
     now: str,
     fts_available: bool = True,
-    frequency_cache: FrequencyCache | None = None,
+    deferred: DeferredSoftPairs | None = None,
     replay_of: str | None = None,
 ) -> str:
     """A signal that shares only SOFT keys with existing people. Never attaches, never merges.
@@ -814,6 +916,9 @@ def resolve_soft_matches(
     since the shared key stays with its holder. Pairs at or above the review threshold are
     queued for the owner; vetoed pairs are never queued. No model call happens here.
 
+    Inside a batch the pairs are only collected (``deferred``) and scored once the batch is
+    in; called on its own, the signal is scored at once against the store as it stands.
+
     The one exception is an exact replay: ``replay_of`` is the person this very observation
     was projected to before (the caller's projection log says so). It answers again while
     that person still holds the record's values, so re-resolving a stale cache row does not
@@ -823,22 +928,15 @@ def resolve_soft_matches(
         return replay_of
 
     new_person_id = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
-    context = MatchContext(
-        evidence={},
-        tables=(frequency_cache or FrequencyCache()).current(conn),
-        owner_id=storage.get_confirmed_owner_id(conn),
-    )
-    override = _signal_evidence(signal, normalized_pairs, person_name)
-    for existing_id in unique_soft[:MAX_SOFT_MATCHES_SCORED]:
-        queue_scored_pair(
-            conn,
-            context,
-            new_person_id,
-            existing_id,
-            now,
-            producer="soft_key",
-            override=override,
-        )
+    signal_evidence = _signal_evidence(signal, normalized_pairs, person_name)
+    pairs = [
+        (new_person_id, existing_id, signal_evidence)
+        for existing_id in unique_soft[:MAX_SOFT_MATCHES_SCORED]
+    ]
+    if deferred is None:
+        _queue_soft_pairs(conn, match_context(conn), pairs, now)
+    else:
+        deferred.pairs.extend(pairs)
     return new_person_id
 
 
@@ -1123,25 +1221,24 @@ def _resolve_blocked_hard(
 def process_signal(
     conn: sqlite3.Connection,
     signal: IdentitySignal,
-    auto_merge_threshold: float,
     now: str,
     fts_available: bool = False,
     relationship_context_reader: Any | None = None,
-    frequency_cache: FrequencyCache | None = None,
+    deferred: DeferredSoftPairs | None = None,
     replay_of: str | None = None,
 ) -> str:
     """Resolve one signal to its canonical, then raise any name-stub review question.
 
     Must be called inside a transaction, and NEVER makes a model or network call
-    (first-run-critical-path D3). ``auto_merge_threshold`` and ``relationship_context_reader``
-    are accepted for call compatibility and ignored: no score, however high, attaches or
-    merges. ``replay_of`` is the person this exact observation was projected to earlier, when
-    the caller's projection log knows one — see :func:`resolve_soft_matches`.
+    (first-run-critical-path D3). No score, however high, attaches or merges.
+    ``relationship_context_reader`` is accepted for call compatibility and ignored.
+    ``replay_of`` is the person this exact observation was projected to earlier, when the
+    caller's projection log knows one — see :func:`resolve_soft_matches`.
     """
     canonical_id_str = _resolve_signal(
-        conn, signal, now, fts_available, frequency_cache=frequency_cache, replay_of=replay_of
+        conn, signal, now, fts_available, deferred=deferred, replay_of=replay_of
     )
-    _queue_name_stub_candidates(conn, signal, canonical_id_str, now, frequency_cache)
+    _queue_name_stub_candidates(conn, signal, canonical_id_str, now)
     return canonical_id_str
 
 
@@ -1150,7 +1247,6 @@ def _queue_name_stub_candidates(
     signal: IdentitySignal,
     canonical_id_str: str,
     now: str,
-    frequency_cache: FrequencyCache | None,
 ) -> None:
     """Ask the owner about people NAMED by a raw handle this signal carries as an identifier.
 
@@ -1173,11 +1269,7 @@ def _queue_name_stub_candidates(
     stubs = [stub for stub in dict.fromkeys(stubs) if stub != canonical_id_str]
     if not stubs:
         return
-    context = MatchContext(
-        evidence={},
-        tables=(frequency_cache or FrequencyCache()).current(conn),
-        owner_id=storage.get_confirmed_owner_id(conn),
-    )
+    context = match_context(conn)
     for stub in stubs:
         queue_scored_pair(
             conn,
@@ -1197,7 +1289,7 @@ def _resolve_signal(
     now: str,
     fts_available: bool,
     *,
-    frequency_cache: FrequencyCache | None,
+    deferred: DeferredSoftPairs | None,
     replay_of: str | None,
 ) -> str:
     """Main per-signal dispatch. Returns canonical_id string.
@@ -1348,7 +1440,7 @@ def _resolve_signal(
         person_name,
         now,
         fts_available,
-        frequency_cache,
+        deferred,
         replay_of=replay_of,
     )
     _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)

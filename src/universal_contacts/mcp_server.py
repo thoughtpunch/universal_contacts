@@ -9,7 +9,6 @@ reference may be a canonical ID, an email, a phone number, or an exact name or a
 from __future__ import annotations
 
 import functools
-import hmac
 import json
 from collections.abc import Callable
 from typing import Any, Literal
@@ -20,7 +19,7 @@ from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from universal_contacts.engine import PeopleEngine
-from universal_contacts.errors import MergeConfirmationError, PersonNotFoundError
+from universal_contacts.errors import PersonNotFoundError
 from universal_contacts.file_contacts import (
     ContactFormat,
     ContactRecord,
@@ -28,7 +27,11 @@ from universal_contacts.file_contacts import (
     import_contacts,
     ingest_records,
 )
-from universal_contacts.same_person import confirm_merge, preview_merge
+from universal_contacts.same_person import (
+    confirm_candidate_merge,
+    confirm_merge,
+    preview_merge,
+)
 from universal_contacts.schemas.errors import UniversalContactsError
 from universal_contacts.schemas.identity import IdentifierType
 from universal_contacts.schemas.ids import CanonicalID
@@ -60,8 +63,8 @@ def _typed_errors[F: Callable[..., Any]](fn: F) -> F:
     return run  # type: ignore[return-value]  # functools.wraps keeps fn's signature
 
 
-def create_server(engine: PeopleEngine) -> FastMCP:
-    """Build a server around an initialized local engine."""
+def create_server(engine: PeopleEngine, *, read_only: bool = False) -> FastMCP:
+    """Build a server around an initialized local engine, optionally limited to lookup tools."""
     server = FastMCP("universal-contacts")
     _tool = server.tool
 
@@ -95,7 +98,24 @@ def create_server(engine: PeopleEngine) -> FastMCP:
             "merge_provenance": engine.get_person_merge_provenance(str(person.canonical_id)),
         }
 
-    server.add_tool(get_person, name="whois", annotations=_READ)
+    @server.tool(annotations=_READ)
+    def whois(reference: str) -> dict[str, Any]:
+        """Look up a name, first name, nickname, canonical ID, or identifier.
+
+        Returns names and normalized identifiers for one person, or a short candidate list.
+        """
+        person, candidates = engine.lookup_person(reference)
+        if person is None:
+            return {"person": None, "candidates": candidates} if candidates else {"person": None}
+        canonical_id = str(person.canonical_id)
+        details = engine.get_lookup_details(canonical_id)
+        card = person.model_dump(mode="json", exclude={"identifiers"})
+        card["identifiers"] = details.pop("identifiers")
+        return {
+            "person": card,
+            **details,
+            "merge_provenance": engine.get_person_merge_provenance(canonical_id),
+        }
 
     @server.tool(annotations=_READ)
     def list_identifiers(reference: str) -> list[dict[str, str]]:
@@ -118,6 +138,9 @@ def create_server(engine: PeopleEngine) -> FastMCP:
             return {**candidate, "merge_preview": None}  # already decided
         preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
         return {**candidate, "merge_preview": preview}
+
+    if read_only:
+        return server
 
     @server.tool(annotations=_READ)
     def find_duplicates(include_similar_names: bool = False) -> list[dict[str, Any]]:
@@ -233,19 +256,8 @@ def create_server(engine: PeopleEngine) -> FastMCP:
     @server.tool(annotations=_DESTRUCTIVE)
     def merge(candidate_id: str, confirmation_token: str) -> dict[str, str]:
         """Accept a review candidate after the user confirmed explain_match's merge_preview."""
-        candidate = engine.explain_match(candidate_id)
-        preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
-        expected = preview["confirmation_token"]
-        if expected is None or not hmac.compare_digest(confirmation_token, expected):
-            raise MergeConfirmationError(
-                "This candidate changed since the preview, or the token is wrong. "
-                "Nothing was merged.",
-                details={"step": "merge", "user_action": "Call explain_match again."},
-            )
-        winner = engine.accept_merge(
-            candidate_id, source="mcp", confirmation_token=confirmation_token
-        )
-        return {"canonical_id": str(winner)}
+        winner = confirm_candidate_merge(engine, candidate_id, confirmation_token, source="mcp")
+        return {"canonical_id": winner}
 
     @server.tool(annotations=_DESTRUCTIVE)
     def split(reference: str, identifier_ids: list[str]) -> dict[str, str | int]:

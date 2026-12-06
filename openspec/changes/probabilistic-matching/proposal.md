@@ -15,7 +15,11 @@
 - **`name_frequency`** (bundled SSA/Census tables) — the reference frequency the local counts
   are shrunk toward.
 - **`normalization`, `schemas.name_utils`** — identifier normalization, opaque-name detection,
-  the list of public mailbox providers.
+  role-mailbox words.
+- **free-email-domains** (microlinkhq, MIT, ~35k domains, maintained daily) — the registry
+  of public mailbox providers, bundled as data in `data/public_mail_domains.txt`. Nothing
+  of the kind is installed or vendored and no dependency is added; a store-derived rule
+  (a domain held by more than 50 distinct surnames) covers what any list misses.
 - **`merge_candidates`, `veto_pairs`, `merge_veto`** — the review queue and the veto ledgers,
   unchanged. No DDL.
 - **`research.md`** in this change — the level table, the worked example, and the list of the

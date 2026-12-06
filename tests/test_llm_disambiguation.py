@@ -142,9 +142,7 @@ def test_soft_match_parks_candidate_and_never_merges_inline() -> None:
     conn = _make_db()
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera")
 
-    result_id = process_signal(
-        conn, _soft_signal("Gabriel Rivera", "grivera"), auto_merge_threshold=0.85, now=_NOW_STR
-    )
+    result_id = process_signal(conn, _soft_signal("Gabriel Rivera", "grivera"), now=_NOW_STR)
 
     assert result_id != existing_id  # not merged inline
     assert _pending_between(conn, existing_id, result_id) == 1  # parked for the owner
@@ -172,7 +170,7 @@ def test_identical_name_on_soft_key_no_longer_auto_merges() -> None:
         }
     )
 
-    result_id = process_signal(conn, signal, auto_merge_threshold=0.85, now=_NOW_STR)
+    result_id = process_signal(conn, signal, now=_NOW_STR)
 
     assert result_id != existing_id
     assert _pending_between(conn, existing_id, result_id) == 1
@@ -189,13 +187,11 @@ def test_same_soft_key_and_name_is_a_new_person_unless_it_is_a_known_replay() ->
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera9")
     signal = _soft_signal("Gabe Rivera", "grivera9")
 
-    replayed = process_signal(
-        conn, signal, auto_merge_threshold=0.85, now=_NOW_STR, replay_of=existing_id
-    )
+    replayed = process_signal(conn, signal, now=_NOW_STR, replay_of=existing_id)
     assert replayed == existing_id
     assert conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0] == 1
 
-    result_id = process_signal(conn, signal, auto_merge_threshold=0.85, now=_NOW_STR)
+    result_id = process_signal(conn, signal, now=_NOW_STR)
     assert result_id != existing_id
     assert _pending_between(conn, existing_id, result_id) == 1
 
@@ -205,9 +201,7 @@ def test_incompatible_name_creates_new_person_without_candidate() -> None:
     conn = _make_db()
     existing_id = _seed_person(conn, "Alice Smith", "asmith")
 
-    result_id = process_signal(
-        conn, _soft_signal("Zed Quorn", "asmith"), auto_merge_threshold=0.85, now=_NOW_STR
-    )
+    result_id = process_signal(conn, _soft_signal("Zed Quorn", "asmith"), now=_NOW_STR)
     assert result_id != existing_id
     pending = conn.execute(
         "SELECT COUNT(*) FROM merge_candidates WHERE status = 'pending'"
@@ -222,9 +216,7 @@ def test_drain_adjudicates_parked_candidate_with_model() -> None:
 
     conn = _make_db()
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera5")
-    result_id = process_signal(
-        conn, _soft_signal("Gabriel Rivera", "grivera5"), auto_merge_threshold=0.85, now=_NOW_STR
-    )
+    result_id = process_signal(conn, _soft_signal("Gabriel Rivera", "grivera5"), now=_NOW_STR)
     cand_row = conn.execute("SELECT id FROM merge_candidates WHERE status = 'pending'").fetchone()
     assert cand_row is not None
 

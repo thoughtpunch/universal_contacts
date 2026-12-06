@@ -95,8 +95,11 @@ def normalize(identifier: RawIdentifier) -> str:
     and lookup. Two identifiers match if and only if they share the same
     identifier_type and normalized value.
     """
-    value = identifier.value
-    itype = identifier.identifier_type
+    return normalize_identifier_value(identifier.identifier_type, identifier.value)
+
+
+def normalize_identifier_value(itype: IdentifierType, value: str) -> str:
+    """Normalize an identifier value without requiring an observation."""
 
     if itype in EMAIL_FAMILY_TYPES:
         return normalize_email(value)

@@ -98,9 +98,9 @@ def test_the_resolver_alone_never_treats_soft_agreement_as_a_replay() -> None:
     conn = engine._conn_or_raise()
     signal = _signal("directory_a", (URL, SITE))
     with conn:
-        first = resolution.process_signal(conn, signal, 0.85, NOW.isoformat())
-        second = resolution.process_signal(conn, signal, 0.85, NOW.isoformat())
+        first = resolution.process_signal(conn, signal, NOW.isoformat())
+        second = resolution.process_signal(conn, signal, NOW.isoformat())
         replayed = resolution.process_signal(
-            conn, signal, 0.85, NOW.isoformat(), replay_of=first
+            conn, signal, NOW.isoformat(), replay_of=first
         )
     assert second != first and replayed == first

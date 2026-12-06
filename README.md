@@ -79,16 +79,24 @@ evidence into one confidence between 0 and 1.
 - A name's weight depends on how common it is in your own store: an uncommon full name
   counts for much more than a common one.
 - A first name alone counts for nothing, unless both records sit at one small mail domain
-  (50 people or fewer).
+  (50 people or fewer) — and only when the shared word is a first name, not a surname,
+  a role ("Support") or the organisation's own name.
+- Public mail providers are never an employer or a small context. The list ships as data
+  (`data/public_mail_domains.txt`, about 35,000 free and disposable domains); a domain
+  whose holders carry more than 50 different surnames in your store counts as public too.
 - The same surname with different first names, or "Uncle" or "Jr." on one side only, counts
-  against a match.
-- Evidence that repeats itself is counted once: a name read off a mailbox adds nothing on
-  top of that mailbox, and a phone and its WhatsApp account are one number.
+  against a match. First names that only resemble each other (one letter apart) under one
+  surname are not enough on their own.
+- Evidence that repeats itself is counted once: a name read off a mailbox both records
+  hold adds nothing on top of that mailbox, and a phone and its WhatsApp account are one
+  number. Stronger agreement never scores lower than weaker agreement.
 
 Pairs at 0.20 or higher go to the review queue (`candidates`, `review`) with the full
-explanation; a rejected pair is never proposed again. A record carrying your own name at a
-mail domain you already use is listed first as "this looks like you". Nothing in the queue
-merges until you confirm it.
+explanation, and so does every pair of people with the same full name, however common:
+it is ranked by its confidence, so a very common name lists last. Relatives, a shared
+first name and names that only sound alike stay out. A rejected pair is never proposed
+again. A record carrying your own name at a non-public mail domain already on your record
+is listed first as "this looks like you". Nothing in the queue merges until you confirm it.
 
 ## CLI
 
@@ -96,7 +104,7 @@ merges until you confirm it.
 |---|---|
 | `import PATH [--format json\|csv\|vcard] [--source LABEL]` | Read a contact file. The extension determines the default format. |
 | `sync [--source apple_contacts]` | Sync Apple Contacts on macOS after `uv sync --extra macos`. |
-| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. A reference is a canonical ID (or a prefix of at least 8 characters), email, phone, or an exact name or alias. A name shared by several people is refused with the candidates listed; nothing is guessed. |
+| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. `whois` accepts names, first names, name variants, nicknames, canonical IDs and identifiers. An ambiguous `whois` returns up to five candidates. |
 | `same-person REF REF [--yes] [--override-veto]` | Merge two people you know are one ("Dan and Daniel are the same person"). Shows what will move and asks first. `--override-veto` merges a pair you earlier marked as different or un-merged. |
 | `merges [--person REF] [--limit N] [--json]` | List recent merges: event ID, date, what did it, who was merged into whom, and whether it is active or undone. |
 | `undo-merge EVENT_ID [--reason TEXT] [--yes] [--json]` | Undo one merge exactly. Shows what returns and asks first. The merged-away person comes back with the identifiers that came from them, and the pair is marked as different people so an import does not merge them again. Refuses, with the reason, if the record has changed in a way that rules out an exact undo. |
@@ -118,23 +126,26 @@ remain available. `assert-replay` reports projection replay diagnostics.
 
 ## MCP
 
-Run `uv run universal-contacts mcp` from the checkout for stdio, or configure the
-client with the installed executable's absolute path.
+Run `uv run universal-contacts mcp --read-only` from the checkout for stdio, or
+configure the client with the installed executable's absolute path.
 
 ```json
 {
   "mcpServers": {
     "universal-contacts": {
       "command": "/absolute/path/to/universal_contacts/.venv/bin/universal-contacts",
-      "args": ["--db", "/absolute/path/to/people.db", "mcp"]
+      "args": ["--db", "/absolute/path/to/people.db", "mcp", "--read-only"]
     }
   }
 }
 ```
 
-- Read tools: `search_people`, `get_person` (also `whois`), `list_identifiers`,
-  `list_candidates`, `explain_match`, `find_duplicates`, `propose_merge`, `list_merges`,
-  `preview_undo`, `export`. `get_person` includes `merge_provenance`: each merge the
+- `--read-only` exposes `search_people`, `get_person`, `whois`, `list_identifiers`,
+  `list_candidates` and `explain_match`. `whois` matches case- and accent-insensitively
+  and returns name variants, nicknames and typed, normalized identifiers, including
+  E.164 phone numbers. Ambiguous lookups return a list of candidates.
+- The full server also registers `find_duplicates`, `propose_merge`, `list_merges`,
+  `preview_undo` and `export`. `get_person` includes `merge_provenance` with each merge the
   person was party to, with its event ID and whether it can be undone.
 - Write tools: `add_contact`, `add_identifier`, `remove_identifier`, `rename_person`,
   `merge_people`, `merge` (a review candidate), `undo_merge`, `split`, `veto`,
@@ -154,13 +165,37 @@ client with the installed executable's absolute path.
   identity decisions. Both front ends run without an LLM. An embedding app can
   optionally inject an `LLMProvider` into `PeopleEngine`.
 
+## Merge feed for downstream stores
+
+A store that keeps its own rows keyed by canonical ID follows merges through
+`PeopleEngine.merges_since(min_seq)`. Keep the last `seq` you applied as a watermark and
+pass it back. Events come oldest first; each has `seq` and `event`:
+
+| `event` | Other keys | What to do |
+|---|---|---|
+| `merge` | `merged_from`, `merged_into` | Repoint rows from `merged_from` to `merged_into`. Remember which rows this `seq` moved. |
+| `undo` | `undoes_seq`, `restored`, `survivor` | The merge `undoes_seq` was undone: `restored` is a person again, separate from `survivor`. Move back the rows that merge moved (or rebuild them from their sources). Do not move everything on `survivor`: its own rows stay. |
+| `rebuild` | none | The store was rebuilt and every canonical ID was minted anew. Discard what you derived from earlier events and re-read people. |
+
+```python
+[{"seq": 7, "event": "merge", "merged_from": "<id B>", "merged_into": "<id A>"},
+ {"seq": 9, "event": "undo", "undoes_seq": 7, "restored": "<id B>", "survivor": "<id A>"},
+ {"seq": 12, "event": "rebuild"}]
+```
+
+An `undo` is sent only to a consumer whose watermark is at or past the merge it reverses.
+A consumer that had not read that merge yet is shown neither the merge nor the undo, so a
+consumer reading incrementally and one starting from `0` end in the same state. After a
+`rebuild`, events recorded before it are no longer sent. Chained merges are undone newest
+first, and their `undo` events arrive in that order.
+
 ## Configuration
 
 | Setting | Purpose |
 |---|---|
 | `UNIVERSAL_CONTACTS_HOME` | Data root. Defaults to `~/.universal_contacts` with `db/people.db` and `logs/`. |
 | `--db PATH` | Use a specific SQLite store. Put the option before a subcommand to apply it to that command. |
-| `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. Defaults to `US`. International numbers keep their country code. |
+| `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. The flag overrides the environment variable. The default is `US`. International numbers keep their country code. |
 | `UNIVERSAL_CONTACTS_SCAN_MACOS_IDENTITY`, `--scan-macos-identity` | Opt in to using local macOS identity signals and the Contacts Me card to discover owner candidates. Use `--no-scan-macos-identity` to override the environment. |
 | `UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE` | Optional macOS bundle ID supplied by an embedding app for permission diagnostics. |
 | `UNIVERSAL_CONTACTS_LOG_LEVEL` | Package log level. Defaults to `WARNING`. |

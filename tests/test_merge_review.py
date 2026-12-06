@@ -36,8 +36,8 @@ NEAR_MISS_MERGE = CONTACTS_FIXTURES / "near_miss_merge.json"
 CALENDAR_NAME_VARIANT = CONTACTS_FIXTURES / "calendar_new_name_variant.json"
 
 
-def make_engine(threshold: float = 0.85) -> PeopleEngine:
-    engine = PeopleEngine(db_path=":memory:", now=NOW, soft_merge_threshold=threshold)
+def make_engine() -> PeopleEngine:
+    engine = PeopleEngine(db_path=":memory:", now=NOW)
     engine.initialize()
     return engine
 
@@ -82,7 +82,7 @@ def load_signals(path: Path) -> list[IdentitySignal]:
 def test_near_miss_queues_as_pending_candidate() -> None:
     """Two persons sharing a soft key and a nickname-level name → pending candidate, separate."""
     # Michael Chen / Mike Chen share a URL: scored by the probabilistic matcher, never merged.
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     # Person A: apple_contact_id + URL
     sig_a = IdentitySignal(
@@ -126,7 +126,7 @@ def test_below_review_threshold_discarded() -> None:
     """Score < 0.60 produces no merge_candidates row."""
     # A score below 0.60 means sharing a URL with very different names.
     # We force it by setting threshold=0.99 and using completely unrelated names.
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     sig_a = IdentitySignal(
         identifiers=[
@@ -161,7 +161,7 @@ def test_below_review_threshold_discarded() -> None:
 @pytest.mark.unit
 def test_accept_merge_consolidates_persons() -> None:
     """Pending candidate + accept_merge → person_count - 1, status accepted, returns CanonicalID."""
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     for contact_id, name in [("contact-am-A", "Michael Chen"), ("contact-am-B", "Mike Chen")]:
         engine.assert_identities(
@@ -207,7 +207,7 @@ def test_accept_merge_raises_on_unknown_id() -> None:
 
 @pytest.mark.unit
 def test_accept_merge_raises_on_non_pending() -> None:
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     for contact_id, name in [("contact-anp-A", "Michael Chen"), ("contact-anp-B", "Mike Chen")]:
         engine.assert_identities(
@@ -235,7 +235,7 @@ def test_accept_merge_raises_on_non_pending() -> None:
 @pytest.mark.unit
 def test_reject_merge_inserts_veto() -> None:
     """Pending candidate + reject_merge → veto row exists, candidate status = rejected."""
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     for contact_id, name in [("contact-rmi-A", "Michael Chen"), ("contact-rmi-B", "Mike Chen")]:
         engine.assert_identities(
@@ -270,7 +270,7 @@ def test_reject_merge_inserts_veto() -> None:
 @pytest.mark.unit
 def test_reject_merge_prevents_requeue() -> None:
     """After reject_merge, re-asserting near-miss signals does NOT create a new candidate."""
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     def _assert_pair() -> None:
         for contact_id, name in [
@@ -349,7 +349,7 @@ def test_get_pending_candidates_ordered_by_score() -> None:
 @pytest.mark.unit
 def test_duplicate_candidate_pair_not_reinserted() -> None:
     """Asserting the same near-miss twice results in exactly one candidate row."""
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     sig_a = IdentitySignal(
         identifiers=[
@@ -385,7 +385,7 @@ def test_duplicate_candidate_pair_not_reinserted() -> None:
 @pytest.mark.unit
 def test_accept_merge_identifiers_consolidated() -> None:
     """After accept_merge, the winning canonical has all identifiers from both persons."""
-    engine = make_engine(threshold=0.99)
+    engine = make_engine()
 
     sig_a = IdentitySignal(
         identifiers=[

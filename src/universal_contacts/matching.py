@@ -15,9 +15,8 @@ Rules the scorer enforces:
 
 * **One level per family; correlated evidence is counted once.** A phone and a WhatsApp
   account of the same number are one number. Several mailboxes at one domain are one domain
-  agreement. A name that was parsed from a mailbox (or looked up from a phone number) shares
-  its origin with that family, so only the part of its weight the origin family has not
-  already counted is added.
+  agreement. A name that was parsed from a mailbox (or looked up from a phone number) the
+  two records BOTH hold restates that mailbox or number: it adds nothing beyond it.
 * **Missing or non-comparable evidence weighs zero; contradictions subtract.** The same
   surname with conflicting given names is negative (relatives). A kinship or generational
   title on one side only is strong evidence of two distinct records.
@@ -25,12 +24,17 @@ Rules the scorer enforces:
   the store's own counts, shrunk toward the bundled reference tables so a value seen once
   cannot dominate. A given name alone is worth nothing — unless the two records also share a
   small context (a small company's mail domain), where the weight comes from the expected
-  number of chance namesakes: given-name frequency × context size.
-* **Symmetric.** ``score_pair(a, b) == score_pair(b, a)``.
+  number of chance namesakes: given-name frequency × context size. Only a word that is
+  plausibly a given name earns it — not a surname, a role or the organisation's own name.
+* **Public mailbox providers are nobody's employer.** A listed provider, or a domain whose
+  holders carry many unrelated surnames in this store, gives no weight and no context.
+* **Monotonic.** Stronger agreement never lowers the posterior.
+* **Symmetric.** ``score_pair(a, b) == score_pair(b, a)``, whole result, ties included.
 
 The posterior is a model estimate, not a calibrated probability, and it never authorises a
 merge: only an exact hard identifier merges automatically (see ``resolution.py``). The
-scorer decides what is worth the owner's review, and explains why.
+scorer decides what is worth the owner's review (``reaches_review``: the posterior reaches
+the threshold, or the two records carry the same full name), and explains why.
 """
 
 from __future__ import annotations
@@ -50,13 +54,20 @@ from unidecode import unidecode
 from universal_contacts.name_frequency import given_name_frequency, surname_frequency
 from universal_contacts.schemas.errors import ConfigError
 from universal_contacts.schemas.identity import is_opaque_identity_name
+from universal_contacts.schemas.name_utils import is_role_address
 from universal_contacts.schemas.phonetic import phonetic_key
 
 #: Pairs at or above this posterior are worth the owner's review. Provisional operating
 #: point: revisit once enough owner decisions exist to calibrate against.
 REVIEW_THRESHOLD = 0.20
 
-MODEL_VERSION = "fs-2026.12-1"
+#: Result flag: the two records carry the same full name (given + family, exact or written
+#: without a space) and no kinship or generational title sets them apart. Owner decision:
+#: such a pair ALWAYS reaches review, ranked by its posterior — a very common name ranks low
+#: but is not dropped.
+EXACT_FULL_NAME_FLAG = "exact_full_name_pair"
+
+MODEL_VERSION = "fs-2026.12-2"
 
 #: Reason-source tag every candidate scored by this module carries.
 REASON_SOURCE = "probabilistic_match"
@@ -154,6 +165,9 @@ class MatchModel:
     name_tf_cap: float = 2e-3
     #: A shared mail domain with at most this many people is a small context.
     small_context_max: int = 50
+    #: A mail domain whose holders carry more than this many distinct surnames is a public
+    #: provider, listed or not: no single small organisation looks like that.
+    public_domain_surnames: int = 50
     #: P(given names agree | same person, a surname is missing on one side).
     given_context_m: float = 0.9
     #: Converts "expected chance namesakes in the context" into the level's u.
@@ -198,11 +212,17 @@ class NameObservation:
     ``derived_from`` says the name was not read from a source but derived from another
     piece of this record's evidence: ``"mailbox"`` (parsed from an email local part) or
     ``"phone"`` (looked up from a phone number). Empty means independently observed.
+
+    ``origins`` are the mailboxes or numbers it was derived from, as the record holds them.
+    When the other record holds one of them too, the name is that shared identifier restated
+    and adds nothing. A derived name with no recorded origin is assumed to come from
+    whatever mailbox or number the two records share.
     """
 
     value: str
     source: str = ""
     derived_from: str = ""
+    origins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -283,6 +303,13 @@ def parse_name(value: str) -> ParsedName | None:
 @lru_cache(maxsize=8192)
 def _nickname_set(given: str) -> frozenset[str]:
     return frozenset(_nicknamer.nicknames_of(given) | _nicknamer.canonicals_of(given))
+
+
+def given_name_block_keys(given: str) -> frozenset[str]:
+    """Keys under which every given name that is this one, a nickname of it, or a spelling
+    variant of it also files. Two given names ``_given_relation`` calls exact, nickname or
+    variant always share at least one key, so blocking on these never hides such a pair."""
+    return frozenset({given, *_nickname_set(given), "~" + phonetic_key(given)[0]})
 
 
 def nickname_related(a: str, b: str) -> bool:
@@ -419,7 +446,9 @@ class FrequencyTables:
     surname_counts: Mapping[str, int] = field(default_factory=dict)
     full_name_counts: Mapping[str, int] = field(default_factory=dict)
     domain_people: Mapping[str, int] = field(default_factory=dict)
-    #: Public mailbox providers: sharing one says nothing about an employer.
+    #: Distinct surnames among the people holding a mailbox at each domain.
+    domain_surnames: Mapping[str, int] = field(default_factory=dict)
+    #: Listed public mailbox providers: sharing one says nothing about an employer.
     public_domains: frozenset[str] = frozenset()
     pseudo_count: float = 1000.0
 
@@ -434,20 +463,26 @@ class FrequencyTables:
         surname: Counter[str] = Counter()
         full: Counter[str] = Counter()
         domains: Counter[str] = Counter()
+        domain_surnames: dict[str, set[str]] = {}
         population = 0
         for record in records:
             population += 1
             parsed = [p for p in (parse_name(n.value) for n in record.names) if p is not None]
+            surnames = {p.surname for p in parsed if p.surname}
             given.update({p.given for p in parsed})
-            surname.update({p.surname for p in parsed if p.surname})
+            surname.update(surnames)
             full.update({f"{p.given} {p.surname}" for p in parsed if p.surname})
-            domains.update({email_domain(m) for m in record.emails} - {""})
+            held = {email_domain(m) for m in record.emails} - {""}
+            domains.update(held)
+            for domain in held:
+                domain_surnames.setdefault(domain, set()).update(surnames)
         return cls(
             population=population,
             given_counts=dict(given),
             surname_counts=dict(surname),
             full_name_counts=dict(full),
             domain_people=dict(domains),
+            domain_surnames={domain: len(names) for domain, names in domain_surnames.items()},
             public_domains=public_domains,
             pseudo_count=pseudo_count,
         )
@@ -484,6 +519,13 @@ class FrequencyTables:
             0.0,
         )
         return min(max(independent, observed, model.name_tf_floor), model.name_tf_cap)
+
+    def is_public_domain(self, domain: str, model: MatchModel) -> bool:
+        """A public mailbox provider: listed, or held by too many unrelated surnames here."""
+        return (
+            domain in self.public_domains
+            or self.domain_surnames.get(domain, 0) > model.public_domain_surnames
+        )
 
     def people_at(self, domain: str) -> int:
         """People holding a mailbox at this domain — at least the pair being compared."""
@@ -551,7 +593,13 @@ def posterior_from_weights(prior: float, weights: Iterable[float]) -> float:
 
 
 def reaches_review(result: MatchResult) -> bool:
-    return result.posterior >= REVIEW_THRESHOLD
+    """Worth the owner's review: the posterior earns it, or the full names are the same.
+
+    The one review rule every candidate producer uses. An exact full-name pair is queued
+    whatever its posterior (which still ranks it); nothing weaker — a shared given name, a
+    nickname, a name that sounds alike, relatives — gets in below the threshold.
+    """
+    return result.posterior >= REVIEW_THRESHOLD or EXACT_FULL_NAME_FLAG in result.flags
 
 
 # ── Family comparisons ────────────────────────────────────────────────────────
@@ -566,54 +614,57 @@ def _neutral(family: str, level: str, why: str) -> EvidenceLine:
     return EvidenceLine(family, level, 0.0, why)
 
 
-def _work_domains(record: PersonEvidence, tables: FrequencyTables) -> set[str]:
-    return {email_domain(m) for m in record.emails} - {""} - tables.public_domains
+def work_domains(record: PersonEvidence, tables: FrequencyTables, model: MatchModel) -> set[str]:
+    """The record's mail domains that can stand for an employer or a small context."""
+    return {
+        domain
+        for domain in {email_domain(m) for m in record.emails} - {""}
+        if not tables.is_public_domain(domain, model)
+    }
 
 
 def _norm_set(values: Iterable[str]) -> set[str]:
     return {" ".join(v.lower().split()) for v in values} - {""}
 
 
+def _small_context(
+    a: PersonEvidence, b: PersonEvidence, tables: FrequencyTables, model: MatchModel
+) -> int | None:
+    """People in the smallest small context the two records share, or ``None``.
+
+    Computed from the shared work domains alone, independently of which email level is
+    chosen: two records holding the SAME mailbox share that mailbox's domain too, so exact
+    agreement never loses the context a mere domain agreement would have had.
+    """
+    shared = work_domains(a, tables, model) & work_domains(b, tables, model)
+    people = min((tables.people_at(d) for d in shared), default=model.small_context_max + 1)
+    return people if people <= model.small_context_max else None
+
+
 def _email_line(
     a: PersonEvidence, b: PersonEvidence, tables: FrequencyTables, model: MatchModel
-) -> tuple[EvidenceLine, int | None]:
-    """Email / employer family. Also returns the size of the smallest shared small context."""
+) -> EvidenceLine:
+    """Email / employer family: exactly one level."""
     if _norm_set(a.emails) & _norm_set(b.emails):
-        return _line(model, "email", "exact_mailbox", "both records hold the same mailbox"), None
-    domains_a, domains_b = _work_domains(a, tables), _work_domains(b, tables)
+        return _line(model, "email", "exact_mailbox", "both records hold the same mailbox")
+    domains_a, domains_b = work_domains(a, tables, model), work_domains(b, tables, model)
     shared = domains_a & domains_b
     if shared:
         people = min(tables.people_at(d) for d in shared)
-        if people <= model.small_context_max:
-            return (
-                _line(
-                    model,
-                    "email",
-                    "same_small_domain",
-                    f"different mailboxes at one mail domain held by {people} people",
-                ),
-                people,
-            )
-        return (
-            _line(
-                model,
-                "email",
-                "same_large_domain",
-                f"different mailboxes at one mail domain held by {people} people",
-            ),
-            None,
+        level = "same_small_domain" if people <= model.small_context_max else "same_large_domain"
+        return _line(
+            model,
+            "email",
+            level,
+            f"different mailboxes at one mail domain held by {people} people",
         )
     orgs_a, orgs_b = _norm_set(a.orgs), _norm_set(b.orgs)
     if orgs_a & orgs_b:
-        return _line(model, "email", "same_employer", "both records name the same employer"), None
+        return _line(model, "email", "same_employer", "both records name the same employer")
     if (domains_a or orgs_a) and (domains_b or orgs_b):
-        return (
-            _line(model, "email", "conflict", "work mail domains and employers all differ"),
-            None,
-        )
-    return (
-        _neutral("email", "not_comparable", "no comparable work mailbox or employer on both sides"),
-        None,
+        return _line(model, "email", "conflict", "work mail domains and employers all differ")
+    return _neutral(
+        "email", "not_comparable", "no comparable work mailbox or employer on both sides"
     )
 
 
@@ -621,10 +672,13 @@ def _digits(value: str) -> str:
     return "".join(ch for ch in value.split("@", 1)[0] if ch.isdigit())
 
 
+def _numbers(record: PersonEvidence) -> set[str]:
+    return {_digits(p) for p in record.phones} - {""}
+
+
 def _phone_line(a: PersonEvidence, b: PersonEvidence, model: MatchModel) -> EvidenceLine:
     """Phone family. A phone and a WhatsApp account of one number are one number."""
-    numbers_a = {_digits(p) for p in a.phones} - {""}
-    numbers_b = {_digits(p) for p in b.phones} - {""}
+    numbers_a, numbers_b = _numbers(a), _numbers(b)
     if numbers_a & numbers_b:
         return _line(model, "phone", "same_number", "both records hold the same number")
     if numbers_a and numbers_b:
@@ -684,7 +738,14 @@ def _tf_adjusted_line(
         if name.surname
     )
     adjustment = math.log2(model.name_tf_reference / frequency)
-    u = spec.u * frequency / model.name_tf_reference
+    if names[0].given != names[1].given and level == "typo_one_component":
+        # Given names that only resemble each other under one surname are as likely two
+        # relatives as one person, and a rare surname is exactly what relatives share. Only
+        # one of the two name components agrees, so only half the rarity bonus is earned:
+        # never enough on its own, enough beside independent evidence. A common name still
+        # counts against the pair in full.
+        adjustment = min(adjustment, adjustment / 2.0)
+    u = spec.u * 2.0**-adjustment
     seen = max(tables.full_name_counts.get(f"{name.given} {name.surname}", 0) for name in names)
     return EvidenceLine(
         "name",
@@ -733,15 +794,87 @@ _CONTRADICTION_WHY = {
 }
 
 
+@dataclass(frozen=True)
+class _SharedEvidence:
+    """What the two records hold in common that a derived name could merely restate."""
+
+    mailboxes: frozenset[str]
+    numbers: frozenset[str]
+    #: Words that name an organisation on either record (its mail domains, its employers).
+    organisation_words: frozenset[str] = frozenset()
+
+    def restated_by(self, observation: NameObservation) -> bool:
+        """True when this name was derived from a mailbox or number both records hold."""
+        if observation.derived_from == "mailbox":
+            shared, origins = self.mailboxes, _norm_set(observation.origins)
+        elif observation.derived_from == "phone":
+            shared, origins = self.numbers, {_digits(o) for o in observation.origins} - {""}
+        else:
+            return False
+        return bool(shared & origins) if origins else bool(shared)
+
+
+#: Words that make a name a household or a function, not a person.
+_COLLECTIVE_NAME_WORDS: frozenset[str] = frozenset(
+    {"family", "household", "group", "office", "department", "desk", "accounts", "reception"}
+)
+
+
+def _organisation_words(record: PersonEvidence) -> frozenset[str]:
+    """The words that name this record's organisations: the labels of its mail domains
+    (bar the top-level one) and its stated employers, whole and word by word."""
+    labels = {
+        letters_only(label)
+        for mailbox in record.emails
+        for label in email_domain(mailbox).split(".")[:-1]
+    }
+    employers = {letters_only(org) for org in record.orgs}
+    words = {letters_only(word) for org in record.orgs for word in org.split()}
+    return frozenset(labels | employers | words) - {""}
+
+
+def _is_function_word(word: str) -> bool:
+    return word in _COLLECTIVE_NAME_WORDS or is_role_address(word)
+
+
+def _is_given_name_in_context(
+    a: ParsedName, b: ParsedName, tables: FrequencyTables, organisation_words: frozenset[str]
+) -> bool:
+    """Whether the word two names share is plausibly a person's given name.
+
+    Only then can "the same given name inside a small shared context" mean anything. The
+    shared word is NOT taken for a given name when it is:
+
+    - a single word carrying an honorific ("Mr Quillabrook") — that is a surname;
+    - a role or a collective ("Support", "... Family", "... Billing");
+    - the organisation's own name (a mail domain or an employer on either record);
+    - a word this store knows as a family name more often than as a given name.
+    """
+    word = a.given
+    if any(name.honorific and not name.surname for name in (a, b)):
+        return False
+    if any(_is_function_word(part) for name in (a, b) for part in (name.given, name.surname)):
+        return False
+    if word in organisation_words:
+        return False
+    return tables.surname_counts.get(word, 0) <= tables.given_counts.get(word, 0)
+
+
 def _name_pair_lines(
     a: tuple[NameObservation, ParsedName],
     b: tuple[NameObservation, ParsedName],
     tables: FrequencyTables,
     model: MatchModel,
     context_people: int | None,
-    origin_weights: Mapping[str, float],
-) -> tuple[EvidenceLine, EvidenceLine | None, bool]:
-    """Compare one name of each record: ``(name line, title line, mailbox-derived?)``."""
+    shared: _SharedEvidence,
+) -> tuple[EvidenceLine, EvidenceLine | None, bool, bool]:
+    """Compare one name of each record.
+
+    Returns ``(name line, title line, mailbox-derived?, same full name?)``. The last is the
+    fact that the two names are one full name, observed apart from any identifier the
+    records share, with no kinship or generational title between them — independent of what
+    the line ends up weighing.
+    """
     (obs_a, parsed_a), (obs_b, parsed_b) = a, b
     level, squashed = compare_names(parsed_a, parsed_b)
     if level in AGREEING_NAME_LEVELS:
@@ -750,30 +883,32 @@ def _name_pair_lines(
         line = _line(model, "name", level, _CONTRADICTION_WHY[level])
     else:
         line = _neutral("name", level, _NEUTRAL_NAME_WHY[level])
-    if context_people is not None and parsed_a.given == parsed_b.given and line.weight >= 0:
+    if (
+        context_people is not None
+        and parsed_a.given == parsed_b.given
+        and line.weight >= 0
+        and _is_given_name_in_context(parsed_a, parsed_b, tables, shared.organisation_words)
+    ):
         # A shared given name in a small context: never worth less than the given name alone.
         in_context = _given_context_line(parsed_a.given, context_people, tables, model)
         if in_context.weight > line.weight:
             line = in_context
 
     origins = {obs_a.derived_from, obs_b.derived_from} - {""}
-    if origins:
-        if line.weight < 0:
-            line = _neutral(
-                "name", "derived_not_comparable", "a derived name is not a contradiction"
-            )
-        already_counted = max(max(origin_weights.get(o, 0.0), 0.0) for o in origins)
-        if line.weight > 0 and already_counted > 0:
-            line = EvidenceLine(
-                "name",
-                line.level,
-                max(line.weight - already_counted, 0.0),
-                line.why + "; the name was derived from evidence already counted, so only "
-                "the remainder is added",
-                line.m,
-                line.u,
-                suppressed=True,
-            )
+    if origins and line.weight < 0:
+        line = _neutral("name", "derived_not_comparable", "a derived name is not a contradiction")
+    restated = shared.restated_by(obs_a) or shared.restated_by(obs_b)
+    if line.weight > 0 and restated:
+        line = EvidenceLine(
+            "name",
+            line.level,
+            0.0,
+            line.why + "; the name was derived from a mailbox or number both records hold, "
+            "which is already counted",
+            line.m,
+            line.u,
+            suppressed=True,
+        )
     title = _title_level(parsed_a, parsed_b)
     title_line = (
         _line(
@@ -787,14 +922,29 @@ def _name_pair_lines(
         if title
         else None
     )
-    return line, title_line, squashed or "mailbox" in origins
+    same_full_name = (
+        level == "exact_full_name"
+        and title != "kinship_or_generation_mismatch"
+        # A name read off a mailbox both records hold is that mailbox, not a second name.
+        and not restated
+    )
+    return line, title_line, squashed or "mailbox" in origins, same_full_name
+
+
+def _observation_key(observation: NameObservation) -> tuple[str, str, str, tuple[str, ...]]:
+    return (
+        observation.value,
+        observation.source,
+        observation.derived_from,
+        tuple(sorted(observation.origins)),
+    )
 
 
 def _parsed_names(record: PersonEvidence) -> list[tuple[NameObservation, ParsedName]]:
     pairs = [(obs, parse_name(obs.value)) for obs in record.names]
     return sorted(
         ((obs, p) for obs, p in pairs if p is not None),
-        key=lambda item: (item[0].value, item[0].source, item[0].derived_from),
+        key=lambda item: _observation_key(item[0]),
     )
 
 
@@ -804,29 +954,40 @@ def _name_lines(
     tables: FrequencyTables,
     model: MatchModel,
     context_people: int | None,
-    origin_weights: Mapping[str, float],
-) -> tuple[list[EvidenceLine], bool]:
-    """Best single comparison across every name the two records carry."""
+    shared: _SharedEvidence,
+) -> tuple[list[EvidenceLine], bool, bool]:
+    """Best single comparison across every name the two records carry.
+
+    Also returns whether the chosen comparison involves a mailbox-derived name, and whether
+    ANY pair of names is the same full name (the best-scoring pair need not be that one).
+
+    The choice is a total order over the UNORDERED pair of observations, so swapping the two
+    records returns the same lines and the same flags: heaviest total first, then the
+    heavier name line, then the level, then an independently observed name over a derived
+    one, then the two observations themselves.
+    """
     names_a, names_b = _parsed_names(a), _parsed_names(b)
     if not names_a or not names_b:
-        return [_neutral("name", "unavailable", "no human name on both sides")], False
-    options: list[tuple[tuple[float, float, str], list[EvidenceLine], bool]] = []
+        return [_neutral("name", "unavailable", "no human name on both sides")], False, False
+    options: list[tuple[tuple[Any, ...], list[EvidenceLine], bool]] = []
+    same_full_name = False
     for name_a in names_a:
         for name_b in names_b:
-            line, title_line, derived = _name_pair_lines(
-                name_a, name_b, tables, model, context_people, origin_weights
+            line, title_line, derived, same = _name_pair_lines(
+                name_a, name_b, tables, model, context_people, shared
             )
+            same_full_name = same_full_name or same
             total = line.weight + (title_line.weight if title_line else 0.0)
-            # Ties break on the level name, so the choice never depends on argument order.
+            observations = sorted((_observation_key(name_a[0]), _observation_key(name_b[0])))
             options.append(
                 (
-                    (total, line.weight, line.level),
+                    (total, line.weight, line.level, not derived, observations),
                     [line, *([title_line] if title_line else [])],
                     derived,
                 )
             )
     _, lines, mailbox_derived = max(options, key=lambda option: option[0])
-    return lines, mailbox_derived
+    return lines, mailbox_derived, same_full_name
 
 
 def score_pair(
@@ -836,25 +997,29 @@ def score_pair(
     model: MatchModel = DEFAULT_MODEL,
 ) -> MatchResult:
     """Score two records. Pure, deterministic, symmetric."""
-    email_line, context_people = _email_line(a, b, tables, model)
+    email_line = _email_line(a, b, tables, model)
+    context_people = _small_context(a, b, tables, model)
     phone_line = _phone_line(a, b, model)
     account_line = _account_line(a, b, model)
     city_line = _city_line(a, b, model, max(phone_line.weight, 0.0))
-    name_lines, mailbox_derived = _name_lines(
+    name_lines, mailbox_derived, same_full_name = _name_lines(
         a,
         b,
         tables,
         model,
         context_people,
-        {
-            # A name read off a mailbox repeats that mailbox — not the domain around it.
-            "mailbox": email_line.weight if email_line.level == "exact_mailbox" else 0.0,
-            "phone": phone_line.weight,
-        },
+        # A name read off a mailbox repeats that mailbox — not the domain around it.
+        _SharedEvidence(
+            mailboxes=frozenset(_norm_set(a.emails) & _norm_set(b.emails)),
+            numbers=frozenset(_numbers(a) & _numbers(b)),
+            organisation_words=_organisation_words(a) | _organisation_words(b),
+        ),
     )
     evidence = (*name_lines, email_line, phone_line, account_line, city_line)
     log_odds = math.log2(model.prior / (1.0 - model.prior)) + sum(line.weight for line in evidence)
     flags: list[str] = []
+    if same_full_name:
+        flags.append(EXACT_FULL_NAME_FLAG)
     if mailbox_derived:
         flags.append("mailbox_derived_name")
     if any(line.suppressed for line in evidence):
@@ -869,18 +1034,27 @@ def score_pair(
     )
 
 
-def looks_like_owner(owner: PersonEvidence, other: PersonEvidence) -> bool:
-    """Whether this "looks like you": the owner's name at a mail domain the owner already holds.
+def looks_like_owner(
+    owner: PersonEvidence,
+    other: PersonEvidence,
+    tables: FrequencyTables,
+    model: MatchModel = DEFAULT_MODEL,
+) -> bool:
+    """Whether this "looks like you": the owner's name at a mail domain of the owner's own.
 
-    The name must be the owner's own (exact, squashed, or a direct nickname with the same
-    surname) and the other record must hold a mailbox at a domain one of the owner's own
-    mailboxes uses — a public provider counts here, because the question is no longer
-    "same employer?" but "is this another of your own addresses?". Review only, never a merge.
+    Both halves are required. The name must be one the owner's record independently carries
+    (exact, squashed, or a direct nickname with the same surname) — not one merely derived
+    from one of the owner's mailboxes. And the other record must hold a mailbox at a
+    NON-PUBLIC domain already on the owner's record: at a public provider the owner's name
+    is a namesake, and the domain alone says nothing. Review only, never a merge.
     """
-    owner_domains = {email_domain(m) for m in owner.emails} - {""}
-    if not owner_domains & ({email_domain(m) for m in other.emails} - {""}):
+    if not work_domains(owner, tables, model) & work_domains(other, tables, model):
         return False
-    owner_names = [p for p in (parse_name(n.value) for n in owner.names) if p is not None]
+    owner_names = [
+        parsed
+        for parsed in (parse_name(n.value) for n in owner.names if not n.derived_from)
+        if parsed is not None
+    ]
     other_names = [p for p in (parse_name(n.value) for n in other.names) if p is not None]
     return any(
         compare_names(mine, theirs)[0] in {"exact_full_name", "nickname_exact_surname"}
