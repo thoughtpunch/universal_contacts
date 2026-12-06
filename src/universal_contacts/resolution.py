@@ -773,15 +773,17 @@ def generate_name_collision_merge_candidates(
     return summary
 
 
-def _is_same_record(
+def _still_holds_record(
     conn: sqlite3.Connection,
     existing_id: str,
     normalized_pairs: list[tuple[RawIdentifier, str]],
-    person_name: str,
 ) -> bool:
-    """True when the signal IS a record this person already holds: every identifier it
-    carries is theirs and its name is one they are already known by. Re-observing a record
-    changes no membership, so it resolves to its holder instead of minting a duplicate."""
+    """True when ``existing_id`` still holds every identifier of a record it was projected from.
+
+    Guards the replay of a soft-only observation: its earlier projection answers again only
+    while that person still carries all of the record's values. Agreement on soft values is
+    never, by itself, record identity — the caller must already know this is a replay.
+    """
     held = _identifier_key_set(conn, existing_id)
     incoming = {
         _identifier_review_key(
@@ -789,13 +791,7 @@ def _is_same_record(
         )
         for ident, normalized in normalized_pairs
     }
-    if not incoming <= held:
-        return False
-    person = storage.get_person(conn, existing_id) or {}
-    known_names = {str(person.get("preferred_name") or "")} | {
-        str(v["variant"]) for v in storage.get_name_variants(conn, existing_id)
-    }
-    return person_name in known_names
+    return incoming <= held
 
 
 def resolve_soft_matches(
@@ -807,19 +803,24 @@ def resolve_soft_matches(
     now: str,
     fts_available: bool = True,
     frequency_cache: FrequencyCache | None = None,
+    replay_of: str | None = None,
 ) -> str:
     """A signal that shares only SOFT keys with existing people. Never attaches, never merges.
 
     A soft key (an organisation, a URL, an iMessage handle) is shared by many people, so it
-    cannot say who a signal belongs to. Unless the signal is a record one of the holders
-    already has (``_is_same_record``), it becomes a NEW person, and each holder is scored
-    against it by the probabilistic matcher — using the signal's own identifiers, since the
-    shared key stays with its holder. Pairs at or above the review threshold are queued for
-    the owner; vetoed pairs are never queued. No model call happens here.
+    cannot say who a signal belongs to — not even together with a matching name, which two
+    providers' different records can share. The signal becomes a NEW person, and each holder
+    is scored against it by the probabilistic matcher — using the signal's own identifiers,
+    since the shared key stays with its holder. Pairs at or above the review threshold are
+    queued for the owner; vetoed pairs are never queued. No model call happens here.
+
+    The one exception is an exact replay: ``replay_of`` is the person this very observation
+    was projected to before (the caller's projection log says so). It answers again while
+    that person still holds the record's values, so re-resolving a stale cache row does not
+    mint a duplicate.
     """
-    for existing_id in unique_soft:
-        if _is_same_record(conn, existing_id, normalized_pairs, person_name):
-            return existing_id
+    if replay_of in unique_soft and _still_holds_record(conn, replay_of, normalized_pairs):
+        return replay_of
 
     new_person_id = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
     context = MatchContext(
@@ -1127,8 +1128,13 @@ def process_signal(
     fts_available: bool = False,
     relationship_context_reader: Any | None = None,
     frequency_cache: FrequencyCache | None = None,
+    replay_of: str | None = None,
 ) -> str:
     """Main per-signal dispatch. Returns canonical_id string.
+
+    ``replay_of`` is the person this exact observation was projected to earlier, when the
+    caller's projection log knows one (a stale cache row being re-resolved). It is consulted
+    only on the soft-key path — see :func:`resolve_soft_matches`.
 
     Must be called inside a transaction, and NEVER makes a model or network call
     (first-run-critical-path D3): soft matches are PARKED as pending merge candidates — the
@@ -1289,6 +1295,7 @@ def process_signal(
         now,
         fts_available,
         frequency_cache,
+        replay_of=replay_of,
     )
     _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
     return canonical_id_str

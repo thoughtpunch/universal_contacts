@@ -411,6 +411,9 @@ class PeopleEngine(BaseEngine):
         resolved: list[str | None] = [None] * len(signals)
         hit_finding_ids: list[str] = []
         miss_indices: list[int] = []
+        # Stale-version rows re-resolve, but remember who the observation was projected to:
+        # the resolver honours that only for a soft-only record its holder still carries.
+        replays: dict[int, str] = {}
         stale_count = 0
         quarantined_count = 0
         with conn:
@@ -466,6 +469,7 @@ class PeopleEngine(BaseEngine):
                 if row["status"] == "projected":
                     # NULL/legacy or older projection version — the explicit reprocess trigger.
                     stale_count += 1
+                    replays[idx] = str(row["canonical_id"] or "")
                 miss_indices.append(idx)
             if hit_finding_ids:
                 storage.record_identity_replay_hits(conn, hit_finding_ids, emitted_at)
@@ -507,6 +511,7 @@ class PeopleEngine(BaseEngine):
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
                         frequency_cache=frequency_cache,
+                        replay_of=replays.get(idx),
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -708,11 +713,15 @@ class PeopleEngine(BaseEngine):
         # Chunked commits (first-run-critical-path D7): one transaction per
         # PROJECTION_COMMIT_BATCH replayed findings — same grain as the live assert path.
         frequency_cache = resolution.FrequencyCache()
+        # The log holds one finding per observation, so a record seen on several syncs is
+        # replayed several times. Its later copies are exact replays of the first.
+        run_outcomes: dict[str, str] = {}
         for chunk_start in range(0, len(rows), PROJECTION_COMMIT_BATCH):
             chunk = rows[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             with conn:
                 for row in chunk:
                     signal = cast(IdentitySignal, row["signal"])
+                    record_digest = storage.identity_signal_input_digest(signal)
                     canonical_id_str = resolution.process_signal(
                         conn,
                         signal,
@@ -721,7 +730,9 @@ class PeopleEngine(BaseEngine):
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
                         frequency_cache=frequency_cache,
+                        replay_of=run_outcomes.get(record_digest),
                     )
+                    run_outcomes[record_digest] = canonical_id_str
                     canonical_id_str = self._apply_owner_projection(
                         conn,
                         signal,
