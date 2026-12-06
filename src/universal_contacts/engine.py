@@ -30,6 +30,7 @@ from universal_contacts.errors import (
     PersonNotFoundError,
 )
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
+from universal_contacts.normalization import normalize, normalize_email
 from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
@@ -220,6 +221,7 @@ class PeopleEngine(BaseEngine):
         conn = self._conn
 
         storage.create_tables(conn)
+        self._rekey_email_family(conn)
 
         # Try to create FTS5 virtual table for search
         try:
@@ -245,6 +247,50 @@ class PeopleEngine(BaseEngine):
 
         conn.commit()
         self._ready = True
+
+    def _rekey_email_family(self, conn: sqlite3.Connection) -> None:
+        """Bring stored email-family keys to the one family normalizer; queue collisions.
+
+        Idempotent and transactional (derived ``normalized_value`` only). Two people found
+        holding one mailbox are never merged here — the pair goes to the review queue.
+        """
+        now = self._get_now()
+        with conn:
+            summary = storage.rekey_email_family_identifiers(conn, now)
+            pairs = [
+                pair
+                for pair in summary["collisions"]
+                if all(storage.is_live_person(conn, canonical_id) for canonical_id in pair)
+            ]
+            queued = 0
+            if pairs:
+                context = resolution.match_context(conn)
+                for a_id, b_id in pairs:
+                    outcome = resolution.queue_scored_pair(
+                        conn,
+                        context,
+                        a_id,
+                        b_id,
+                        now,
+                        producer="email_family_rekey",
+                        force=True,
+                        extra={
+                            "source": "email_family_rekey",
+                            "match_type": "shared_mailbox",
+                            "shared_identifier_types": ["email"],
+                        },
+                    )
+                    queued += outcome == "queued"
+        if summary["rekeyed"] or summary["redundant"] or pairs:
+            logger.info(
+                "email_family_identifiers_rekeyed",
+                extra={
+                    "rekeyed": summary["rekeyed"],
+                    "redundant": summary["redundant"],
+                    "collisions": len(pairs),
+                    "candidates_queued": queued,
+                },
+            )
 
     def _bootstrap_owner(self, conn: sqlite3.Connection) -> None:
         from universal_contacts.bootstrap.contacts_me_proactive import (
@@ -1063,7 +1109,7 @@ class PeopleEngine(BaseEngine):
         if target.canonical_id and storage.is_live_person(conn, target.canonical_id):
             return target.canonical_id
         if target.email:
-            norm_email = target.email.strip().lower()
+            norm_email = normalize_email(target.email)
             existing = storage.lookup_identifier(conn, "email", norm_email, as_of=now_str)
             if existing is not None and storage.is_live_person(conn, existing):
                 return existing
@@ -1089,8 +1135,6 @@ class PeopleEngine(BaseEngine):
     def resolve(self, identifier: RawIdentifier) -> CanonicalID | None:
         """Exact typed-identifier lookup. Returns None if no match found."""
         conn = self._conn_or_raise()
-        from universal_contacts.normalization import normalize
-
         norm_val = normalize(identifier)
         # As-of the observation's own moment (time-sliced-identifier-ownership): a meeting from
         # before a recorded transfer resolves to the prior holder; a present-tense question
@@ -1122,8 +1166,6 @@ class PeopleEngine(BaseEngine):
     def resolve_batch(self, identifiers: list[RawIdentifier]) -> dict[str, CanonicalID]:
         """Batch exact lookup. Returns map of normalized_value -> CanonicalID for matches."""
         conn = self._conn_or_raise()
-        from universal_contacts.normalization import normalize
-
         result: dict[str, CanonicalID] = {}
         for ident in identifiers:
             norm_val = normalize(ident)
@@ -1908,8 +1950,6 @@ class PeopleEngine(BaseEngine):
                 f"Person not found or inactive: {person_id}",
                 details={"canonical_id": person_id},
             )
-        from universal_contacts.normalization import normalize
-
         if identifier_type == IdentifierType.phone_e164:
             parsed = normalize_phone_e164(identifier_value, default_region=self.default_phone_region)
             if parsed is None:
@@ -2407,7 +2447,6 @@ class PeopleEngine(BaseEngine):
         Distinct from the ``identifier_remove`` CORRECTION, which retracts a wrong claim and
         deletes the row. Idempotent; audited as ``identifier_release``.
         """
-        from universal_contacts.normalization import normalize
         from universal_contacts.schemas.identifier_ownership import iso_instant
         from universal_contacts.schemas.identity import RawIdentifier as _RI
 
@@ -2501,8 +2540,6 @@ class PeopleEngine(BaseEngine):
                     "user_action": "Pick an existing person as the new holder.",
                 },
             )
-        from universal_contacts.normalization import normalize
-
         probe = _RI(identifier_type=identifier_type, value=value, source=source, observed_at=now)
         normalized = normalize(probe)
         prior_holder = storage.lookup_identifier(

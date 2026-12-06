@@ -16,6 +16,28 @@ from universal_contacts.schemas.phone import normalize_phone_e164
 # are the same delivery address.
 _GMAIL_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
 
+#: Every identifier type that carries an email address. An address is one mailbox whichever
+#: system observed it, so the whole family shares ONE normalizer (:func:`normalize_email`).
+EMAIL_FAMILY_TYPES: frozenset[IdentifierType] = frozenset(
+    {
+        IdentifierType.email,
+        IdentifierType.slack_email,
+        IdentifierType.zoom_email,
+        IdentifierType.calendar_email,
+    }
+)
+_EMAIL_FAMILY_VALUES = frozenset(member.value for member in EMAIL_FAMILY_TYPES)
+
+
+def current_key(identifier_type: str, stored_key: str) -> str:
+    """A stored normalized key as today's normalizer writes it.
+
+    Append-only audit rows (owner removals, releases, transfers) keep the key that was current
+    when they were written. An email-family key recorded by the older lowercase-only rule is
+    read back through :func:`normalize_email`, which is idempotent on a key it produced.
+    """
+    return normalize_email(stored_key) if identifier_type in _EMAIL_FAMILY_VALUES else stored_key
+
 
 def normalize_email(email: str) -> str:
     """Return the canonical form of an email address.
@@ -54,15 +76,8 @@ def normalize(identifier: RawIdentifier) -> str:
     value = identifier.value
     itype = identifier.identifier_type
 
-    if itype == IdentifierType.email:
+    if itype in EMAIL_FAMILY_TYPES:
         return normalize_email(value)
-
-    if itype in (
-        IdentifierType.zoom_email,
-        IdentifierType.slack_email,
-        IdentifierType.calendar_email,
-    ):
-        return value.strip().lower()
 
     if itype == IdentifierType.phone_e164:
         # The single canonical normalizer (phonenumbers-backed): storage and every provider

@@ -17,6 +17,7 @@ from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
+from universal_contacts.normalization import current_key, normalize_email
 from universal_contacts.schemas.db import BaseDB, TableCategory
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.evidence import IdentitySignal
@@ -3516,12 +3517,12 @@ def standing_identifier_releases(conn: sqlite3.Connection, canonical_id: str) ->
         (canonical_id,),
     ).fetchall()
     times: dict[str, str] = {}
-    for ctype, _field, old_value, new_value, _applied_at in rows:
+    for ctype, field, old_value, new_value, _applied_at in rows:
         if ctype == "identifier_release":
             if old_value:
-                times[str(old_value)] = str(new_value)
+                times[current_key(str(field or ""), str(old_value))] = str(new_value)
         elif new_value:
-            times.pop(str(new_value), None)
+            times.pop(current_key(str(field or ""), str(new_value)), None)
     return times
 
 
@@ -3556,7 +3557,8 @@ def standing_identifier_removals(
         value = old_value if ctype == "identifier_remove" else new_value
         if not value or not field:
             continue
-        value_str, field_str = str(value), str(field)
+        field_str = str(field)
+        value_str = current_key(field_str, str(value))
         if ctype == "identifier_remove":
             if field_str in _EMAIL_IDENTIFIER_TYPES:
                 removed_emails.add(value_str)
@@ -4124,6 +4126,78 @@ def renormalize_phone_identifiers(
     if apply:
         conn.commit()
     return counts
+
+
+def _ordered_pair(a_canonical_id: str, b_canonical_id: str) -> tuple[str, str]:
+    lo, hi = sorted((a_canonical_id, b_canonical_id))
+    return lo, hi
+
+
+def rekey_email_family_identifiers(conn: sqlite3.Connection, now: str) -> dict[str, Any]:
+    """Re-key stored email-family identifiers through the one family normalizer.
+
+    Rows written when only the ``email`` type folded mailbox aliases (and by the owner
+    confirmation path, which lowercased only) carry a key today's lookups never ask for.
+    Each such row's ``normalized_value`` is recomputed from its raw ``value``; the raw value,
+    the identifier type and the tenure are untouched. Idempotent — a second run changes
+    nothing. Does NOT commit: the caller owns the transaction.
+
+    A row is left exactly as it is when the new key is already held, under the same type
+    and for an overlapping tenure, by another row: ``redundant`` when that row is the same
+    person's, a collision when it is someone else's. ``collisions`` lists every pair of
+    people who turn out to hold one mailbox (same type, or across family types) so the
+    caller can queue them for review. Nothing is merged here.
+    """
+    rows = conn.execute(
+        f"""SELECT seq, canonical_id, identifier_type, value, normalized_value,
+                   valid_from, valid_until
+            FROM identifiers
+            WHERE identifier_type IN ({_marks(len(EMAIL_FAMILY_IDENTIFIER_TYPES))})
+              AND (normalized_value LIKE '%@gmail.com'
+                   OR normalized_value LIKE '%@googlemail.com'
+                   OR normalized_value <> lower(trim(value)))
+            ORDER BY seq""",
+        EMAIL_FAMILY_IDENTIFIER_TYPES,
+    ).fetchall()
+    overlap = (
+        "SELECT DISTINCT canonical_id FROM identifiers WHERE seq <> ? AND normalized_value = ? "
+        "AND (? IS NULL OR valid_from < ?) AND (valid_until IS NULL OR ? < valid_until) "
+    )
+    rekeyed = redundant = 0
+    collisions: set[tuple[str, str]] = set()
+    for seq, canonical_id, identifier_type, value, stored_key, valid_from, valid_until in rows:
+        new_key = normalize_email(str(value))
+        if new_key == stored_key:
+            continue
+        interval = (seq, new_key, valid_until, valid_until, valid_from)
+        same_type = {
+            str(row[0])
+            for row in conn.execute(
+                overlap + "AND identifier_type = ?", (*interval, identifier_type)
+            ).fetchall()
+        }
+        others = same_type - {str(canonical_id)}
+        if others:
+            collisions.update(_ordered_pair(str(canonical_id), other) for other in others)
+            continue
+        if same_type:
+            redundant += 1
+            continue
+        conn.execute(
+            "UPDATE identifiers SET normalized_value = ?, updated_at = ? WHERE seq = ?",
+            (new_key, now, seq),
+        )
+        rekeyed += 1
+        family = conn.execute(
+            overlap + f"AND identifier_type IN ({_marks(len(EMAIL_FAMILY_IDENTIFIER_TYPES))})",
+            (*interval, *EMAIL_FAMILY_IDENTIFIER_TYPES),
+        ).fetchall()
+        collisions.update(
+            _ordered_pair(str(canonical_id), str(row[0]))
+            for row in family
+            if str(row[0]) != str(canonical_id)
+        )
+    return {"rekeyed": rekeyed, "redundant": redundant, "collisions": sorted(collisions)}
 
 
 def _phone_geo_residuals(conn: sqlite3.Connection) -> dict[str, int]:
@@ -4993,7 +5067,8 @@ def reapply_identifier_transfers(conn: sqlite3.Connection, now: str) -> int:
         if not field:
             continue
         if ctype == "identifier_release":
-            identifier_type, value = str(field), str(old_value or "")
+            identifier_type = str(field)
+            value = current_key(identifier_type, str(old_value or ""))
             boundary = str(new_value or "")
             if not value or not boundary:
                 continue
@@ -5017,6 +5092,7 @@ def reapply_identifier_transfers(conn: sqlite3.Connection, now: str) -> int:
         if ":" not in str(field):
             continue  # a legacy row without the value cannot be replayed
         identifier_type, value = str(field).split(":", 1)
+        value = current_key(identifier_type, value)
         to_canonical = str(entity_b) if entity_b else str(entity)
         boundary = str(new_value or "")
         if not value or not boundary or not to_canonical:
