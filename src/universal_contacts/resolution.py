@@ -408,9 +408,12 @@ def _sources_for_review_context(context: list[dict[str, str]]) -> list[str]:
 
 # ── Evidence for the probabilistic scorer ─────────────────────────────────────
 
-_PHONE_IDENTIFIER_TYPES = frozenset(
-    {"phone_e164", "whatsapp_phone", "whatsapp_user_jid", "whatsapp_jid"}
-)
+_PHONE_IDENTIFIER_TYPES = frozenset({"phone_e164", "whatsapp_phone"})
+_WHATSAPP_JID_TYPES = frozenset({"whatsapp_user_jid", "whatsapp_jid"})
+# A WhatsApp JID is a phone number only on the phone-based servers. A privacy id
+# ("<digits>@lid") or a group id is an account handle whose digits are not a number.
+_WHATSAPP_PHONE_JID = re.compile(r"\d+@(s\.whatsapp\.net|c\.us)")
+_WHATSAPP_ACCOUNT_NAMESPACE = "whatsapp_account"
 _ACCOUNT_IDENTIFIER_TYPES = frozenset(
     {
         "slack_uid",
@@ -434,9 +437,11 @@ def _evidence_from_rows(
 ) -> matching.PersonEvidence:
     """Build one record's evidence from ``(variant, source)`` and ``(type, normalized)`` rows.
 
-    A phone and a WhatsApp account land in the same family; an iMessage id is a mailbox or a
-    number depending on its shape. A name is marked mailbox-derived when its source says so
-    or when a single-word name is just the record's own mailbox local part.
+    A phone and a phone-based WhatsApp account land in the same family; a WhatsApp privacy
+    id is an account handle, never a number; an iMessage id is a mailbox or a number
+    depending on its shape. A name is marked mailbox-derived when its source says so or when
+    a single-word name is just the record's own mailbox local part, and it keeps the
+    mailboxes it can have come from so the scorer counts a shared origin once.
     """
     emails: list[str] = []
     phones: list[str] = []
@@ -447,29 +452,38 @@ def _evidence_from_rows(
             emails.append(value)
         elif identifier_type in _PHONE_IDENTIFIER_TYPES:
             phones.append(value)
+        elif identifier_type in _WHATSAPP_JID_TYPES:
+            if _WHATSAPP_PHONE_JID.fullmatch(value):
+                phones.append(value)
+            else:
+                accounts.append((_WHATSAPP_ACCOUNT_NAMESPACE, value))
         elif identifier_type == "imessage_id":
             (emails if "@" in value else phones).append(value)
         elif identifier_type == "org":
             orgs.append(value)
         elif identifier_type in _ACCOUNT_IDENTIFIER_TYPES:
             accounts.append((identifier_type, value))
-    local_parts = {matching.letters_only(email.split("@", 1)[0]) for email in emails}
+    by_local_part: dict[str, list[str]] = {}
+    for email in sorted(emails):
+        by_local_part.setdefault(matching.letters_only(email.split("@", 1)[0]), []).append(email)
     sources = dict(variants)
     sources.setdefault(preferred_name, "preferred_name")
-    names = tuple(
-        matching.NameObservation(
-            value=name,
-            source=source,
-            derived_from="mailbox"
-            if source in DERIVED_NAME_SOURCES
-            or (" " not in name.strip() and matching.letters_only(name) in local_parts)
-            else "",
+    names: list[matching.NameObservation] = []
+    for name, source in sorted(sources.items()):
+        if not name.strip():
+            continue
+        origins = tuple(by_local_part.get(matching.letters_only(name), ()))
+        derived = source in DERIVED_NAME_SOURCES or (" " not in name.strip() and bool(origins))
+        names.append(
+            matching.NameObservation(
+                value=name,
+                source=source,
+                derived_from="mailbox" if derived else "",
+                origins=origins if derived else (),
+            )
         )
-        for name, source in sorted(sources.items())
-        if name.strip()
-    )
     return matching.PersonEvidence(
-        names=names,
+        names=tuple(names),
         emails=tuple(sorted(emails)),
         phones=tuple(sorted(phones)),
         orgs=tuple(sorted(orgs)),

@@ -535,30 +535,87 @@ def test_city_from_a_phone_number_adds_nothing_once_the_phone_is_counted() -> No
 # ── Correlated evidence ───────────────────────────────────────────────────────
 
 
-def test_name_derived_from_a_mailbox_adds_only_the_remainder() -> None:
+def test_name_parsed_from_the_shared_mailbox_adds_nothing_beyond_the_mailbox() -> None:
+    """Review #20: one mailbox seen twice is one piece of evidence, however rare the name in it.
+
+    Contract change: the derived name used to add "the remainder" of its full-name weight,
+    which lifted a 0.010 pair to 0.957 on nothing but the mailbox restated.
+    """
     table = tables()
     mailbox = ("zorvan.quillabrook@quillworks.example",)
-    derived = NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox")
+    derived = NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox", mailbox)
 
     same_mailbox = score_pair(person(emails=mailbox), person(emails=mailbox), table)
-    with_derived_name = score_pair(
+    derived_both = score_pair(
         person(derived, emails=mailbox), person(derived, emails=mailbox), table
     )
-    independent_name = score_pair(
+    derived_one = score_pair(
+        person(derived, emails=mailbox), person("Zorvan Quillabrook", emails=mailbox), table
+    )
+    independent = score_pair(
         person("Zorvan Quillabrook", emails=mailbox),
         person("Zorvan Quillabrook", emails=mailbox),
         table,
     )
 
-    name_line = with_derived_name.line("name")
-    assert name_line is not None and name_line.suppressed
-    full_weight = weights(independent_name)["name"]
-    assert name_line.weight == pytest.approx(full_weight - weights(same_mailbox)["email"])
-    assert same_mailbox.posterior < with_derived_name.posterior < independent_name.posterior
-    assert set(with_derived_name.flags) == {
-        "mailbox_derived_name",
-        "correlated_evidence_counted_once",
-    }
+    for restated in (derived_both, derived_one):
+        name_line = restated.line("name")
+        assert name_line is not None and name_line.suppressed
+        assert name_line.level == "exact_full_name" and name_line.weight == 0.0
+        assert restated.posterior == same_mailbox.posterior
+        assert set(restated.flags) == {"mailbox_derived_name", "correlated_evidence_counted_once"}
+    assert not matching.reaches_review(derived_both)
+    # Two sources that each wrote the name down are independent of the mailbox.
+    assert independent.posterior > same_mailbox.posterior
+    assert not independent.line("name").suppressed  # type: ignore[union-attr]
+
+
+def test_derived_name_counts_when_its_origin_is_not_the_shared_evidence() -> None:
+    table = tables()
+    shared = "shared.inbox@quillworks.example"
+    own_a, own_b = "zorvan.quillabrook@one.example", "zorvanquillabrook@two.example"
+
+    def derived(origin: str) -> NameObservation:
+        return NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox", (origin,))
+
+    # Each name was parsed from a mailbox the other record does not hold: two observations.
+    result = score_pair(
+        person(derived(own_a), emails=(shared, own_a)),
+        person(derived(own_b), emails=(shared, own_b)),
+        table,
+    )
+    name_line = result.line("name")
+    assert name_line is not None and not name_line.suppressed and name_line.weight > 0
+    assert "correlated_evidence_counted_once" not in result.flags
+
+    # Origin not recorded: with a shared mailbox the name cannot be shown to be independent.
+    unknown = NameObservation("Zorvan Quillabrook", "email_local_part", "mailbox")
+    cautious = score_pair(
+        person(unknown, emails=(shared, own_a)), person(unknown, emails=(shared, own_b)), table
+    )
+    assert cautious.line("name").weight == 0.0  # type: ignore[union-attr]
+    assert cautious.line("name").suppressed  # type: ignore[union-attr]
+
+
+def test_name_looked_up_from_the_shared_phone_adds_nothing_beyond_the_phone() -> None:
+    table = tables()
+    looked_up = NameObservation("Zorvan Quillabrook", "caller_id", "phone", ("+15550100",))
+    phone_only = score_pair(person(phones=("+15550100",)), person(phones=("+15550100",)), table)
+    with_names = score_pair(
+        person(looked_up, phones=("+15550100",)),
+        person(looked_up, phones=("15550100@s.whatsapp.net",)),
+        table,
+    )
+    assert with_names.posterior == phone_only.posterior
+    assert with_names.line("name").suppressed  # type: ignore[union-attr]
+    assert "mailbox_derived_name" not in with_names.flags
+    # Looked up from two different numbers, the same rare name is two observations.
+    other = NameObservation("Zorvan Quillabrook", "caller_id", "phone", ("+15550101",))
+    apart = score_pair(
+        person(looked_up, phones=("+15550100",)), person(other, phones=("+15550101",)), table
+    )
+    assert apart.line("name").weight > 0  # type: ignore[union-attr]
+    assert not apart.line("name").suppressed  # type: ignore[union-attr]
 
 
 def test_mailbox_derived_name_is_not_discounted_by_a_merely_shared_domain() -> None:

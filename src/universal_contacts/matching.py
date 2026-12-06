@@ -15,9 +15,8 @@ Rules the scorer enforces:
 
 * **One level per family; correlated evidence is counted once.** A phone and a WhatsApp
   account of the same number are one number. Several mailboxes at one domain are one domain
-  agreement. A name that was parsed from a mailbox (or looked up from a phone number) shares
-  its origin with that family, so only the part of its weight the origin family has not
-  already counted is added.
+  agreement. A name that was parsed from a mailbox (or looked up from a phone number) the
+  two records BOTH hold restates that mailbox or number: it adds nothing beyond it.
 * **Missing or non-comparable evidence weighs zero; contradictions subtract.** The same
   surname with conflicting given names is negative (relatives). A kinship or generational
   title on one side only is strong evidence of two distinct records.
@@ -198,11 +197,17 @@ class NameObservation:
     ``derived_from`` says the name was not read from a source but derived from another
     piece of this record's evidence: ``"mailbox"`` (parsed from an email local part) or
     ``"phone"`` (looked up from a phone number). Empty means independently observed.
+
+    ``origins`` are the mailboxes or numbers it was derived from, as the record holds them.
+    When the other record holds one of them too, the name is that shared identifier restated
+    and adds nothing. A derived name with no recorded origin is assumed to come from
+    whatever mailbox or number the two records share.
     """
 
     value: str
     source: str = ""
     derived_from: str = ""
+    origins: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -621,10 +626,13 @@ def _digits(value: str) -> str:
     return "".join(ch for ch in value.split("@", 1)[0] if ch.isdigit())
 
 
+def _numbers(record: PersonEvidence) -> set[str]:
+    return {_digits(p) for p in record.phones} - {""}
+
+
 def _phone_line(a: PersonEvidence, b: PersonEvidence, model: MatchModel) -> EvidenceLine:
     """Phone family. A phone and a WhatsApp account of one number are one number."""
-    numbers_a = {_digits(p) for p in a.phones} - {""}
-    numbers_b = {_digits(p) for p in b.phones} - {""}
+    numbers_a, numbers_b = _numbers(a), _numbers(b)
     if numbers_a & numbers_b:
         return _line(model, "phone", "same_number", "both records hold the same number")
     if numbers_a and numbers_b:
@@ -733,13 +741,31 @@ _CONTRADICTION_WHY = {
 }
 
 
+@dataclass(frozen=True)
+class _SharedEvidence:
+    """What the two records hold in common that a derived name could merely restate."""
+
+    mailboxes: frozenset[str]
+    numbers: frozenset[str]
+
+    def restated_by(self, observation: NameObservation) -> bool:
+        """True when this name was derived from a mailbox or number both records hold."""
+        if observation.derived_from == "mailbox":
+            shared, origins = self.mailboxes, _norm_set(observation.origins)
+        elif observation.derived_from == "phone":
+            shared, origins = self.numbers, {_digits(o) for o in observation.origins} - {""}
+        else:
+            return False
+        return bool(shared & origins) if origins else bool(shared)
+
+
 def _name_pair_lines(
     a: tuple[NameObservation, ParsedName],
     b: tuple[NameObservation, ParsedName],
     tables: FrequencyTables,
     model: MatchModel,
     context_people: int | None,
-    origin_weights: Mapping[str, float],
+    shared: _SharedEvidence,
 ) -> tuple[EvidenceLine, EvidenceLine | None, bool]:
     """Compare one name of each record: ``(name line, title line, mailbox-derived?)``."""
     (obs_a, parsed_a), (obs_b, parsed_b) = a, b
@@ -757,23 +783,19 @@ def _name_pair_lines(
             line = in_context
 
     origins = {obs_a.derived_from, obs_b.derived_from} - {""}
-    if origins:
-        if line.weight < 0:
-            line = _neutral(
-                "name", "derived_not_comparable", "a derived name is not a contradiction"
-            )
-        already_counted = max(max(origin_weights.get(o, 0.0), 0.0) for o in origins)
-        if line.weight > 0 and already_counted > 0:
-            line = EvidenceLine(
-                "name",
-                line.level,
-                max(line.weight - already_counted, 0.0),
-                line.why + "; the name was derived from evidence already counted, so only "
-                "the remainder is added",
-                line.m,
-                line.u,
-                suppressed=True,
-            )
+    if origins and line.weight < 0:
+        line = _neutral("name", "derived_not_comparable", "a derived name is not a contradiction")
+    if line.weight > 0 and (shared.restated_by(obs_a) or shared.restated_by(obs_b)):
+        line = EvidenceLine(
+            "name",
+            line.level,
+            0.0,
+            line.why + "; the name was derived from a mailbox or number both records hold, "
+            "which is already counted",
+            line.m,
+            line.u,
+            suppressed=True,
+        )
     title = _title_level(parsed_a, parsed_b)
     title_line = (
         _line(
@@ -790,8 +812,13 @@ def _name_pair_lines(
     return line, title_line, squashed or "mailbox" in origins
 
 
-def _observation_key(observation: NameObservation) -> tuple[str, str, str]:
-    return (observation.value, observation.source, observation.derived_from)
+def _observation_key(observation: NameObservation) -> tuple[str, str, str, tuple[str, ...]]:
+    return (
+        observation.value,
+        observation.source,
+        observation.derived_from,
+        tuple(sorted(observation.origins)),
+    )
 
 
 def _parsed_names(record: PersonEvidence) -> list[tuple[NameObservation, ParsedName]]:
@@ -808,7 +835,7 @@ def _name_lines(
     tables: FrequencyTables,
     model: MatchModel,
     context_people: int | None,
-    origin_weights: Mapping[str, float],
+    shared: _SharedEvidence,
 ) -> tuple[list[EvidenceLine], bool]:
     """Best single comparison across every name the two records carry.
 
@@ -824,7 +851,7 @@ def _name_lines(
     for name_a in names_a:
         for name_b in names_b:
             line, title_line, derived = _name_pair_lines(
-                name_a, name_b, tables, model, context_people, origin_weights
+                name_a, name_b, tables, model, context_people, shared
             )
             total = line.weight + (title_line.weight if title_line else 0.0)
             observations = sorted((_observation_key(name_a[0]), _observation_key(name_b[0])))
@@ -856,11 +883,11 @@ def score_pair(
         tables,
         model,
         context_people,
-        {
-            # A name read off a mailbox repeats that mailbox — not the domain around it.
-            "mailbox": email_line.weight if email_line.level == "exact_mailbox" else 0.0,
-            "phone": phone_line.weight,
-        },
+        # A name read off a mailbox repeats that mailbox — not the domain around it.
+        _SharedEvidence(
+            mailboxes=frozenset(_norm_set(a.emails) & _norm_set(b.emails)),
+            numbers=frozenset(_numbers(a) & _numbers(b)),
+        ),
     )
     evidence = (*name_lines, email_line, phone_line, account_line, city_line)
     log_odds = math.log2(model.prior / (1.0 - model.prior)) + sum(line.weight for line in evidence)

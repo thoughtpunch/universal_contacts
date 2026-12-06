@@ -442,15 +442,16 @@ def test_bulk_pass_skips_pairs_that_already_share_an_identifier() -> None:
     assert resolution.queue_scored_pair(conn, context, a, b, NOW_S, producer="t") == "existing"
     with conn:
         conn.execute("DELETE FROM merge_candidates")
-    # Force the "both hold one identifier" shape the unique index normally prevents.
-    shared = {("email", "zq1@example.com")}
-    original = resolution._identifier_key_set
-    resolution._identifier_key_set = lambda _conn, _id: shared  # type: ignore[assignment]
-    try:
-        summary = engine.generate_merge_candidates()
-    finally:
-        resolution._identifier_key_set = original  # type: ignore[assignment]
+        # A legacy cross-family row: the second person holds the first one's address as a
+        # calendar address. The real lookup has to see through the email family.
+        conn.execute(
+            "INSERT INTO identifiers (canonical_id, identifier_type, value, normalized_value, "
+            "source, observed_at) VALUES (?, 'calendar_email', ?, ?, 'legacy', ?)",
+            (b, "zq1@example.com", "zq1@example.com", NOW_S),
+        )
+    summary = engine.generate_merge_candidates()
     assert summary["skipped_shared_identifier"] == 1 and summary["inserted"] == 0
+    assert queue(engine) == []
 
 
 def test_oversized_blocks_are_truncated_and_counted(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -532,9 +533,108 @@ def test_evidence_builder_groups_identifiers_into_families() -> None:
     assert evidence.phones == ("+15550100108", "+15550100109", "15550100108@s.whatsapp.net")
     assert evidence.orgs == ("Quillworks",)
     assert evidence.accounts == (("slack_uid", "U1"),)
-    by_name = {n.value: n.derived_from for n in evidence.names}
-    # A single word that is just the record's own mailbox local part is mailbox-derived.
-    assert by_name == {"Zorvan Quillabrook": "", "zorvanq": "mailbox"}
+    by_name = {n.value: (n.derived_from, n.origins) for n in evidence.names}
+    # A single word that is just the record's own mailbox local part is mailbox-derived, and
+    # the mailbox it came from is kept so a shared origin can be counted once.
+    assert by_name == {
+        "Zorvan Quillabrook": ("", ()),
+        "zorvanq": ("mailbox", ("zorvanq@example.com",)),
+    }
+
+
+def test_evidence_builder_keeps_whatsapp_privacy_ids_out_of_the_phone_family() -> None:
+    evidence = resolution._evidence_from_rows(
+        "Zorvan Quillabrook",
+        [],
+        [
+            ("whatsapp_phone", "+15550100108"),
+            ("whatsapp_user_jid", "15550100109@s.whatsapp.net"),
+            ("whatsapp_jid", "15550100110@c.us"),
+            ("whatsapp_jid", "15550100111@lid"),
+            ("whatsapp_user_jid", "group-chat@g.us"),
+        ],
+    )
+    assert evidence.phones == ("+15550100108", "15550100109@s.whatsapp.net", "15550100110@c.us")
+    assert evidence.accounts == (
+        ("whatsapp_account", "15550100111@lid"),
+        ("whatsapp_account", "group-chat@g.us"),
+    )
+
+
+def bare_person(
+    engine: PeopleEngine,
+    person_id: str,
+    name: str,
+    name_source: str,
+    *identifiers: tuple[str, str],
+) -> str:
+    """A person written straight to storage: the legacy shapes ingest can no longer produce."""
+    conn = engine._conn_or_raise()
+    with conn:
+        storage.create_person(conn, person_id, name, NOW_S)
+        storage.upsert_name_variant(conn, person_id, name, name_source)
+        for identifier_type, value in identifiers:
+            # Raw rows: ``storage.insert_identifier`` now refuses a second open holder of one
+            # address across the email family, but stores written before that guard have them.
+            conn.execute(
+                "INSERT INTO identifiers (canonical_id, identifier_type, value, "
+                "normalized_value, source, observed_at) VALUES (?, ?, ?, ?, 'legacy', ?)",
+                (person_id, identifier_type, value, value, NOW_S),
+            )
+    return person_id
+
+
+def test_name_parsed_from_one_shared_mailbox_scores_as_the_mailbox_alone() -> None:
+    """Review #20, through storage: two legacy records hold one mailbox under different
+    email-family types, and each got its only name by parsing that mailbox."""
+    engine = make_engine()
+    mailbox = "zorvan.quillabrook@quillworks.example"
+    a = bare_person(
+        engine,
+        "00000000-0000-4000-8000-0000000000a1",
+        "Zorvan Quillabrook",
+        "email_local_part",
+        ("email", mailbox),
+    )
+    b = bare_person(
+        engine,
+        "00000000-0000-4000-8000-0000000000a2",
+        "Zorvan Quillabrook",
+        "email_local_part",
+        ("calendar_email", mailbox),
+    )
+    conn = engine._conn_or_raise()
+    result, _ = resolution._score_candidate(conn, resolution.match_context(conn), a, b)
+    name_line, email_line = result.line("name"), result.line("email")
+    assert name_line is not None and email_line is not None
+    assert email_line.level == "exact_mailbox"
+    assert name_line.weight == 0.0 and name_line.suppressed
+    assert result.posterior == pytest.approx(
+        matching.posterior_from_weights(matching.DEFAULT_MODEL.prior, [email_line.weight])
+    )
+    assert not matching.reaches_review(result)
+
+
+def test_whatsapp_privacy_id_with_a_phone_numbers_digits_is_not_that_phone() -> None:
+    """Review #20: an ``@lid`` account id is not a telephone number, whatever its digits."""
+    engine = make_engine()
+    ingest(
+        engine,
+        sig("Zorvan", (T.phone_e164, "+15550100123")),
+        sig("Zorvan", (T.whatsapp_jid, "15550100123@lid")),
+        sig("Maren", (T.phone_e164, "+15550100124")),
+        sig("Maren", (T.whatsapp_jid, "15550100124@s.whatsapp.net")),
+    )
+    conn = engine._conn_or_raise()
+    context = resolution.match_context(conn)
+    by_name: dict[str, list[str]] = {}
+    for person_id, evidence in context.evidence.items():
+        by_name.setdefault(evidence.names[0].value, []).append(person_id)
+    privacy, _ = resolution._score_candidate(conn, context, *by_name["Zorvan"])
+    phone_based, _ = resolution._score_candidate(conn, context, *by_name["Maren"])
+    assert privacy.line("phone").level == "not_comparable"  # type: ignore[union-attr]
+    assert phone_based.line("phone").level == "same_number"  # type: ignore[union-attr]
+    assert phone_based.posterior > privacy.posterior
 
 
 def test_frequency_cache_rebuilds_only_after_the_store_has_drifted() -> None:
