@@ -846,7 +846,11 @@ def score_pair(
         tables,
         model,
         context_people,
-        {"mailbox": email_line.weight, "phone": phone_line.weight},
+        {
+            # A name read off a mailbox repeats that mailbox — not the domain around it.
+            "mailbox": email_line.weight if email_line.level == "exact_mailbox" else 0.0,
+            "phone": phone_line.weight,
+        },
     )
     evidence = (*name_lines, email_line, phone_line, account_line, city_line)
     log_odds = math.log2(model.prior / (1.0 - model.prior)) + sum(line.weight for line in evidence)

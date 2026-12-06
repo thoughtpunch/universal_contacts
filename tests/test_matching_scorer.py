@@ -12,7 +12,6 @@ import math
 import pytest
 
 from universal_contacts import matching
-from universal_contacts.schemas.errors import ConfigError
 from universal_contacts.matching import (
     DEFAULT_MODEL,
     CityObservation,
@@ -28,6 +27,7 @@ from universal_contacts.matching import (
     score_pair,
 )
 from universal_contacts.name_frequency import given_name_frequency, surname_frequency
+from universal_contacts.schemas.errors import ConfigError
 
 pytestmark = pytest.mark.unit
 
@@ -542,6 +542,20 @@ def test_name_derived_from_a_mailbox_adds_only_the_remainder() -> None:
     }
 
 
+def test_mailbox_derived_name_is_not_discounted_by_a_merely_shared_domain() -> None:
+    table = FrequencyTables(population=5000, domain_people={"quillworks.example": 12})
+    derived = NameObservation("zorvan", "email_local_part", "mailbox")
+    result = score_pair(
+        person(derived, emails=("zorvan@quillworks.example",)),
+        person("Zorvan Quillabrook", emails=("zq@quillworks.example",)),
+        table,
+    )
+    name_line = result.line("name")
+    assert name_line is not None and not name_line.suppressed
+    assert name_line.level == "given_only_small_context"
+    assert result.flags == ("mailbox_derived_name",)
+
+
 def test_derived_name_never_counts_as_a_contradiction() -> None:
     table = tables()
     derived = NameObservation("Maren Vantrask", "email_local_part", "mailbox")
@@ -619,7 +633,5 @@ def test_looks_like_owner_needs_the_owners_name_and_the_owners_domain() -> None:
     assert not looks(owner, person("Zorvan Quillabrook"))
     assert not looks(owner, person("Maren Quillabrook", emails=("m@quillworks.example",)))
     assert not looks(owner, person("Zorvan", emails=("z@quillworks.example",)))
-    assert not looks(
-        owner, person("Zorvan Quillabrook Jr.", emails=("jr@quillworks.example",))
-    )
+    assert not looks(owner, person("Zorvan Quillabrook Jr.", emails=("jr@quillworks.example",)))
     assert not looks(owner, person("U0ABC123XYZ", emails=("x@quillworks.example",)))
