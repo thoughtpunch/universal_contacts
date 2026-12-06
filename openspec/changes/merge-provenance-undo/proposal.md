@@ -61,7 +61,7 @@ Multi-way hard-key merges (`[A, B, C]` -> `A`) execute sequentially in determini
 
 **Lineage and `merges_since` compatibility:**
 - `_NAME_KEYS_CTE` and `read_owner_facts` (`storage.py`) traverse `merge_log` edges where `COALESCE(m.merge_type, '') NOT IN ('split', 'undo') AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)`. Undoing a merge immediately detaches `absorbed`'s owner facts and aliases from `survivor` back to `absorbed` without editing `corrections` or `merge_log`.
-- `merges_since(min_seq)` filters `COALESCE(merge_type, '') NOT IN ('split', 'undo')` so existing watermark consumers never misinterpret an undo row as a forward merge.
+- `merges_since(min_seq)` is a typed feed (`event`: `merge`, `undo`, `rebuild`). A standing merge is `{seq, event, merged_from, merged_into}`. An undo is `{seq, event, undoes_seq, restored, survivor}` (no `merged_from`/`merged_into`, so it cannot be misread as a forward merge) and is sent only to a consumer that already read the merge it reverses; a consumer that has not is shown neither, so incremental and from-zero consumers converge.
 
 ---
 

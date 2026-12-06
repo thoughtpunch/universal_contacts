@@ -2041,6 +2041,53 @@ def insert_merge_log_row(
     return int(cursor.lastrowid or 0), event_id
 
 
+def merge_feed_since(conn: sqlite3.Connection, min_seq: int) -> list[dict[str, Any]]:
+    """The downstream merge feed: typed events with ``seq > min_seq``, oldest first.
+
+    ``merge``   ``{seq, event, merged_from, merged_into}`` — a merge that still stands.
+    ``undo``    ``{seq, event, undoes_seq, restored, survivor}`` — the merge ``undoes_seq`` was
+                reversed. Emitted only to a consumer that already read that merge
+                (``undoes_seq <= min_seq``); one that has not is never shown the undone merge,
+                so both end in the same state.
+    ``rebuild`` ``{seq, event}`` — the store was rebuilt and every canonical ID re-minted.
+                Events before the newest rebuild are not emitted; the consumer discards what
+                it derived from the feed and continues with the events that follow.
+    """
+    rebuild_seq = latest_rebuild_seq(conn)
+    events: list[dict[str, Any]] = []
+    if rebuild_seq > min_seq:
+        events.append({"seq": rebuild_seq, "event": "rebuild"})
+    rows = conn.execute(
+        "SELECT m.seq, m.merge_type, m.merged_from_canonical_id, m.merged_into_canonical_id, "
+        "m.undoes_seq FROM merge_log m WHERE m.seq > ? AND ("
+        f"({ACTIVE_MERGE_SQL.format(m='m')}) "
+        "OR (m.merge_type = 'undo' AND m.undoes_seq <= ?)) ORDER BY m.seq ASC",
+        (max(min_seq, rebuild_seq), min_seq),
+    ).fetchall()
+    for seq, merge_type, merged_from, merged_into, undoes_seq in rows:
+        if merge_type == "undo":
+            # An undo row runs survivor -> restored person.
+            events.append(
+                {
+                    "seq": int(seq),
+                    "event": "undo",
+                    "undoes_seq": int(undoes_seq),
+                    "restored": str(merged_into),
+                    "survivor": str(merged_from),
+                }
+            )
+        else:
+            events.append(
+                {
+                    "seq": int(seq),
+                    "event": "merge",
+                    "merged_from": str(merged_from),
+                    "merged_into": str(merged_into),
+                }
+            )
+    return events
+
+
 _MERGE_EVENT_COLUMNS = (
     "seq, event_id, merged_from_canonical_id, merged_into_canonical_id, reason, merged_at, "
     "merge_type, confidence, source, confirmation_token, snapshot_version, "

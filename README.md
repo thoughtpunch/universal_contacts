@@ -154,6 +154,30 @@ client with the installed executable's absolute path.
   identity decisions. Both front ends run without an LLM. An embedding app can
   optionally inject an `LLMProvider` into `PeopleEngine`.
 
+## Merge feed for downstream stores
+
+A store that keeps its own rows keyed by canonical ID follows merges through
+`PeopleEngine.merges_since(min_seq)`. Keep the last `seq` you applied as a watermark and
+pass it back. Events come oldest first; each has `seq` and `event`:
+
+| `event` | Other keys | What to do |
+|---|---|---|
+| `merge` | `merged_from`, `merged_into` | Repoint rows from `merged_from` to `merged_into`. Remember which rows this `seq` moved. |
+| `undo` | `undoes_seq`, `restored`, `survivor` | The merge `undoes_seq` was undone: `restored` is a person again, separate from `survivor`. Move back the rows that merge moved (or rebuild them from their sources). Do not move everything on `survivor`: its own rows stay. |
+| `rebuild` | none | The store was rebuilt and every canonical ID was minted anew. Discard what you derived from earlier events and re-read people. |
+
+```python
+[{"seq": 7, "event": "merge", "merged_from": "<id B>", "merged_into": "<id A>"},
+ {"seq": 9, "event": "undo", "undoes_seq": 7, "restored": "<id B>", "survivor": "<id A>"},
+ {"seq": 12, "event": "rebuild"}]
+```
+
+An `undo` is sent only to a consumer whose watermark is at or past the merge it reverses.
+A consumer that had not read that merge yet is shown neither the merge nor the undo, so a
+consumer reading incrementally and one starting from `0` end in the same state. After a
+`rebuild`, events recorded before it are no longer sent. Chained merges are undone newest
+first, and their `undo` events arrive in that order.
+
 ## Configuration
 
 | Setting | Purpose |

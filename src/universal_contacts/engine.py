@@ -1669,24 +1669,22 @@ class PeopleEngine(BaseEngine):
         return results
 
     def merges_since(self, min_seq: int) -> list[dict[str, Any]]:
-        """Return merge_log rows with ``seq > min_seq``, oldest first (identity-merge healing).
+        """The downstream merge feed: typed events with ``seq > min_seq``, oldest first.
 
-        The merge log is the durable event stream of "person A became person B"; downstream
-        stores (relationships, perception) consume it through a watermark to repoint derived
-        rows off merged-away canonicals. Each row: ``seq``, ``merged_from``, ``merged_into``.
+        Downstream stores (relationships, perception) keep a watermark — the last ``seq`` they
+        applied — and repoint their own rows as people merge. Every event has ``seq`` and
+        ``event``:
+
+        - ``merge``: ``merged_from`` became ``merged_into``.
+        - ``undo``: the merge ``undoes_seq`` was reversed; ``restored`` is a person again,
+          separate from ``survivor``. Sent only to a consumer whose watermark is at or past
+          that merge; a consumer that never read the merge is not shown it at all, so an
+          incremental consumer and one starting from zero end in the same state. Reverse what
+          that merge event caused (rows attributed to it), not everything on the survivor.
+        - ``rebuild``: the store was rebuilt and every canonical ID re-minted; discard what
+          was derived from earlier events. Earlier events are no longer sent.
         """
-        conn = self._conn_or_raise()
-        # Forward merges that still stand: a split or an undo row is not "A became B", and a
-        # merge that was undone never should be applied downstream.
-        rows = conn.execute(
-            "SELECT m.seq, m.merged_from_canonical_id, m.merged_into_canonical_id "
-            f"FROM merge_log m WHERE m.seq > ? AND {storage.ACTIVE_MERGE_SQL.format(m='m')} "
-            "ORDER BY m.seq ASC",
-            (int(min_seq),),
-        ).fetchall()
-        return [
-            {"seq": int(r[0]), "merged_from": str(r[1]), "merged_into": str(r[2])} for r in rows
-        ]
+        return storage.merge_feed_since(self._conn_or_raise(), int(min_seq))
 
     def split_person(self, canonical_id: str, contact_ids_to_split_off: list[str]) -> str:
         """Re-point a subset of contact IDs to a new canonical person.

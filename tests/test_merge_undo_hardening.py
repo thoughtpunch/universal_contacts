@@ -350,3 +350,76 @@ def test_rebinding_key_vetoes_reports_what_it_could_not_bind():
     assert counts == {"bound": 1, "unbound": 1, "same_person": 1}
     assert storage.get_veto_pair(c, a, b) == {"reason": "Namesakes", "vetoed_at": NOW_ISO}
     assert storage.pair_veto_reasons(c, a, b) == ["Namesakes"]
+
+
+# ── Finding 10: the downstream feed carries the reversal ─────────────────────────
+
+
+class _Consumer:
+    """A downstream store that keeps its own ``merged-away -> survivor`` redirects."""
+
+    def __init__(self) -> None:
+        self.redirects: dict[str, str] = {}
+        self.watermark = 0
+
+    def poll(self, engine) -> list[dict]:
+        events = engine.merges_since(self.watermark)
+        for event in events:
+            assert event["seq"] > self.watermark  # strictly ascending
+            if event["event"] == "merge":
+                self.redirects[event["merged_from"]] = event["merged_into"]
+            elif event["event"] == "undo":
+                assert self.redirects.pop(event["restored"]) == event["survivor"]
+            else:
+                assert event == {"seq": event["seq"], "event": "rebuild"}
+                self.redirects.clear()
+            self.watermark = event["seq"]
+        return events
+
+
+@pytest.mark.unit
+def test_merge_feed_emits_the_reversal_so_every_consumer_converges():
+    engine = make_engine()
+    incremental = _Consumer()
+    a = add(engine, "Fenna Brightwater", ["fenna@example.com"])
+    b = add(engine, "Fenna Brightwatter", ["fenna.b@example.org"])
+    c_id = add(engine, "Osric Dunmere", ["osric@example.com"])
+    d = add(engine, "Osric Dunmeer", ["osric.d@example.org"])
+    first = merge(engine, a, b)
+    incremental.poll(engine)
+    merge(engine, c_id, d)
+    incremental.poll(engine)
+    assert incremental.redirects == {b: a, d: c_id}
+
+    undone = undo(engine, first["merge_event_id"])
+
+    (reversal,) = incremental.poll(engine)
+    merge_seq = next(m["seq"] for m in engine.list_merges() if m["event_id"] == first["merge_event_id"])
+    assert reversal == {
+        "seq": reversal["seq"],
+        "event": "undo",
+        "undoes_seq": merge_seq,
+        "restored": b,
+        "survivor": a,
+    }
+    assert undone["restored_canonical_id"] == b
+    assert incremental.redirects == {d: c_id}
+    # A consumer starting from nothing never applies the undone merge, so needs no reversal.
+    fresh = _Consumer()
+    assert [e["event"] for e in fresh.poll(engine)] == ["merge"]
+    assert fresh.redirects == incremental.redirects
+    # One that had read the merge but polls from an older watermark sees neither half twice.
+    assert engine.merges_since(reversal["seq"]) == []
+
+    # A rebuild re-creates every record: both consumers are told to start over.
+    add(engine, "Wyn Aldery", ["wyn@example.com"])
+    add(engine, "W. Aldery", [], ["+15550100123"])
+    add(engine, "Wyn Aldery", ["wyn@example.com"], ["+15550100123"])  # automatic merge
+    engine.project_identities(reset=True)
+    events = incremental.poll(engine)
+    assert [e["event"] for e in events] == ["rebuild", "merge"]
+    assert len(incremental.redirects) == 1
+    late = _Consumer()
+    late.poll(engine)
+    assert late.redirects == incremental.redirects
+    assert late.watermark == incremental.watermark

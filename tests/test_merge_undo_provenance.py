@@ -227,7 +227,9 @@ def test_owner_fold_checks_vetoes_and_records_a_merge_event():
     assert event["confirmation_token"] is None
     assert snapshot_of(event)["absorbed_person"]["canonical_id"] == stray
     _assert_soft_deleted(engine, stray, owner)
-    assert engine.merges_since(0) == [{"seq": 1, "merged_from": stray, "merged_into": owner}]
+    assert engine.merges_since(0) == [
+        {"seq": 1, "event": "merge", "merged_from": stray, "merged_into": owner}
+    ]
 
     # The owner said this other record is NOT them: a later self-signal never folds it in.
     other = add(engine, "Quentin Hollis", ["quentin@example.net"])

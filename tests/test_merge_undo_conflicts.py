@@ -379,7 +379,9 @@ def test_legacy_store_migrates_additively_and_legacy_merges_fail_closed(tmp_path
     (history,) = engine.get_merge_history_for_person(keep)
     assert history["contact_ids_snapshot"] == ["card-9"]
     assert (history["identifiers_moved"], history["can_undo"]) == (None, False)
-    assert engine.merges_since(0) == [{"seq": 1, "merged_from": gone, "merged_into": keep}]
+    assert engine.merges_since(0) == [
+        {"seq": 1, "event": "merge", "merged_from": gone, "merged_into": keep}
+    ]
     (conflict,) = _assert_blocked(engine, "legacy-1", ["no_snapshot"])
     assert "split" in conflict["user_action"]
 
