@@ -1,7 +1,8 @@
 """Tests for N7: LLM merge-candidate suggestion (flag-gated) + the owner-confirmation bridge.
 
-The merge-decision gate (``run_deep_dive``: allowed AND corroborated AND not-LLM-vetoed) and the
-human bridge (``get_pending_decision_items`` → confirm/reject) already ship; these tests prove N7
+Proposals are scored by the probabilistic matcher before they may queue (so these pairs carry
+an invented rare full name; a pair the evidence does not support is covered in
+``test_matching_engine.py``). The merge-decision gate (``run_deep_dive``) and the human bridge (``get_pending_decision_items`` → confirm/reject) already ship; these tests prove N7
 adds only a flag-gated candidate *source* + provenance, and never an LLM-decided merge.
 """
 
@@ -52,7 +53,7 @@ def test_config_flag_defaults_off() -> None:
 def test_candidate_generation_off_by_default() -> None:
     engine = _engine()
     conn = engine._conn_or_raise()
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
     called = {"n": 0}
 
     def _proposer(c: object) -> list[ProposedPair]:
@@ -67,7 +68,7 @@ def test_candidate_generation_off_by_default() -> None:
 def test_llm_proposed_pair_is_queued_gated_not_merged() -> None:
     engine = _engine()
     conn = engine._conn_or_raise()
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
 
     def _proposer(c: object) -> list[ProposedPair]:
         return [ProposedPair(a, b, 0.82, "looks like the same person")]
@@ -86,7 +87,7 @@ def test_llm_proposed_pair_is_queued_gated_not_merged() -> None:
 def test_suggestion_is_auditable() -> None:
     engine = _engine()
     conn = engine._conn_or_raise()
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
 
     queued = suggest_llm_candidates(
         conn,
@@ -113,7 +114,7 @@ def test_suggestion_is_auditable() -> None:
 def test_duplicate_suggestion_is_idempotent() -> None:
     engine = _engine()
     conn = engine._conn_or_raise()
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
     proposer = lambda c: [ProposedPair(a, b, 0.8, "same")]  # noqa: E731
     first = suggest_llm_candidates(conn, NOW_ISO, enabled=True, proposer=proposer)
     second = suggest_llm_candidates(conn, NOW_ISO, enabled=True, proposer=proposer)
@@ -130,7 +131,7 @@ def test_queued_candidate_becomes_owner_question() -> None:
 
     engine = _engine()
     conn = engine._conn_or_raise()
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
     suggest_llm_candidates(
         conn, NOW_ISO, enabled=True, proposer=lambda c: [ProposedPair(a, b, 0.8, "r")]
     )
@@ -144,7 +145,7 @@ def test_queued_candidate_becomes_owner_question() -> None:
 def test_owner_reject_vetoes_without_merge() -> None:
     engine = _engine()
     conn = engine._conn_or_raise()
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
     queued = suggest_llm_candidates(
         conn, NOW_ISO, enabled=True, proposer=lambda c: [ProposedPair(a, b, 0.8, "r")]
     )
@@ -163,7 +164,7 @@ def test_uncorroborated_llm_recommendation_does_not_merge() -> None:
     engine = _engine()
     conn = engine._conn_or_raise()
     # Two persons with NO shared contact ids and NO shared sphere → uncorroborated.
-    a, b = _person(conn, "Alice"), _person(conn, "Alice E")
+    a, b = _person(conn, "Zorvan Quillabrook"), _person(conn, "Zorvan Quillabrook")
     cand_id = str(uuid.uuid4())
     storage.insert_merge_candidate(conn, cand_id, a, b, 0.9, {"source": "llm"}, NOW_ISO)
     conn.commit()

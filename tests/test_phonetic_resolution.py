@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from types import SimpleNamespace
 from uuid import UUID
@@ -160,13 +161,45 @@ def test_deep_dive_llm_merge_without_corroboration_does_not_merge() -> None:
     assert storage.get_merge_candidate(e._conn, cand)["status"] == "pending"
 
 
-def test_deep_dive_merges_on_corroborated_evidence_without_llm() -> None:
+def test_deep_dive_shared_sphere_alone_never_merges() -> None:
+    """Contract change (probabilistic-matching): a shared sphere used to count as
+    corroboration and merge the pair. It is now recorded as evidence and the pair stays queued
+    for the owner — only a hard identifier link merges."""
     e = _engine()
     a, b = _two_persons(e)
     cand = _queue(e, a, b)
-    reader = _StubReader(spheres={a: "work", b: "work"})  # same sphere = corroboration
+    reader = _StubReader(spheres={a: "work", b: "work"})
     with e._conn:
         result = run_deep_dive(e._conn, cand, NOW_S, reader=reader, llm=None)
+        log = json.loads(
+            e._conn.execute(
+                "SELECT evidence_log FROM merge_candidates WHERE id = ?", (cand,)
+            ).fetchone()[0]
+        )
+    assert result == "queued"
+    assert storage.get_merge_candidate(e._conn, cand)["status"] == "pending"
+    assert log[-1]["same_sphere"] is True
+    assert e._conn.execute("SELECT COUNT(*) FROM merge_log").fetchone()[0] == 0
+
+
+def _share_contact_card(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Make both people report the same contact card — the one hard link the drain honors.
+
+    The store allows a single open holder per identifier value, so this state cannot be
+    written through normal ingest; the reader is patched to exercise the gate itself.
+    """
+    monkeypatch.setattr(storage, "get_apple_contact_ids", lambda _conn, _id: ["contact-shared"])
+
+
+def test_deep_dive_merges_on_shared_contact_id_without_llm(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    e = _engine()
+    a, b = _two_persons(e)
+    _share_contact_card(monkeypatch)
+    cand = _queue(e, a, b)
+    with e._conn:
+        result = run_deep_dive(e._conn, cand, NOW_S, reader=_StubReader(), llm=None)
     assert result == "merged"
 
 
@@ -200,13 +233,13 @@ def test_deep_dive_reopens_after_backoff_window() -> None:
 # ── 7.8 event-sourcing (auditable + reversible) ───────────────────────────────
 
 
-def test_deep_dive_merge_is_audited_in_merge_log() -> None:
+def test_deep_dive_merge_is_audited_in_merge_log(monkeypatch: pytest.MonkeyPatch) -> None:
     e = _engine()
     a, b = _two_persons(e)
+    _share_contact_card(monkeypatch)
     cand = _queue(e, a, b)
-    reader = _StubReader(spheres={a: "work", b: "work"})
     with e._conn:
-        run_deep_dive(e._conn, cand, NOW_S, reader=reader, llm=None)
+        run_deep_dive(e._conn, cand, NOW_S, reader=_StubReader(), llm=None)
         log_count = e._conn.execute("SELECT COUNT(*) FROM merge_log").fetchone()[0]
     # The merge is recorded in the append-only merge_log (reversible via split_person).
     assert log_count >= 1

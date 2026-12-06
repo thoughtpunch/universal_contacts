@@ -111,8 +111,9 @@ def run_deep_dive(
     decides the gated merge: it merges ONLY when the relationship gate allows AND the pair shares
     a hard identifier link (a shared contact ID). A shared sphere is recorded as evidence and
     leaves the pair queued for the owner — soft corroboration never merges (invariant 2) — and
-    an LLM "merge" recommendation never merges on its own (E11d). Idempotent via the 7-day ``evidence_log`` backoff;
-    event-sourced via ``merge_log`` (and reversible via ``split_person``). Returns the outcome:
+    an LLM "merge" recommendation never merges on its own (E11d). Idempotent via the 7-day
+    ``evidence_log`` backoff; event-sourced via ``merge_log`` (and reversible via
+    ``split_person``). Returns the outcome:
     ``merged`` | ``queued`` | ``skipped_backoff`` | ``skipped``.
     """
     candidate = storage.get_merge_candidate(conn, candidate_id)
