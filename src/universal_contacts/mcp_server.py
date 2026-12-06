@@ -60,8 +60,8 @@ def _typed_errors[F: Callable[..., Any]](fn: F) -> F:
     return run  # type: ignore[return-value]  # functools.wraps keeps fn's signature
 
 
-def create_server(engine: PeopleEngine) -> FastMCP:
-    """Build a server around an initialized local engine."""
+def create_server(engine: PeopleEngine, *, read_only: bool = False) -> FastMCP:
+    """Build a server around an initialized local engine, optionally limited to lookup tools."""
     server = FastMCP("universal-contacts")
     _tool = server.tool
 
@@ -95,7 +95,24 @@ def create_server(engine: PeopleEngine) -> FastMCP:
             "merge_provenance": engine.get_person_merge_provenance(str(person.canonical_id)),
         }
 
-    server.add_tool(get_person, name="whois", annotations=_READ)
+    @server.tool(annotations=_READ)
+    def whois(reference: str) -> dict[str, Any]:
+        """Look up a name, first name, nickname, canonical ID, or identifier.
+
+        Returns names and normalized identifiers for one person, or a short candidate list.
+        """
+        person, candidates = engine.lookup_person(reference)
+        if person is None:
+            return {"person": None, "candidates": candidates} if candidates else {"person": None}
+        canonical_id = str(person.canonical_id)
+        details = engine.get_lookup_details(canonical_id)
+        card = person.model_dump(mode="json", exclude={"identifiers"})
+        card["identifiers"] = details.pop("identifiers")
+        return {
+            "person": card,
+            **details,
+            "merge_provenance": engine.get_person_merge_provenance(canonical_id),
+        }
 
     @server.tool(annotations=_READ)
     def list_identifiers(reference: str) -> list[dict[str, str]]:
@@ -118,6 +135,9 @@ def create_server(engine: PeopleEngine) -> FastMCP:
             return {**candidate, "merge_preview": None}  # already decided
         preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
         return {**candidate, "merge_preview": preview}
+
+    if read_only:
+        return server
 
     @server.tool(annotations=_READ)
     def find_duplicates(include_similar_names: bool = False) -> list[dict[str, Any]]:

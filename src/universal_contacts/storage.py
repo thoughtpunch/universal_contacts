@@ -12,10 +12,13 @@ import logging
 import re
 import sqlite3
 import typing
+import unicodedata
 import uuid
 from collections.abc import Collection, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
+
+from nameparser import HumanName
 
 from universal_contacts.schemas.db import BaseDB, TableCategory
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
@@ -3157,6 +3160,65 @@ def find_live_ids_by_exact_name(conn: sqlite3.Connection, name: str, limit: int 
     ]
     by_variant = find_live_ids_by_name_variant(conn, key, exact=True, limit=limit)
     return list(dict.fromkeys([*by_name, *by_variant]))[:limit]
+
+
+def _lookup_fold(value: str | None) -> str:
+    if value is None:
+        return ""
+    decomposed = unicodedata.normalize("NFD", value.strip().casefold())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def _lookup_first_name(value: str | None) -> str:
+    return _lookup_fold(HumanName(value).first) if value else ""
+
+
+def find_live_people_by_lookup_name(
+    conn: sqlite3.Connection, name: str, limit: int
+) -> list[tuple[str, str]]:
+    """Match whole names, aliases and first names for the read-only person lookup."""
+    key = _lookup_fold(name)
+    if not key:
+        return []
+    conn.create_function("uc_lookup_fold", 1, _lookup_fold, deterministic=True)
+    conn.create_function("uc_lookup_first", 1, _lookup_first_name, deterministic=True)
+    rows = conn.execute(
+        _NAME_KEYS_CTE
+        + f""", lookup_names AS (
+            SELECT canonical_id, variant FROM names
+            UNION ALL
+            SELECT id, preferred_name FROM persons
+        )
+        SELECT DISTINCT p.id, p.preferred_name
+        FROM lookup_names n JOIN persons p ON p.id = n.canonical_id
+        WHERE {_live_person_sql()} AND instr(uc_lookup_fold(n.variant), ?) > 0
+          AND (uc_lookup_fold(n.variant) = ? OR uc_lookup_first(n.variant) = ?)
+        ORDER BY p.created_at, p.id LIMIT ?""",
+        (key, key, key, limit),
+    )
+    return [(row[0], row[1]) for row in rows]
+
+
+def find_live_people_by_lookup_identifier(
+    conn: sqlite3.Connection, keys: Mapping[str, str], *, as_of: str, limit: int
+) -> list[tuple[str, str]]:
+    """Find live holders of matching keys without changing stored identifier equivalence."""
+    conn.create_function("uc_lookup_fold", 1, _lookup_fold, deterministic=True)
+    probes = [(kind, key) for kind, value in keys.items() if (key := _lookup_fold(value))]
+    if not probes:
+        return []
+    values = ", ".join("(?, ?)" for _ in probes)
+    rows = conn.execute(
+        f"""WITH probes(kind, folded_key) AS (VALUES {values})
+        SELECT DISTINCT p.id, p.preferred_name
+        FROM probes q JOIN identifiers i ON i.identifier_type = q.kind
+            AND uc_lookup_fold(i.normalized_value) = q.folded_key
+        JOIN persons p ON p.id = i.canonical_id
+        WHERE {_live_person_sql()} AND {_AS_OF_PREDICATE}
+        ORDER BY p.created_at, p.id LIMIT ?""",
+        (*[value for probe in probes for value in probe], as_of, as_of, limit),
+    )
+    return [(row[0], row[1]) for row in rows]
 
 
 def read_owner_facts(conn: sqlite3.Connection, person_id: str) -> list[dict[str, Any]]:

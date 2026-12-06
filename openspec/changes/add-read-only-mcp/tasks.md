@@ -1,3 +1,4 @@
-- [ ] 1.1 Add `--read-only` to `universal-contacts mcp`; register write tools only when it is absent
-- [ ] 1.2 Make sure `whois` returns identifier kind plus normalized value (E.164)
-- [ ] 1.3 Tests with the SDK in-memory client: read-only tool list, refused write, whois by nickname
+- [x] 1.1 Add `--read-only` to `universal-contacts mcp` and expose only the six lookup and review tools in this mode
+- [x] 1.2 Look up names, nicknames and identifiers in `whois`; return normalized identifiers or candidates
+- [x] 1.3 Verify tool registration, refused writes and `whois` with the SDK in-memory client
+- [x] 1.4 Document and test phone-region environment and flag precedence

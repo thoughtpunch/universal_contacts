@@ -30,6 +30,7 @@ from universal_contacts.errors import (
     PersonNotFoundError,
 )
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
+from universal_contacts.normalization import normalize_identifier_value
 from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
@@ -1164,6 +1165,48 @@ class PeopleEngine(BaseEngine):
 
     def require_person_id(self, reference: str) -> str:
         return str(self.resolve_reference(reference).canonical_id)
+
+    def lookup_person(
+        self, reference: str
+    ) -> tuple[PersonSummary | None, list[dict[str, str]]]:
+        """Return one person, or up to five candidates when a whois lookup is ambiguous."""
+        reference = reference.strip()
+        if not reference:
+            return None, []
+        conn = self._conn_or_raise()
+        if canonical_id := storage.find_live_person_id(conn, reference):
+            return self.get_active_person(CanonicalID(value=_uuid_from_str(canonical_id))), []
+
+        keys = {
+            kind.value: normalize_identifier_value(kind, reference)
+            for kind in IdentifierType
+            if kind != IdentifierType.phone_e164
+        }
+        if phone := normalize_phone_e164(reference, default_region=self.default_phone_region):
+            keys[IdentifierType.phone_e164.value] = phone
+        matches = storage.find_live_people_by_lookup_identifier(
+            conn, keys, as_of=iso_utc(self._get_now_dt()), limit=5
+        )
+        if not matches:
+            matches = storage.find_live_people_by_lookup_name(conn, reference, limit=5)
+        if len(matches) == 1:
+            canonical_id, _ = matches[0]
+            return self.get_active_person(CanonicalID(value=_uuid_from_str(canonical_id))), []
+        return None, [
+            {"canonical_id": canonical_id, "preferred_name": name}
+            for canonical_id, name in matches
+        ]
+
+    def get_lookup_details(self, canonical_id: str) -> dict[str, Any]:
+        """Read the stored identifier keys and both kinds of alternate names for whois."""
+        conn = self._conn_or_raise()
+        facts = self.get_owner_facts(canonical_id)
+        return {
+            "identifiers": storage.get_identifiers_for_canonical(conn, canonical_id),
+            "name_variants": storage.get_name_variants(conn, canonical_id),
+            "nicknames": list(dict.fromkeys(f["value"] for f in facts if f["kind"] == "alias")),
+            "owner_facts": facts,
+        }
 
     def resolve_reference(self, reference: str) -> PersonSummary:
         """Resolve how a person or agent names someone to exactly one live person.

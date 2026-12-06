@@ -96,7 +96,7 @@ merges until you confirm it.
 |---|---|
 | `import PATH [--format json\|csv\|vcard] [--source LABEL]` | Read a contact file. The extension determines the default format. |
 | `sync [--source apple_contacts]` | Sync Apple Contacts on macOS after `uv sync --extra macos`. |
-| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. A reference is a canonical ID (or a prefix of at least 8 characters), email, phone, or an exact name or alias. A name shared by several people is refused with the candidates listed; nothing is guessed. |
+| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. `whois` accepts names, first names, name variants, nicknames, canonical IDs and identifiers. An ambiguous `whois` returns up to five candidates. |
 | `same-person REF REF [--yes] [--override-veto]` | Merge two people you know are one ("Dan and Daniel are the same person"). Shows what will move and asks first. `--override-veto` merges a pair you earlier marked as different or un-merged. |
 | `merges [--person REF] [--limit N] [--json]` | List recent merges: event ID, date, what did it, who was merged into whom, and whether it is active or undone. |
 | `undo-merge EVENT_ID [--reason TEXT] [--yes] [--json]` | Undo one merge exactly. Shows what returns and asks first. The merged-away person comes back with the identifiers that came from them, and the pair is marked as different people so an import does not merge them again. Refuses, with the reason, if the record has changed in a way that rules out an exact undo. |
@@ -118,23 +118,26 @@ remain available. `assert-replay` reports projection replay diagnostics.
 
 ## MCP
 
-Run `uv run universal-contacts mcp` from the checkout for stdio, or configure the
-client with the installed executable's absolute path.
+Run `uv run universal-contacts mcp --read-only` from the checkout for stdio, or
+configure the client with the installed executable's absolute path.
 
 ```json
 {
   "mcpServers": {
     "universal-contacts": {
       "command": "/absolute/path/to/universal_contacts/.venv/bin/universal-contacts",
-      "args": ["--db", "/absolute/path/to/people.db", "mcp"]
+      "args": ["--db", "/absolute/path/to/people.db", "mcp", "--read-only"]
     }
   }
 }
 ```
 
-- Read tools: `search_people`, `get_person` (also `whois`), `list_identifiers`,
-  `list_candidates`, `explain_match`, `find_duplicates`, `propose_merge`, `list_merges`,
-  `preview_undo`, `export`. `get_person` includes `merge_provenance`: each merge the
+- `--read-only` exposes `search_people`, `get_person`, `whois`, `list_identifiers`,
+  `list_candidates` and `explain_match`. `whois` matches case- and accent-insensitively
+  and returns name variants, nicknames and typed, normalized identifiers, including
+  E.164 phone numbers. Ambiguous lookups return a list of candidates.
+- The full server also registers `find_duplicates`, `propose_merge`, `list_merges`,
+  `preview_undo` and `export`. `get_person` includes `merge_provenance` with each merge the
   person was party to, with its event ID and whether it can be undone.
 - Write tools: `add_contact`, `add_identifier`, `remove_identifier`, `rename_person`,
   `merge_people`, `merge` (a review candidate), `undo_merge`, `split`, `veto`,
@@ -160,7 +163,7 @@ client with the installed executable's absolute path.
 |---|---|
 | `UNIVERSAL_CONTACTS_HOME` | Data root. Defaults to `~/.universal_contacts` with `db/people.db` and `logs/`. |
 | `--db PATH` | Use a specific SQLite store. Put the option before a subcommand to apply it to that command. |
-| `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. Defaults to `US`. International numbers keep their country code. |
+| `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. The flag overrides the environment variable. The default is `US`. International numbers keep their country code. |
 | `UNIVERSAL_CONTACTS_SCAN_MACOS_IDENTITY`, `--scan-macos-identity` | Opt in to using local macOS identity signals and the Contacts Me card to discover owner candidates. Use `--no-scan-macos-identity` to override the environment. |
 | `UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE` | Optional macOS bundle ID supplied by an embedding app for permission diagnostics. |
 | `UNIVERSAL_CONTACTS_LOG_LEVEL` | Package log level. Defaults to `WARNING`. |

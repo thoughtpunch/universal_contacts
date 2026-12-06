@@ -5,6 +5,7 @@ Synthetic data only (``*.example`` domains, ``+1555-01xx`` phones, invented name
 
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
@@ -13,6 +14,7 @@ from uuid import uuid4
 
 import pytest
 from click.testing import CliRunner
+from mcp.server.fastmcp import FastMCP
 
 from universal_contacts import storage
 from universal_contacts.bootstrap.signals import OwnerSignal
@@ -410,23 +412,20 @@ def test_reindex_text_and_no_fts5_error(monkeypatch: pytest.MonkeyPatch) -> None
 
 
 @pytest.mark.unit
-def test_mcp_starts_stdio_server(monkeypatch: pytest.MonkeyPatch) -> None:
-    calls: list[tuple[Any, str]] = []
+@pytest.mark.parametrize("read_only", [False, True])
+def test_mcp_starts_stdio_server(monkeypatch: pytest.MonkeyPatch, read_only: bool) -> None:
+    calls: list[tuple[str, set[str]]] = []
 
-    class _Server:
-        def __init__(self, engine: Any) -> None:
-            self.engine = engine
+    def run(server: FastMCP, *, transport: str) -> None:
+        calls.append((transport, {tool.name for tool in asyncio.run(server.list_tools())}))
 
-        def run(self, transport: str) -> None:
-            calls.append((self.engine, transport))
-
-    monkeypatch.setattr("universal_contacts.mcp_server.create_server", _Server)
-    result = _run(["mcp"])
-    assert result.exit_code == 0, result.output
-    assert len(calls) == 1
-    engine, transport = calls[0]
-    assert isinstance(engine, PeopleEngine)
+    monkeypatch.setattr(FastMCP, "run", run)
+    result = _run(["mcp", "--read-only"] if read_only else ["mcp"])
+    assert result.exit_code == 0, result.output or repr(result.exception)
+    [(transport, tools)] = calls
     assert transport == "stdio"
+    assert "whois" in tools
+    assert ("merge" in tools) == (not read_only)
 
 
 @pytest.mark.unit
