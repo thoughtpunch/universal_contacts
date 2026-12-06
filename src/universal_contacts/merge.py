@@ -1,25 +1,313 @@
 """Merge operations for PeopleEngine.
 
-Contains merge_persons, split_person, veto helpers, and merge candidate
-queue/accept/reject. All functions accept a sqlite3.Connection as their
-first parameter. Callers own the transaction.
+Contains the one merge primitive (:func:`execute_merge`) that every merge path uses, the
+multi-way automatic merge, split_person, veto helpers, and merge candidate queue/accept/reject.
+All functions accept a sqlite3.Connection as their first parameter. Callers own the
+transaction.
 """
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any, Literal
 from uuid import uuid4
+
+from pydantic import BaseModel, ConfigDict
 
 from universal_contacts import storage
 from universal_contacts.errors import (
     CandidateNotFoundError,
     InvalidCandidateStateError,
     InvalidSplitError,
+    MergeError,
     PersonNotFoundError,
 )
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import RawIdentifier
+
+logger = logging.getLogger("universal_contacts.merge")
+
+_MERGE_GONE_ACTION = (
+    "One of these people was already merged or removed. Reopen their profile and pick again."
+)
+
+
+# ── Pre-merge snapshot (version 1) ───────────────────────────────────────────────
+
+
+class _SnapshotModel(BaseModel):
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+
+class SnapshotEntityKindAssertion(_SnapshotModel):
+    entity_kind: str
+    asserted_at: str
+
+
+class SnapshotAbsorbedPerson(_SnapshotModel):
+    canonical_id: str
+    preferred_name: str
+    entity_kind: str
+    entity_kind_source: str | None
+    birth_year: int | None
+    created_at: str
+    updated_at: str
+    is_active: bool
+    entity_kind_assertion: SnapshotEntityKindAssertion | None
+
+
+class SnapshotNameVariant(_SnapshotModel):
+    variant: str
+    source: str
+    observed_count: int
+    created_at: str
+    updated_at: str
+
+
+class SnapshotNameVariantDelta(_SnapshotModel):
+    variant: str
+    delta: int
+
+
+class SnapshotIdentifier(_SnapshotModel):
+    seq: int
+    identifier_type: str
+    value: str
+    normalized_value: str
+    source: str
+    observed_at: str
+    created_at: str
+    updated_at: str
+    ingested_at: str
+    valid_from: str
+    valid_until: str | None
+
+
+class SnapshotVeto(_SnapshotModel):
+    other_canonical_id: str
+    reason: str
+    vetoed_at: str
+
+
+class SnapshotCandidateTransition(_SnapshotModel):
+    candidate_id: str
+    previous_status: str
+    new_status: str
+
+
+class SnapshotSurvivor(_SnapshotModel):
+    canonical_id: str
+    preferred_name: str
+    updated_at: str
+
+
+class MergeSnapshot(_SnapshotModel):
+    """Everything a merge changed, captured before it changed — enough to reverse it exactly."""
+
+    snapshot_version: Literal[1] = 1
+    absorbed_person: SnapshotAbsorbedPerson
+    absorbed_name_variants: list[SnapshotNameVariant]
+    carried_name_variant_deltas: list[SnapshotNameVariantDelta]
+    moved_identifiers: list[SnapshotIdentifier]
+    carried_vetoes: list[SnapshotVeto]
+    absorbed_owner_fact_ids: list[str]
+    affected_candidates: list[SnapshotCandidateTransition]
+    survivor_pre_merge: SnapshotSurvivor
+
+
+@dataclass(frozen=True)
+class MergeEvent:
+    """What :func:`execute_merge` recorded."""
+
+    event_id: str
+    seq: int
+    survivor_id: str
+    absorbed_id: str
+    identifiers_moved: int
+
+
+def _require_person(conn: sqlite3.Connection, canonical_id: str, *, live: bool) -> dict[str, Any]:
+    person = storage.get_person_state(conn, canonical_id)
+    if person is None or (live and not storage.is_live_person(conn, canonical_id)):
+        raise PersonNotFoundError(
+            "Both people must be active to merge.",
+            details={
+                "step": "execute_merge",
+                "canonical_id": canonical_id,
+                "user_action": _MERGE_GONE_ACTION,
+            },
+        )
+    return person
+
+
+def execute_merge(
+    conn: sqlite3.Connection,
+    *,
+    survivor_id: str,
+    absorbed_id: str,
+    reason: str,
+    now: str,
+    merge_type: str,
+    source: str,
+    confidence: float | None = None,
+    confirmation_token: str | None = None,
+    override_veto: bool = False,
+    require_live: bool = True,
+    pair_candidate_status: str | None = None,
+    fts_available: bool = True,
+) -> MergeEvent:
+    """Merge ``absorbed_id`` into ``survivor_id``: the one primitive every merge path uses.
+
+    Runs inside the caller's write transaction (an owner-facing caller takes ``BEGIN
+    IMMEDIATE`` first). It checks the pair, snapshots everything it is about to change, moves
+    identifier rows by their exact ``seq``, soft-deletes the absorbed person (never a hard
+    delete), and appends exactly one ``merge_log`` event carrying that snapshot.
+
+    ``require_live=False`` is for the automatic paths, which may legitimately resolve a signal
+    onto a demoted record; the snapshot records that state so an undo restores it.
+    ``pair_candidate_status`` is the status given to the pair's own review candidate
+    (``None`` leaves it for the caller). ``override_veto`` lets the owner re-merge a pair an
+    earlier veto blocks; no automatic path may pass it.
+    """
+    if survivor_id == absorbed_id:
+        raise MergeError(
+            "Cannot merge a person into themselves.",
+            details={
+                "step": "execute_merge",
+                "canonical_id": survivor_id,
+                "user_action": "Pick a different person to merge with.",
+            },
+        )
+    survivor = _require_person(conn, survivor_id, live=require_live)
+    absorbed = _require_person(conn, absorbed_id, live=require_live)
+    if storage.get_owner_id(conn) == absorbed_id:
+        raise MergeError(
+            "The owner must be the surviving person.",
+            details={
+                "step": "execute_merge",
+                "user_action": "Merge the other record into the owner instead.",
+            },
+        )
+    if not override_veto and storage.person_pair_blocked(conn, survivor_id, absorbed_id):
+        raise MergeError(
+            "An owner veto prohibits this merge.",
+            details={
+                "step": "execute_merge",
+                "user_action": "These were marked as different people. Preview the merge with "
+                "the veto override if they really are the same person.",
+            },
+        )
+
+    # ── Capture, before anything moves ──
+    pair = (survivor_id, absorbed_id)
+    assertion = storage.get_entity_kind_assertion(conn, absorbed_id)
+    absorbed_variants = storage.name_variant_rows(conn, absorbed_id)
+    moved = storage.identifier_rows_for_person(conn, absorbed_id)
+    owner_fact_ids = storage.owner_fact_ids_naming(conn, absorbed_id)
+    candidates_before = storage.candidate_statuses_naming(conn, pair)
+    contact_ids = storage.get_apple_contact_ids(conn, survivor_id) + storage.get_apple_contact_ids(
+        conn, absorbed_id
+    )
+
+    # ── Mutate ──
+    carried_vetoes = storage.carry_person_vetoes(conn, survivor_id, absorbed_id, now)
+    variant_deltas = storage.carry_name_variants(conn, survivor_id, absorbed_id)
+    for row in moved:
+        storage.move_identifier_row(
+            conn, int(row["seq"]), absorbed_id, survivor_id, now, step="execute_merge"
+        )
+    # Keep the projection replay cache truthful through the merge: stored outcomes for the
+    # absorbed canonical now answer with the survivor (identity-projection-replay-contract).
+    storage.repoint_identity_projections(conn, absorbed_id, survivor_id)
+    storage.repoint_directory_cards(conn, absorbed_id, survivor_id)
+    if pair_candidate_status is not None:
+        conn.execute(
+            "UPDATE merge_candidates SET status = ? WHERE canonical_pair_key = ? "
+            "AND status IN ('pending', 'asked')",
+            (pair_candidate_status, storage.canonical_pair_key(survivor_id, absorbed_id)),
+        )
+    conn.execute(
+        "UPDATE persons SET is_active = 0, merged_into_canonical_id = ?, merged_at = ? "
+        "WHERE id = ?",
+        (survivor_id, now, absorbed_id),
+    )
+    # Every other open question naming the absorbed person is no longer askable.
+    storage.supersede_candidates_for(conn, absorbed_id, survivor=survivor_id)
+    storage.touch_person(conn, survivor_id, now)
+    # The search index follows the durable identifiers: the survivor answers for every
+    # address it absorbed, the merged-away person answers for none.
+    storage.delete_fts_for_person(conn, absorbed_id, fts_available)
+    storage.refresh_fts_for_person(conn, survivor_id, fts_available)
+
+    candidates_after = storage.candidate_statuses_naming(conn, pair)
+    snapshot = MergeSnapshot(
+        absorbed_person=SnapshotAbsorbedPerson(
+            canonical_id=absorbed_id,
+            preferred_name=str(absorbed["preferred_name"]),
+            entity_kind=str(absorbed["entity_kind"]),
+            entity_kind_source=absorbed["entity_kind_source"],
+            birth_year=absorbed["birth_year"],
+            created_at=str(absorbed["created_at"]),
+            updated_at=str(absorbed["updated_at"]),
+            is_active=bool(absorbed["is_active"]),
+            entity_kind_assertion=SnapshotEntityKindAssertion(**assertion) if assertion else None,
+        ),
+        absorbed_name_variants=[SnapshotNameVariant(**row) for row in absorbed_variants],
+        carried_name_variant_deltas=[
+            SnapshotNameVariantDelta(variant=variant, delta=delta)
+            for variant, delta in variant_deltas
+        ],
+        moved_identifiers=[
+            SnapshotIdentifier(**{k: v for k, v in row.items() if k != "canonical_id"})
+            for row in moved
+        ],
+        carried_vetoes=[
+            SnapshotVeto(other_canonical_id=other, reason=veto_reason, vetoed_at=now)
+            for other, veto_reason in carried_vetoes
+        ],
+        absorbed_owner_fact_ids=owner_fact_ids,
+        affected_candidates=[
+            SnapshotCandidateTransition(
+                candidate_id=candidate_id,
+                previous_status=previous,
+                new_status=candidates_after[candidate_id],
+            )
+            for candidate_id, previous in candidates_before.items()
+            if candidates_after[candidate_id] != previous
+        ],
+        survivor_pre_merge=SnapshotSurvivor(
+            canonical_id=survivor_id,
+            preferred_name=str(survivor["preferred_name"]),
+            updated_at=str(survivor["updated_at"]),
+        ),
+    )
+    seq, event_id = storage.insert_merge_log_row(
+        conn,
+        absorbed_id,
+        survivor_id,
+        reason,
+        now,
+        merge_type,
+        confidence,
+        contact_ids,
+        source=source,
+        confirmation_token=confirmation_token,
+        pre_merge_snapshot_json=snapshot.model_dump_json(),
+    )
+    logger.info(
+        "merge_executed",
+        extra={
+            "merge_type": merge_type,
+            "source": source,
+            "identifiers_moved": len(moved),
+            "candidates_changed": len(snapshot.affected_candidates),
+            "vetoes_carried": len(carried_vetoes),
+        },
+    )
+    return MergeEvent(event_id, seq, survivor_id, absorbed_id, len(moved))
 
 
 def add_identifiers_from_signal(
@@ -103,13 +391,13 @@ def merge_persons(
     now: str,
     merge_type: str = "hard",
     confidence: float | None = None,
-    snapshot: list[str] | None = None,
     fts_available: bool = True,
 ) -> str:
     """Merge multiple canonicals into the oldest. Returns the winning ID.
 
-    Finds the winner by earliest created_at (ties broken by rowid). Repoints
-    all loser identifiers to the winner, writes merge_log rows, deletes losers.
+    Finds the winner by earliest created_at (ties broken by rowid) and merges each loser
+    into it through :func:`execute_merge`, in that order: one pairwise event per absorbed
+    person. A loser the owner vetoed against the winner is left as its own person.
     """
     rows = conn.execute(
         "SELECT id, created_at FROM persons"
@@ -122,26 +410,25 @@ def merge_persons(
     winner_id = owner_id if owner_id in ordered else ordered[0]
     losers = [cid for cid in ordered if cid != winner_id]
 
+    vetoed = 0
     for loser_id in losers:
-        storage.carry_person_vetoes(conn, winner_id, loser_id, now)
-        storage.carry_name_variants(conn, winner_id, loser_id)
-        storage.delete_fts_for_person(conn, loser_id, fts_available)
-        storage.repoint_identifiers(conn, loser_id, winner_id)
-        # Keep the projection replay cache truthful through the merge: stored outcomes for the
-        # absorbed canonical now answer with the winner (identity-projection-replay-contract).
-        storage.repoint_identity_projections(conn, loser_id, winner_id)
-        storage.insert_merge_log_row(
+        if storage.person_pair_blocked(conn, winner_id, loser_id):
+            vetoed += 1  # vetoes survive re-ingest: an automatic path never overrides one
+            continue
+        execute_merge(
             conn,
-            loser_id,
-            winner_id,
-            f"identifier co-occurrence via {signal.source}",
-            now,
-            merge_type,
-            confidence,
-            snapshot,
+            survivor_id=winner_id,
+            absorbed_id=loser_id,
+            reason=f"identifier co-occurrence via {signal.source}",
+            now=now,
+            merge_type=merge_type,
+            source=f"import:{signal.source}",
+            confidence=confidence,
+            require_live=False,
+            fts_available=fts_available,
         )
-        storage.delete_person(conn, loser_id)
-        storage.supersede_candidates_for(conn, loser_id, survivor=winner_id)
+    if vetoed:
+        logger.info("auto_merge_skipped_veto", extra={"count": vetoed, "source": signal.source})
 
     add_identifiers_from_signal(conn, winner_id, signal, normalized_pairs, now, fts_available)
     return winner_id
@@ -253,8 +540,14 @@ def accept_merge(
     signal_source: str,
     now: str,
     fts_available: bool = True,
+    *,
+    source: str | None = None,
+    confirmation_token: str | None = None,
 ) -> str:
     """Accept a pending merge candidate, execute the merge, and return the winning canonical_id.
+
+    ``source`` names who accepted it (``cli``, ``mcp``, …). Without one, the automatic
+    deep-dive drain is recorded as ``auto`` and any other caller as ``owner``.
 
     Raises:
         CandidateNotFoundError: candidate_id does not exist.
@@ -304,34 +597,19 @@ def accept_merge(
     winner_id, loser_id = str(rows[0][0]), str(rows[1][0])
     if storage.get_owner_id(conn) == loser_id:
         winner_id, loser_id = loser_id, winner_id
-    storage.carry_person_vetoes(conn, winner_id, loser_id, now)
-    storage.carry_name_variants(conn, winner_id, loser_id)
-
-    winner_contacts = storage.get_apple_contact_ids(conn, winner_id)
-    loser_contacts = storage.get_apple_contact_ids(conn, loser_id)
-    snapshot = winner_contacts + loser_contacts
-
-    storage.repoint_identifiers(conn, loser_id, winner_id)
-    # Keep the projection replay cache truthful through the accepted merge
-    # (identity-projection-replay-contract).
-    storage.repoint_identity_projections(conn, loser_id, winner_id)
-    storage.insert_merge_log_row(
+    execute_merge(
         conn,
-        loser_id,
-        winner_id,
-        f"accepted merge candidate {candidate_id}",
-        now,
-        "soft",
-        score,
-        snapshot,
+        survivor_id=winner_id,
+        absorbed_id=loser_id,
+        reason=f"accepted merge candidate {candidate_id}",
+        now=now,
+        merge_type="soft",
+        source=source or ("auto" if signal_source == "deep_dive" else "owner"),
+        confidence=score,
+        confirmation_token=confirmation_token,
+        pair_candidate_status="accepted",
+        fts_available=fts_available,
     )
-    storage.delete_fts_for_person(conn, loser_id, fts_available)
-    storage.delete_person(conn, loser_id)
-    storage.refresh_fts_for_person(conn, winner_id, fts_available)
-    storage.update_candidate_status(conn, candidate_id, "accepted")
-    storage.supersede_candidates_for(conn, loser_id)
-    storage.touch_person(conn, winner_id, now)
-
     return winner_id
 
 

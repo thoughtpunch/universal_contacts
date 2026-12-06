@@ -1,9 +1,9 @@
 """HTTP-JSON boundary for the paid (Tier-3) phone-enrichment providers.
 
 Routes every outbound call through a :class:`~universal_contacts.schemas.http.RetryingHTTPClient`
-subclass so retry, timeout, HTTP 429/5xx backoff (with ``Retry-After``), rate
-limiting, OTel spans, and ``X-Correlation-ID`` propagation come from the one
-canonical home (RZI-014) instead of a hand-built ``httpx.Client``. The free
+subclass so retry, timeout, HTTP 429/5xx backoff (with ``Retry-After``) and rate
+limiting come from the one canonical home (RZI-014) instead of a hand-built
+``httpx.Client``. The free
 ``LocalHeuristicsProvider`` never imports this module.
 """
 

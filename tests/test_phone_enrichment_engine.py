@@ -453,3 +453,55 @@ def test_incomplete_cached_geolocation_row_is_repaired() -> None:
     assert cached.name_source == "local_heuristics_geo"
     assert engine.is_enriched(NUM) is True
     assert _phone_identity_count(people) == 1
+
+
+@pytest.mark.unit
+def test_unparseable_number_is_discarded_without_provider_calls() -> None:
+    people = _people()
+    provider = StubProvider("CallerNameProvider", _res(name="Orvane Dental", confidence=0.9))
+    engine = _engine(people, [provider])
+    engine.enqueue_enrichment("not-a-phone", [], "imessage")
+    assert provider.calls == 0
+    assert engine.is_enriched("not-a-phone") is False
+    assert _phone_identity_count(people) == 0
+
+
+@pytest.mark.unit
+def test_reemit_identity_uses_cache_and_is_noop_when_uncached() -> None:
+    people = _people()
+    engine = _engine(people, [])
+    engine.reemit_identity(NUM)  # nothing cached → nothing emitted
+    assert _phone_identity_count(people) == 0
+
+    people.save_enrichment(
+        _res(name="Orvane Dental", confidence=0.82, name_source="cnam", provider="CallerName")
+    )
+    engine.reemit_identity(NUM)
+    assert _phone_identity_count(people) == 1
+
+
+@pytest.mark.unit
+def test_category_prefers_specific_over_suspicious() -> None:
+    people = _people()
+    suspicious = StubProvider(
+        "TruecallerProvider", _res(confidence=0.4, provider="Truecaller", category="suspicious")
+    )
+    specific = StubProvider(
+        "SerpProvider", _res(confidence=0.4, provider="Serp", category="dentist")
+    )
+    _engine(people, [suspicious, specific]).enqueue_enrichment(NUM, [], "imessage")
+    cached = people.get_enrichment(NUM, NOW)
+    assert cached is not None
+    assert cached.category == "dentist"
+
+
+@pytest.mark.unit
+def test_category_falls_back_to_suspicious_when_only_label() -> None:
+    people = _people()
+    suspicious = StubProvider(
+        "TruecallerProvider", _res(confidence=0.4, provider="Truecaller", category="suspicious")
+    )
+    _engine(people, [suspicious]).enqueue_enrichment(NUM, [], "imessage")
+    cached = people.get_enrichment(NUM, NOW)
+    assert cached is not None
+    assert cached.category == "suspicious"

@@ -382,8 +382,6 @@ def _identifier_review_context(conn: sqlite3.Connection, canonical_id: str) -> l
         normalized = str(
             identifier.get("normalized_value") or identifier.get("value") or ""
         ).lower()
-        if not identifier_type or not normalized:
-            continue
         digest = hashlib.sha256(f"{identifier_type}:{normalized}".encode()).hexdigest()[:12]
         context.append(
             {
@@ -1257,16 +1255,11 @@ def process_signal(
     # ── Soft-key lookups ───────────────────────────────
     soft_matched: list[str] = []
     for ident, norm_val in soft_pairs:
-        if ident.identifier_type.value in storage._EMAIL_IDENTIFIER_TYPES:
-            soft_matched.extend(
-                storage.lookup_email_any_type(conn, norm_val, as_of=iso_utc(ident.observed_at))
-            )
-        else:
-            cid = storage.lookup_identifier(
-                conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
-            )
-            if cid:
-                soft_matched.append(cid)
+        cid = storage.lookup_identifier(
+            conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
+        )
+        if cid:
+            soft_matched.append(cid)
 
     unique_soft = list(dict.fromkeys(soft_matched))
 
@@ -1381,8 +1374,6 @@ def _record_name_variant(
     if signal.display_name is None or signal.display_name.kind == IdentityNameKind.geo_label:
         return
     name = signal.display_name.value.strip()
-    if not name:
-        return
     # Strip quoting artifacts from older provider labels.
     name = name.strip("'\"")
     if not _is_valid_name_variant(name):
