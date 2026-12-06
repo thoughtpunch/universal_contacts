@@ -5,6 +5,21 @@ in a local SQLite database. An exact email, phone number, or account ID can link
 records. Weaker matches go to a review queue. The engine records merge history and
 keeps explicit owner assertions and vetoes across later imports.
 
+## Scope
+
+Universal Contacts does one thing: it maps contacts from many sources down to discrete,
+unique entities. That job has four parts:
+
+- **Map**: read contacts from any source into one identity graph.
+- **De-duplicate**: find records that describe the same person or entity.
+- **Merge**: combine them into one canonical record, with provenance, review, and undo
+  (split and veto).
+- **Write back**: export the resolved contacts to standard formats or back to their
+  sources.
+
+It is not a CRM, a messaging client, or a relationship-intelligence tool. Features
+that do not serve mapping, de-duplication, merging, or write-back do not belong here.
+
 ## Prior art
 
 Universal Contacts uses [Click](https://github.com/pallets/click) for the CLI, the
