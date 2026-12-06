@@ -49,6 +49,7 @@ from unidecode import unidecode
 from universal_contacts.name_frequency import given_name_frequency, surname_frequency
 from universal_contacts.schemas.errors import ConfigError
 from universal_contacts.schemas.identity import is_opaque_identity_name
+from universal_contacts.schemas.name_utils import is_role_address
 from universal_contacts.schemas.phonetic import phonetic_key
 
 #: Pairs at or above this posterior are worth the owner's review. Provisional operating
@@ -732,7 +733,14 @@ def _tf_adjusted_line(
         if name.surname
     )
     adjustment = math.log2(model.name_tf_reference / frequency)
-    u = spec.u * frequency / model.name_tf_reference
+    if names[0].given != names[1].given and level == "typo_one_component":
+        # Given names that only resemble each other under one surname are as likely two
+        # relatives as one person, and a rare surname is exactly what relatives share. Only
+        # one of the two name components agrees, so only half the rarity bonus is earned:
+        # never enough on its own, enough beside independent evidence. A common name still
+        # counts against the pair in full.
+        adjustment = min(adjustment, adjustment / 2.0)
+    u = spec.u * 2.0**-adjustment
     seen = max(tables.full_name_counts.get(f"{name.given} {name.surname}", 0) for name in names)
     return EvidenceLine(
         "name",
@@ -787,6 +795,8 @@ class _SharedEvidence:
 
     mailboxes: frozenset[str]
     numbers: frozenset[str]
+    #: Words that name an organisation on either record (its mail domains, its employers).
+    organisation_words: frozenset[str] = frozenset()
 
     def restated_by(self, observation: NameObservation) -> bool:
         """True when this name was derived from a mailbox or number both records hold."""
@@ -797,6 +807,52 @@ class _SharedEvidence:
         else:
             return False
         return bool(shared & origins) if origins else bool(shared)
+
+
+#: Words that make a name a household or a function, not a person.
+_COLLECTIVE_NAME_WORDS: frozenset[str] = frozenset(
+    {"family", "household", "group", "office", "department", "desk", "accounts", "reception"}
+)
+
+
+def _organisation_words(record: PersonEvidence) -> frozenset[str]:
+    """The words that name this record's organisations: the labels of its mail domains
+    (bar the top-level one) and its stated employers, whole and word by word."""
+    labels = {
+        letters_only(label)
+        for mailbox in record.emails
+        for label in email_domain(mailbox).split(".")[:-1]
+    }
+    employers = {letters_only(org) for org in record.orgs}
+    words = {letters_only(word) for org in record.orgs for word in org.split()}
+    return frozenset(labels | employers | words) - {""}
+
+
+def _is_function_word(word: str) -> bool:
+    return word in _COLLECTIVE_NAME_WORDS or is_role_address(word)
+
+
+def _is_given_name_in_context(
+    a: ParsedName, b: ParsedName, tables: FrequencyTables, organisation_words: frozenset[str]
+) -> bool:
+    """Whether the word two names share is plausibly a person's given name.
+
+    Only then can "the same given name inside a small shared context" mean anything. The
+    shared word is NOT taken for a given name when it is:
+
+    - a single word carrying an honorific ("Mr Quillabrook") — that is a surname;
+    - a role or a collective ("Support", "... Family", "... Billing");
+    - the organisation's own name (a mail domain or an employer on either record);
+    - a word this store knows as a family name more often than as a given name.
+    """
+    word = a.given
+    if any(name.honorific and not name.surname for name in (a, b)):
+        return False
+    if any(_is_function_word(part) for name in (a, b) for part in (name.given, name.surname)):
+        return False
+    if word in organisation_words:
+        return False
+    return tables.surname_counts.get(word, 0) <= tables.given_counts.get(word, 0)
 
 
 def _name_pair_lines(
@@ -822,7 +878,12 @@ def _name_pair_lines(
         line = _line(model, "name", level, _CONTRADICTION_WHY[level])
     else:
         line = _neutral("name", level, _NEUTRAL_NAME_WHY[level])
-    if context_people is not None and parsed_a.given == parsed_b.given and line.weight >= 0:
+    if (
+        context_people is not None
+        and parsed_a.given == parsed_b.given
+        and line.weight >= 0
+        and _is_given_name_in_context(parsed_a, parsed_b, tables, shared.organisation_words)
+    ):
         # A shared given name in a small context: never worth less than the given name alone.
         in_context = _given_context_line(parsed_a.given, context_people, tables, model)
         if in_context.weight > line.weight:
@@ -946,6 +1007,7 @@ def score_pair(
         _SharedEvidence(
             mailboxes=frozenset(_norm_set(a.emails) & _norm_set(b.emails)),
             numbers=frozenset(_numbers(a) & _numbers(b)),
+            organisation_words=_organisation_words(a) | _organisation_words(b),
         ),
     )
     evidence = (*name_lines, email_line, phone_line, account_line, city_line)
