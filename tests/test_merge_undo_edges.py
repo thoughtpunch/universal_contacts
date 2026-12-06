@@ -56,7 +56,7 @@ def test_override_preview_names_source_record_vetoes_once_each():
 def test_a_question_decided_before_the_merge_is_not_reopened_by_the_undo():
     engine = make_engine()
     a = add(engine, "Ysolde Marrow", ["ysolde@example.com"])
-    b = add(engine, "Ysa Marrow", ["ysa@example.com"])
+    b = add(engine, "Ysolde Marow", ["ysa@example.com"])
     (candidate,) = engine.get_pending_candidates()
     engine.reject_merge(candidate["id"])  # the owner said no...
     preview = preview_merge(engine, a, b, override_veto=True)  # ...then changed their mind

@@ -1,16 +1,16 @@
 """Identifier resolution algorithms for PeopleEngine.
 
-Pure functions (or thin helpers accepting conn) for:
+Thin helpers accepting ``conn`` for:
 - normalize_identifier: wraps normalization.normalize
-- resolve_hard_keys: hard-key database lookup
-- resolve_soft_matches: soft-key scoring, candidate queueing, merge decision
-- attempt_name_only_merge: name-rarity-based merge attempt
 - process_signal: main per-signal dispatch
+- resolve_soft_matches: a soft-key hit never attaches; it yields a scored review candidate
+- generate_name_collision_merge_candidates: the ONE candidate producer (blocking + scoring)
+- rescore_pending_candidates: retire legacy candidates the current scorer would not queue
 
-review_threshold and auto_merge_threshold control the three-zone soft-merge path:
-  score >= auto_merge_threshold            → merge immediately
-  review_threshold <= score < threshold   → queue as pending merge_candidate
-  score < review_threshold                → discard (create new / return first-seen)
+Decision rule (invariant 2): only an exact, valid, unambiguous HARD identifier attaches or
+merges automatically. Every softer signal — names, nicknames, shared soft keys, a shared
+relationship sphere, a model's opinion — is scored by ``matching.score_pair`` and, at or
+above ``matching.REVIEW_THRESHOLD``, queued in ``merge_candidates`` for the owner.
 """
 
 from __future__ import annotations
@@ -20,14 +20,15 @@ import json
 import logging
 import re
 import sqlite3
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import combinations
 from typing import Any
 from uuid import UUID, uuid4
 
 import universal_contacts.merge as merge_ops
-from universal_contacts import storage
-from universal_contacts.name_frequency import full_name_expected_count
+from universal_contacts import matching, storage
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.name_utils import best_preferred_name
 from universal_contacts.normalization import normalize
@@ -46,18 +47,14 @@ from universal_contacts.schemas.name_inference import (
     EMAIL_FAMILY_IDENTIFIER_TYPES,
     LLM_NAME_INFERENCE_SOURCE,
 )
-from universal_contacts.schemas.phonetic import phonetic_key
+from universal_contacts.schemas.name_utils import FREE_EMAIL_PROVIDERS
 from universal_contacts.schemas.timestamps import iso_utc
-from universal_contacts.scoring import score_name_only_merge, score_soft_merge
 
 logger = logging.getLogger("universal_contacts")
 _GREETING_NAME_SOURCE = "inferred-from-greeting"
 
-# Lower bound of the review band: scores in [REVIEW_THRESHOLD, auto_merge_threshold) are queued.
-REVIEW_THRESHOLD = 0.60
-
-# Lower bound for logging to soft_match_log (below this, near-misses are silently ignored).
-SOFT_LOG_THRESHOLD = 0.40
+# Pairs whose posterior reaches this are queued for review (single home: ``matching``).
+REVIEW_THRESHOLD = matching.REVIEW_THRESHOLD
 
 # FM is consulted when soft-merge score falls in [FM_DISAMBIGUATION_THRESHOLD,
 # auto_merge_threshold).
@@ -66,11 +63,20 @@ FM_DISAMBIGUATION_THRESHOLD = 0.70
 # FM result confidence must be >= this to act on it (merge or split).
 FM_CONFIDENCE_THRESHOLD = 0.75
 
-# Same rare full-name records with distinct strong identifiers are review candidates, never an
-# automatic merge. Names above this expected-population count are too common to surface by name
-# alone.
-NAME_COLLISION_REVIEW_MAX_EXPECTED = 5000.0
+# Blocks larger than this are truncated (stable order) so one very common token cannot make
+# candidate generation quadratic. The truncation is counted, never silent.
+MAX_BLOCK_MEMBERS = 200
 
+# Frequency tables shared across a batch are rebuilt after the store changes by this many
+# people (or a tenth of its size, whichever is larger).
+FREQUENCY_CACHE_SLACK = 25
+
+# A soft-key signal is scored against at most this many holders of its soft keys.
+MAX_SOFT_MATCHES_SCORED = 5
+
+# Candidate sources that are policy exceptions rather than name-similarity guesses: an
+# ambiguous hard link and a blocked owner stamp stay queued whatever their score.
+_POLICY_CANDIDATE_SOURCES = frozenset({"ambiguous_hard_link"})
 
 # Deep-dive idempotency reuses the same 7-day backoff window as the FM disambiguation pattern.
 DEEP_DIVE_BACKOFF_DAYS = 7
@@ -106,10 +112,12 @@ def run_deep_dive(
     Pulls the candidate pair's cross-source context (sphere + thread co-occurrence) through the
     injected ``RelationshipContextReader`` (NOT by opening another engine's DB, NOT via an LLM),
     optionally issues ONE LLM call for EVIDENCE + a recommendation, then the DETERMINISTIC resolver
-    decides the gated merge: it merges ONLY when the relationship gate allows AND there is
-    corroboration (shared contact IDs or a shared non-null sphere) — an LLM "merge" recommendation
-    WITHOUT corroboration never merges (E11d). Idempotent via the 7-day ``evidence_log`` backoff;
-    event-sourced via ``merge_log`` (and reversible via ``split_person``). Returns the outcome:
+    decides the gated merge: it merges ONLY when the relationship gate allows AND the pair shares
+    a hard identifier link (a shared contact ID). A shared sphere is recorded as evidence and
+    leaves the pair queued for the owner — soft corroboration never merges (invariant 2) — and
+    an LLM "merge" recommendation never merges on its own (E11d). Idempotent via the 7-day
+    ``evidence_log`` backoff; event-sourced via ``merge_log`` (and reversible via
+    ``split_person``). Returns the outcome:
     ``merged`` | ``queued`` | ``skipped_backoff`` | ``skipped``.
     """
     candidate = storage.get_merge_candidate(conn, candidate_id)
@@ -147,7 +155,8 @@ def run_deep_dive(
         sphere_a = reader.get_sphere(CanonicalID(value=UUID(a_id)))
         sphere_b = reader.get_sphere(CanonicalID(value=UUID(b_id)))
         same_sphere = sphere_a is not None and sphere_a == sphere_b
-    corroborated = has_identifier_link or same_sphere
+    # Only a hard identifier link authorises a merge. A shared sphere is context for the owner.
+    corroborated = has_identifier_link
 
     # ONE optional LLM call — EVIDENCE + recommendation only; never the decision (E11d).
     llm_reco: bool | None = None
@@ -170,6 +179,7 @@ def run_deep_dive(
         "kind": "deep_dive",
         "reason": reason,
         "corroborated": corroborated,
+        "same_sphere": same_sphere,
         "llm_reco": llm_reco,
         "allowed": allowed,
     }
@@ -396,124 +406,396 @@ def _sources_for_review_context(context: list[dict[str, str]]) -> list[str]:
     return sorted({item["source"] for item in context if item["source"]})
 
 
-def _name_collision_reasons(
+# ── Evidence for the probabilistic scorer ─────────────────────────────────────
+
+_PHONE_IDENTIFIER_TYPES = frozenset(
+    {"phone_e164", "whatsapp_phone", "whatsapp_user_jid", "whatsapp_jid"}
+)
+_ACCOUNT_IDENTIFIER_TYPES = frozenset(
+    {
+        "slack_uid",
+        "teams_uid",
+        "notion_uid",
+        "github_handle",
+        "twitter_handle",
+        "instagram_handle",
+        "linkedin_url",
+        "facebook_url",
+        "imessage_handle",
+        "url",
+    }
+)
+
+
+def _evidence_from_rows(
+    preferred_name: str,
+    variants: Iterable[tuple[str, str]],
+    identifiers: Iterable[tuple[str, str]],
+) -> matching.PersonEvidence:
+    """Build one record's evidence from ``(variant, source)`` and ``(type, normalized)`` rows.
+
+    A phone and a WhatsApp account land in the same family; an iMessage id is a mailbox or a
+    number depending on its shape. A name is marked mailbox-derived when its source says so
+    or when a single-word name is just the record's own mailbox local part.
+    """
+    emails: list[str] = []
+    phones: list[str] = []
+    orgs: list[str] = []
+    accounts: list[tuple[str, str]] = []
+    for identifier_type, value in identifiers:
+        if identifier_type in storage._EMAIL_IDENTIFIER_TYPES:
+            emails.append(value)
+        elif identifier_type in _PHONE_IDENTIFIER_TYPES:
+            phones.append(value)
+        elif identifier_type == "imessage_id":
+            (emails if "@" in value else phones).append(value)
+        elif identifier_type == "org":
+            orgs.append(value)
+        elif identifier_type in _ACCOUNT_IDENTIFIER_TYPES:
+            accounts.append((identifier_type, value))
+    local_parts = {matching.letters_only(email.split("@", 1)[0]) for email in emails}
+    sources = dict(variants)
+    sources.setdefault(preferred_name, "preferred_name")
+    names = tuple(
+        matching.NameObservation(
+            value=name,
+            source=source,
+            derived_from="mailbox"
+            if source in DERIVED_NAME_SOURCES
+            or (" " not in name.strip() and matching.letters_only(name) in local_parts)
+            else "",
+        )
+        for name, source in sorted(sources.items())
+        if name.strip()
+    )
+    return matching.PersonEvidence(
+        names=names,
+        emails=tuple(sorted(emails)),
+        phones=tuple(sorted(phones)),
+        orgs=tuple(sorted(orgs)),
+        accounts=tuple(sorted(accounts)),
+    )
+
+
+def _signal_evidence(
+    signal: IdentitySignal,
+    normalized_pairs: list[tuple[RawIdentifier, str]],
+    person_name: str,
+) -> matching.PersonEvidence:
+    """Evidence carried by an incoming signal itself, before any of it is stored.
+
+    A soft key held by someone else cannot be stored on the new person (one open holder per
+    value), so the comparison has to see the signal's own identifiers.
+    """
+    source = signal.display_name.source if signal.display_name is not None else signal.source
+    return _evidence_from_rows(
+        person_name,
+        [(person_name, source)],
+        [(ident.identifier_type.value, normalized) for ident, normalized in normalized_pairs],
+    )
+
+
+@dataclass
+class MatchContext:
+    """One consistent snapshot for a scoring pass: every live person's evidence, the local
+    frequency tables computed from it, and the confirmed owner."""
+
+    evidence: dict[str, matching.PersonEvidence]
+    tables: matching.FrequencyTables
+    owner_id: str | None
+
+
+def match_context(conn: sqlite3.Connection) -> MatchContext:
+    """Load evidence for every live person and compute the frequency tables from it."""
+    names = {str(p["id"]): str(p["preferred_name"] or "") for p in storage.get_all_persons(conn)}
+    identifiers: dict[str, list[tuple[str, str]]] = {}
+    for canonical_id, identifier_type, normalized in conn.execute(
+        "SELECT canonical_id, identifier_type, normalized_value FROM identifiers "
+        "WHERE valid_until IS NULL"
+    ).fetchall():
+        identifiers.setdefault(str(canonical_id), []).append(
+            (str(identifier_type), str(normalized))
+        )
+    variants: dict[str, list[tuple[str, str]]] = {}
+    for canonical_id, variant, source in conn.execute(
+        "SELECT canonical_id, variant, source FROM name_variants"
+    ).fetchall():
+        variants.setdefault(str(canonical_id), []).append((str(variant), str(source)))
+    evidence = {
+        canonical_id: _evidence_from_rows(
+            name, variants.get(canonical_id, ()), identifiers.get(canonical_id, ())
+        )
+        for canonical_id, name in names.items()
+    }
+    return MatchContext(
+        evidence=evidence,
+        tables=matching.FrequencyTables.from_evidence(evidence.values(), FREE_EMAIL_PROVIDERS),
+        owner_id=storage.get_confirmed_owner_id(conn),
+    )
+
+
+@dataclass
+class FrequencyCache:
+    """Frequency tables reused across one batch of incoming signals.
+
+    Building the tables reads every live person, so doing it per signal makes a large import
+    quadratic. A batch shares one cache; the tables are rebuilt once the store has grown or
+    shrunk by more than a tenth (or ``FREQUENCY_CACHE_SLACK`` people) since they were built.
+    Per-person evidence is never cached here — it is always read fresh.
+    """
+
+    tables: matching.FrequencyTables | None = None
+    population: int = 0
+
+    def current(self, conn: sqlite3.Connection) -> matching.FrequencyTables:
+        population = int(conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0])
+        drift = abs(population - self.population)
+        if self.tables is None or drift > max(FREQUENCY_CACHE_SLACK, self.population // 10):
+            self.tables = match_context(conn).tables
+            self.population = population
+        return self.tables
+
+
+def _evidence_of(
+    conn: sqlite3.Connection, context: MatchContext, canonical_id: str
+) -> matching.PersonEvidence:
+    """A person's evidence — from the snapshot, or read now for a record outside it."""
+    found = context.evidence.get(canonical_id)
+    if found is None:
+        person = storage.get_person(conn, canonical_id) or {}
+        found = context.evidence[canonical_id] = _evidence_from_rows(
+            str(person.get("preferred_name") or ""),
+            [
+                (str(v["variant"]), str(v["source"]))
+                for v in storage.get_name_variants(conn, canonical_id)
+            ],
+            [
+                (str(i["identifier_type"]), str(i["normalized_value"]))
+                for i in storage.get_identifiers_for_canonical(conn, canonical_id)
+            ],
+        )
+    return found
+
+
+def _score_candidate(
     conn: sqlite3.Connection,
+    context: MatchContext,
     a_canonical_id: str,
     b_canonical_id: str,
-    a_name: str,
-    b_name: str,
-    score: float,
-    breakdown: dict[str, float],
+    override: matching.PersonEvidence | None = None,
+) -> tuple[matching.MatchResult, bool]:
+    """Score one pair. Also says whether it is the owner's own name at the owner's own domain."""
+    evidence_a = override if override is not None else _evidence_of(conn, context, a_canonical_id)
+    evidence_b = _evidence_of(conn, context, b_canonical_id)
+    result = matching.score_pair(evidence_a, evidence_b, context.tables)
+    like_owner = False
+    if context.owner_id == a_canonical_id:
+        like_owner = matching.looks_like_owner(evidence_a, evidence_b)
+    elif context.owner_id == b_canonical_id:
+        like_owner = matching.looks_like_owner(evidence_b, evidence_a)
+    return result, like_owner
+
+
+def _candidate_reasons(
+    conn: sqlite3.Connection,
+    result: matching.MatchResult,
+    a_canonical_id: str,
+    b_canonical_id: str,
+    producer: str,
+    like_owner: bool,
+    extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    normalized_name = normalize_name_for_scoring(a_name).lower()
+    """The stored explanation: the scorer's own account plus review context (no raw values)."""
     a_identifiers = _identifier_review_context(conn, a_canonical_id)
     b_identifiers = _identifier_review_context(conn, b_canonical_id)
     a_sources = _sources_for_review_context(a_identifiers)
     b_sources = _sources_for_review_context(b_identifiers)
-    return {
-        "source": "deterministic_name_collision",
-        "match_type": "rare_normalized_full_name",
-        "normalized_name": normalized_name,
-        "score": round(score, 6),
-        "name_similarity": breakdown.get("name_similarity", 0.0),
-        "token_similarity": breakdown.get("token_similarity", 0.0),
-        "phonetic_match": breakdown.get("phonetic_match", 0.0),
-        "rarity_weight": breakdown.get("rarity_weight", 0.0),
-        "expected_count": breakdown.get("expected_count", 0.0),
-        "no_shared_identifier": True,
-        "a_identifier_context": a_identifiers[:8],
-        "b_identifier_context": b_identifiers[:8],
-        "a_sources": a_sources,
-        "b_sources": b_sources,
-        "cross_provider": bool(a_sources and b_sources and set(a_sources) != set(b_sources)),
-        "review_action": "confirm_or_reject_merge",
-    }
+    person = storage.get_person(conn, a_canonical_id) or {}
+    reasons = result.as_reasons()
+    reasons.update(
+        {
+            "producer": producer,
+            "match_type": result.evidence[0].level,
+            "normalized_name": normalize_name_for_scoring(
+                str(person.get("preferred_name") or "")
+            ).lower(),
+            "score": round(result.posterior, 6),
+            "looks_like_owner": like_owner,
+            "a_identifier_context": a_identifiers[:8],
+            "b_identifier_context": b_identifiers[:8],
+            "a_sources": a_sources,
+            "b_sources": b_sources,
+            "cross_provider": bool(a_sources and b_sources and set(a_sources) != set(b_sources)),
+            "review_action": "confirm_or_reject_merge",
+        }
+    )
+    reasons.update(extra or {})
+    return reasons
+
+
+def queue_scored_pair(
+    conn: sqlite3.Connection,
+    context: MatchContext,
+    a_canonical_id: str,
+    b_canonical_id: str,
+    now: str,
+    *,
+    producer: str,
+    force: bool = False,
+    skip_shared_identifier: bool = False,
+    extra: Mapping[str, Any] | None = None,
+    override: matching.PersonEvidence | None = None,
+) -> str:
+    """Score a pair and queue it for review when the evidence earns it. Never merges.
+
+    Returns ``queued`` | ``below_review`` | ``vetoed`` | ``shared_identifier`` | ``existing``.
+    Every candidate producer goes through here, so one scorer and one veto check decide what
+    reaches the owner. ``force`` is for policy exceptions (an ambiguous hard link) that are
+    queued whatever their score; an owner veto still wins.
+    """
+    result, like_owner = _score_candidate(conn, context, a_canonical_id, b_canonical_id, override)
+    if not (force or like_owner or matching.reaches_review(result)):
+        return "below_review"
+    if storage.person_pair_blocked(conn, a_canonical_id, b_canonical_id):
+        return "vetoed"
+    if skip_shared_identifier and (
+        _identifier_key_set(conn, a_canonical_id) & _identifier_key_set(conn, b_canonical_id)
+    ):
+        return "shared_identifier"
+    reasons = _candidate_reasons(
+        conn, result, a_canonical_id, b_canonical_id, producer, like_owner, extra
+    )
+    inserted = merge_ops.queue_merge_candidate(
+        conn, a_canonical_id, b_canonical_id, round(result.posterior, 6), reasons, now
+    )
+    return "queued" if inserted else "existing"
+
+
+def _block_keys(record: matching.PersonEvidence) -> set[tuple[str, str]]:
+    """Blocking keys — cheap groupings that contain every pair the scorer could queue.
+
+    - ``name``: the whole name with spaces removed — exact and squashed names.
+    - ``surname``: nicknames and spelling variants of the given name (and relatives, which
+      the scorer then discards).
+    - ``given+initial``: same given name, surnames starting alike — surname typos.
+    - ``given@domain``: same given name at one non-public mail domain — a given name alone
+      only counts inside a shared context, so it is only blocked there.
+    """
+    domains = {matching.email_domain(email) for email in record.emails} - FREE_EMAIL_PROVIDERS
+    keys: set[tuple[str, str]] = set()
+    for observation in record.names:
+        parsed = matching.parse_name(observation.value)
+        if parsed is None:
+            continue
+        keys.add(("name", parsed.given + parsed.surname))
+        keys.update(("given@domain", f"{parsed.given}@{domain}") for domain in domains if domain)
+        if parsed.surname:
+            keys.add(("surname", parsed.surname))
+            keys.add(("given+initial", f"{parsed.given} {parsed.surname[0]}"))
+    return keys
+
+
+def _blocked_pairs(
+    evidence: Mapping[str, matching.PersonEvidence], only_id: str | None = None
+) -> tuple[list[tuple[str, str]], int]:
+    """Candidate pairs sharing a blocking key, in stable order, plus truncated-block count."""
+    blocks: dict[tuple[str, str], list[str]] = {}
+    for canonical_id in sorted(evidence):
+        for key in _block_keys(evidence[canonical_id]):
+            blocks.setdefault(key, []).append(canonical_id)
+    pairs: set[tuple[str, str]] = set()
+    truncated = 0
+    for key in sorted(blocks):
+        members = blocks[key]
+        if only_id is not None:
+            if only_id not in members:
+                continue
+            members = [only_id, *(m for m in members if m != only_id)]
+        if len(members) > MAX_BLOCK_MEMBERS:
+            truncated += 1
+            members = members[:MAX_BLOCK_MEMBERS]
+        if only_id is not None:
+            pairs.update((min(only_id, m), max(only_id, m)) for m in members[1:])
+        else:
+            pairs.update(combinations(members, 2))
+    return sorted(pairs), truncated
+
+
+_OUTCOME_COUNTER = {
+    "queued": "inserted",
+    "below_review": "skipped_below_review",
+    "vetoed": "skipped_vetoed",
+    "shared_identifier": "skipped_shared_identifier",
+    "existing": "skipped_existing",
+}
 
 
 def generate_name_collision_merge_candidates(
     conn: sqlite3.Connection,
     now: str,
+    *,
+    only_id: str | None = None,
 ) -> dict[str, int]:
-    """Queue deterministic review candidates for rare same-name identity splits.
+    """Score every blocked pair of live people and queue the ones worth the owner's review.
 
-    This is a positive producer gate for the identity-fragmentation recurrence class: if two active
-    canonicals share a rare normalized full name but do not share any normalized identifier key,
-    they are surfaced in ``merge_candidates`` for owner review. It never auto-merges.
+    The ONE deterministic candidate producer: ingest, activation (``only_id``) and the bulk
+    pass all end here, with frequency tables computed once from the store as it stands. It
+    never merges. A pair that already has a candidate row — pending, decided or retired — is
+    not proposed again, and neither is a vetoed pair or one that shares an identifier.
     """
-    grouped: dict[str, list[dict[str, str | float]]] = {}
-    skipped_common_name = 0
-    for person in storage.get_all_persons(conn):
-        name = str(person["preferred_name"] or "")
-        if _is_excluded_from_name_merge(name):
-            continue
-        norm_name = normalize_name_for_scoring(name).lower()
-        parts = norm_name.split()
-        expected = full_name_expected_count(parts[0], parts[-1])
-        if expected > NAME_COLLISION_REVIEW_MAX_EXPECTED:
-            skipped_common_name += 1
-            continue
-        grouped.setdefault(norm_name, []).append(
-            {
-                "id": str(person["id"]),
-                "preferred_name": name,
-                "expected_count": expected,
-            }
-        )
-
+    context = match_context(conn)
+    pairs, truncated = _blocked_pairs(context.evidence, only_id)
     summary = {
-        "groups_evaluated": 0,
-        "pairs_evaluated": 0,
+        "pairs_evaluated": len(pairs),
         "inserted": 0,
-        "skipped_common_name": skipped_common_name,
         "skipped_existing": 0,
         "skipped_vetoed": 0,
         "skipped_shared_identifier": 0,
         "skipped_below_review": 0,
+        "blocks_truncated": truncated,
     }
-    for group in grouped.values():
-        if len(group) < 2:
+    for a_id, b_id in pairs:
+        if storage.candidate_pair_exists(conn, a_id, b_id):
+            vetoed = storage.is_pair_vetoed(conn, a_id, b_id)
+            summary["skipped_vetoed" if vetoed else "skipped_existing"] += 1
             continue
-        summary["groups_evaluated"] += 1
-        ordered_group = sorted(group, key=lambda item: str(item["id"]))
-        for index, left in enumerate(ordered_group):
-            for right in ordered_group[index + 1 :]:
-                summary["pairs_evaluated"] += 1
-                left_id = str(left["id"])
-                right_id = str(right["id"])
-                contact_vetoed = storage.check_veto(
-                    conn,
-                    storage.get_apple_contact_ids(conn, left_id),
-                    storage.get_apple_contact_ids(conn, right_id),
-                )
-                if storage.is_pair_vetoed(conn, left_id, right_id) or contact_vetoed:
-                    summary["skipped_vetoed"] += 1
-                    continue
-                left_keys = _identifier_key_set(conn, left_id)
-                right_keys = _identifier_key_set(conn, right_id)
-                if left_keys & right_keys:
-                    summary["skipped_shared_identifier"] += 1
-                    continue
-                score, breakdown = score_name_only_merge(
-                    str(left["preferred_name"]),
-                    str(right["preferred_name"]),
-                )
-                if score < REVIEW_THRESHOLD:
-                    summary["skipped_below_review"] += 1
-                    continue
-                reasons = _name_collision_reasons(
-                    conn,
-                    left_id,
-                    right_id,
-                    str(left["preferred_name"]),
-                    str(right["preferred_name"]),
-                    score,
-                    breakdown,
-                )
-                if merge_ops.queue_merge_candidate(conn, left_id, right_id, score, reasons, now):
-                    summary["inserted"] += 1
-                else:
-                    summary["skipped_existing"] += 1
+        outcome = queue_scored_pair(
+            conn,
+            context,
+            a_id,
+            b_id,
+            now,
+            producer="name_block",
+            skip_shared_identifier=True,
+            extra={"no_shared_identifier": True},
+        )
+        summary[_OUTCOME_COUNTER[outcome]] += 1
     return summary
+
+
+def _is_same_record(
+    conn: sqlite3.Connection,
+    existing_id: str,
+    normalized_pairs: list[tuple[RawIdentifier, str]],
+    person_name: str,
+) -> bool:
+    """True when the signal IS a record this person already holds: every identifier it
+    carries is theirs and its name is one they are already known by. Re-observing a record
+    changes no membership, so it resolves to its holder instead of minting a duplicate."""
+    held = _identifier_key_set(conn, existing_id)
+    incoming = {
+        _identifier_review_key(
+            {"identifier_type": ident.identifier_type.value, "normalized_value": normalized}
+        )
+        for ident, normalized in normalized_pairs
+    }
+    if not incoming <= held:
+        return False
+    person = storage.get_person(conn, existing_id) or {}
+    known_names = {str(person.get("preferred_name") or "")} | {
+        str(v["variant"]) for v in storage.get_name_variants(conn, existing_id)
+    }
+    return person_name in known_names
 
 
 def resolve_soft_matches(
@@ -522,299 +804,54 @@ def resolve_soft_matches(
     signal: IdentitySignal,
     normalized_pairs: list[tuple[RawIdentifier, str]],
     person_name: str,
-    auto_merge_threshold: float,
     now: str,
     fts_available: bool = True,
+    frequency_cache: FrequencyCache | None = None,
 ) -> str:
-    """Score soft-key match candidates and decide whether to merge, queue, or create.
+    """A signal that shares only SOFT keys with existing people. Never attaches, never merges.
 
-    Deterministic only (first-run-critical-path D3): the ambiguous band parks a pending
-    merge candidate for the ledgered adjudication drain — no model call happens here.
-
-    Single match (len == 1):
-      - Vetoed pair → create new person
-      - score >= auto_merge_threshold → add identifiers to existing, log merge
-      - REVIEW_THRESHOLD <= score < threshold → queue candidate, return existing (no merge)
-      - score < REVIEW_THRESHOLD → create new person
-
-    Multiple matches (len >= 2):
-      - Score first non-vetoed pair
-      - score >= auto_merge_threshold → merge all non-vetoed
-      - REVIEW_THRESHOLD <= score < threshold → queue candidate pair, attach to first
-      - score < REVIEW_THRESHOLD → attach to first non-vetoed
+    A soft key (an organisation, a URL, an iMessage handle) is shared by many people, so it
+    cannot say who a signal belongs to. Unless the signal is a record one of the holders
+    already has (``_is_same_record``), it becomes a NEW person, and each holder is scored
+    against it by the probabilistic matcher — using the signal's own identifiers, since the
+    shared key stays with its holder. Pairs at or above the review threshold are queued for
+    the owner; vetoed pairs are never queued. No model call happens here.
     """
-    shared_soft_keys = min(
-        1,
-        sum(1 for ident, _ in normalized_pairs if MERGE_TIER[ident.identifier_type] == "soft"),
-    )
-    new_contact_ids = [
-        v for (i, v) in normalized_pairs if i.identifier_type.value == "apple_contact_id"
-    ]
-
-    if len(unique_soft) == 1:
-        existing_id = unique_soft[0]
-        existing_contact_ids = storage.get_apple_contact_ids(conn, existing_id)
-
-        if storage.check_veto(conn, new_contact_ids, existing_contact_ids):
-            return _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
-
-        existing_person = storage.get_person(conn, existing_id)
-        existing_name = existing_person["preferred_name"] if existing_person else ""
-
-        score, breakdown = score_soft_merge(
-            a_name=person_name,
-            b_name=existing_name,
-            shared_soft_keys=shared_soft_keys,
-            a_org=None,
-            b_org=None,
-        )
-
-        if score >= auto_merge_threshold:
-            snapshot = new_contact_ids + existing_contact_ids
-            merge_ops.add_identifiers_from_signal(
-                conn, existing_id, signal, normalized_pairs, now, fts_available
-            )
-            storage.insert_merge_log_row(
-                conn,
-                "incoming",
-                existing_id,
-                f"soft-key match via {signal.source}",
-                now,
-                "soft",
-                score,
-                snapshot,
-            )
+    for existing_id in unique_soft:
+        if _is_same_record(conn, existing_id, normalized_pairs, person_name):
             return existing_id
 
-        # Ambiguous band (below auto-merge): fall through to the deterministic
-        # queue path below — the ledgered drain adjudicates parked candidates
-        # (first-run-critical-path D3); no model call here.
-        if score >= REVIEW_THRESHOLD:
-            # Task 2.8: check for existing pending candidate before creating a new one
-            norm_vals = [v for _, v in normalized_pairs]
-            existing_cands = storage.get_pending_candidates_matching_identifiers(conn, norm_vals)
-            matching_pending = [
-                c
-                for c in existing_cands
-                if c["a_canonical_id"] == existing_id and c["status"] == "pending"
-            ]
-            if matching_pending:
-                # Append evidence entry and re-score instead of creating a new candidate
-                rescore_entry = {
-                    "ts": now,
-                    "source": signal.source,
-                    "kind": "soft_rescore",
-                    "score": score,
-                    "detail": json.dumps(breakdown),
-                }
-                storage.append_candidate_evidence(
-                    conn, matching_pending[0]["id"], rescore_entry, score
-                )
-                return existing_id
-
-            new_person_id = _create_person(
-                conn, signal, normalized_pairs, person_name, now, fts_available
-            )
-            merge_ops.queue_merge_candidate(conn, existing_id, new_person_id, score, breakdown, now)
-            conn.execute(
-                """INSERT INTO soft_match_log
-                   (id, a_canonical_id, b_canonical_id, score, reasons, logged_at,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    str(uuid4()),
-                    existing_id,
-                    new_person_id,
-                    score,
-                    json.dumps(breakdown),
-                    now,
-                    now,
-                    now,
-                ),
-            )
-            return new_person_id
-
-        # Below review threshold — log for observability if above soft-log floor, then create new
-        # person
-        if score >= SOFT_LOG_THRESHOLD:
-            conn.execute(
-                """INSERT INTO soft_match_log
-                   (id, a_canonical_id, b_canonical_id, score, reasons, logged_at,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (str(uuid4()), existing_id, "new", score, json.dumps(breakdown), now, now, now),
-            )
-        return _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
-
-    # Multiple soft-key matches — filter out vetoed candidates
-    non_vetoed = [
-        cid
-        for cid in unique_soft
-        if not storage.check_veto(conn, new_contact_ids, storage.get_apple_contact_ids(conn, cid))
-    ]
-    if not non_vetoed:
-        return _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
-
-    a_id = non_vetoed[0]
-    b_id = non_vetoed[1] if len(non_vetoed) > 1 else non_vetoed[0]
-
-    names: dict[str, str] = {}
-    for cid in (a_id, b_id):
-        row = storage.get_person(conn, cid)
-        if row:
-            names[cid] = row["preferred_name"]
-
-    score, breakdown = score_soft_merge(
-        a_name=names.get(a_id, ""),
-        b_name=names.get(b_id, ""),
-        shared_soft_keys=shared_soft_keys,
-        a_org=None,
-        b_org=None,
+    new_person_id = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
+    context = MatchContext(
+        evidence={},
+        tables=(frequency_cache or FrequencyCache()).current(conn),
+        owner_id=storage.get_confirmed_owner_id(conn),
     )
-
-    if score >= auto_merge_threshold:
-        return merge_ops.merge_persons(
+    override = _signal_evidence(signal, normalized_pairs, person_name)
+    for existing_id in unique_soft[:MAX_SOFT_MATCHES_SCORED]:
+        queue_scored_pair(
             conn,
-            non_vetoed,
-            signal,
-            normalized_pairs,
+            context,
+            new_person_id,
+            existing_id,
             now,
-            merge_type="soft",
-            confidence=score,
-            fts_available=fts_available,
+            producer="soft_key",
+            override=override,
         )
-
-    if score >= REVIEW_THRESHOLD:
-        merge_ops.queue_merge_candidate(conn, a_id, b_id, score, breakdown, now)
-        conn.execute(
-            """INSERT INTO soft_match_log
-               (id, a_canonical_id, b_canonical_id, score, reasons, logged_at,
-                created_at, updated_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-            (str(uuid4()), a_id, b_id, score, json.dumps(breakdown), now, now, now),
-        )
-
-    # Attach signal to first candidate
-    merge_ops.add_identifiers_from_signal(conn, a_id, signal, normalized_pairs, now, fts_available)
-    return a_id
-
-
-def attempt_name_only_merge(
-    conn: sqlite3.Connection,
-    _signal: IdentitySignal | None,
-    normalized_pairs: list[tuple[RawIdentifier, str]],
-    person_name: str,
-    now: str,
-    *,
-    allow_auto_merge: bool = True,
-    exclude_id: str | None = None,
-) -> tuple[str | None, str | None]:
-    """Find an existing person matching purely by name (rarity + phonetic).
-
-    Candidate generation blocks on BOTH the token LIKE-on-last-name query AND a phonetic-key
-    match (E11a) — phonetic surfaces variants the token matcher misses (Cathy/Kathy), as
-    candidates ONLY. A phonetic match never decides a merge on its own (the phonetic feature in
-    ``score_name_only_merge`` is floored below the 0.92 auto-merge gate).
-
-    Returns ``(merge_id, review_id)``:
-      - ``merge_id`` set → token-strong, rare-name match eligible to auto-merge;
-      - else ``review_id`` set → a phonetic/near candidate in the review band, to be queued (the
-        caller creates the new person first, then queues the pair) — never silently dropped.
-    """
-    if _is_excluded_from_name_merge(person_name):
-        return (None, None)
-
-    norm_name = normalize_name_for_scoring(person_name)
-    parts = norm_name.split()
-    first, last = parts[0], parts[-1]
-
-    expected = full_name_expected_count(first, last)
-    if expected > 5000:
-        return (None, None)
-
-    # Candidate generation: token blocking (LIKE on last name) UNION phonetic-key blocking.
-    candidates: dict[str, str] = {}
-    for row in conn.execute(
-        "SELECT id, preferred_name FROM persons WHERE LOWER(preferred_name) LIKE ?",
-        (f"%{last.lower()}%",),
-    ).fetchall():
-        candidates[row[0]] = row[1]
-    incoming_primary = phonetic_key(person_name)[0]
-    if incoming_primary:
-        # Bounded phonetic scan — no stored phonetic_key column yet (future optimization).
-        for row in conn.execute("SELECT id, preferred_name FROM persons LIMIT 5000").fetchall():
-            if row[0] in candidates:
-                continue
-            if phonetic_key(row[1])[0] == incoming_primary:
-                candidates[row[0]] = row[1]
-
-    new_contact_ids = [
-        v for (i, v) in normalized_pairs if i.identifier_type.value == "apple_contact_id"
-    ]
-
-    best_id: str | None = None
-    best_score = 0.0
-    review_id: str | None = None
-    review_score = 0.0
-
-    for existing_id, existing_name in candidates.items():
-        if exclude_id is not None and existing_id == exclude_id:
-            continue
-        score, breakdown = score_name_only_merge(person_name, existing_name)
-        existing_contact_ids = storage.get_apple_contact_ids(conn, existing_id)
-        if storage.check_veto(conn, new_contact_ids, existing_contact_ids):
-            continue
-
-        if score >= 0.92 and expected <= 500 and allow_auto_merge:
-            # Token-strong + rare → eligible to auto-merge (unchanged behavior).
-            if score > best_score:
-                best_score, best_id = score, existing_id
-        elif score >= REVIEW_THRESHOLD:
-            # Phonetic / near match below the auto-merge gate → queue for review, never merge.
-            if score > review_score:
-                review_score, review_id = score, existing_id
-        elif score >= SOFT_LOG_THRESHOLD:
-            conn.execute(
-                """INSERT OR IGNORE INTO soft_match_log
-                   (id, a_canonical_id, b_canonical_id, score, reasons, logged_at,
-                    created_at, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    str(uuid4()),
-                    existing_id,
-                    "incoming",
-                    score,
-                    json.dumps(
-                        {
-                            "name_similarity": breakdown.get("name_similarity", 0),
-                            "phonetic_match": breakdown.get("phonetic_match", 0),
-                            "expected_count": expected,
-                        }
-                    ),
-                    now,
-                    now,
-                    now,
-                ),
-            )
-
-    if best_id is not None:
-        return (best_id, None)
-    return (None, review_id)
+    return new_person_id
 
 
 def _names_card_ambiguous(name_a: str, name_b: str) -> bool:
-    """True when two CARD-ASSERTED person names are too dissimilar to be one person.
+    """True when two CARD-ASSERTED person names are positive evidence of two people.
 
-    An opaque/derived name (raw handle, email-shaped, empty) never blocks — the identity-healing
-    path (a Contacts card absorbing a raw calendar/chat identity) must keep working. Only two
-    REAL card names that score below the review threshold make a shared hard key ambiguous
-    (the household-address / reassigned-address shape, ID-011/ID-016).
+    The shared hard identifier is what authorises the merge; names can only VETO it. Only a
+    comparable contradiction blocks: conflicting given names under one surname (the household
+    address), incompatible full names (the reassigned address), or a kinship / generational
+    title on one side. An opaque, derived, partial or missing name is not a contradiction —
+    the identity-healing path (a Contacts card absorbing a raw calendar/chat identity) must
+    keep working. Similar-sounding names clear nothing: there is no phonetic lift here.
     """
-    for name in (name_a, name_b):
-        if not name or "@" in name or is_opaque_identity_name(name):
-            return False
-    score, _ = score_name_only_merge(name_a, name_b)
-    return score < REVIEW_THRESHOLD
+    return matching.names_contradict(name_a, name_b)
 
 
 def _hard_link_block_reason(
@@ -1038,20 +1075,23 @@ def _resolve_blocked_hard(
         # disputed value must never fold the address entity into either claimant.
         storage.veto_pair(conn, quarantine_stub, target, "disputed shared identifier", now)
 
-    def _queue(
-        id_a: str, id_b: str, name_a: str, name_b: str, reason: str, shared: list[str]
-    ) -> None:
-        score, _ = score_name_only_merge(name_a, name_b)
-        reasons = {
-            "source": "ambiguous_hard_link",
-            "match_type": reason,
-            "shared_identifier_types": shared,
-            "score": round(score, 6),
-            "a_identifier_context": _identifier_review_context(conn, id_a)[:8],
-            "b_identifier_context": _identifier_review_context(conn, id_b)[:8],
-            "review_action": "confirm_or_reject_merge",
-        }
-        merge_ops.queue_merge_candidate(conn, id_a, id_b, score, reasons, now)
+    context = match_context(conn)
+
+    def _queue(id_a: str, id_b: str, reason: str, shared: list[str]) -> None:
+        queue_scored_pair(
+            conn,
+            context,
+            id_a,
+            id_b,
+            now,
+            producer="ambiguous_hard_link",
+            force=True,
+            extra={
+                "source": "ambiguous_hard_link",
+                "match_type": reason,
+                "shared_identifier_types": shared,
+            },
+        )
 
     for id_a, id_b, reason in blocked_pairs:
         if reason == "veto":
@@ -1059,15 +1099,13 @@ def _resolve_blocked_hard(
         _queue(
             id_a,
             id_b,
-            infos[id_a]["name"],
-            infos[id_b]["name"],
             reason,
             sorted(set(infos[id_a]["shared_types"]) | set(infos[id_b]["shared_types"])),
         )
     for cid, reason in signal_blocked.items():
         if reason == "veto" or cid == target:
             continue
-        _queue(cid, target, infos[cid]["name"], person_name, reason, infos[cid]["shared_types"])
+        _queue(cid, target, reason, infos[cid]["shared_types"])
 
     logger.info(
         "hard_link_blocked",
@@ -1088,18 +1126,21 @@ def process_signal(
     now: str,
     fts_available: bool = False,
     relationship_context_reader: Any | None = None,
+    frequency_cache: FrequencyCache | None = None,
 ) -> str:
     """Main per-signal dispatch. Returns canonical_id string.
 
     Must be called inside a transaction, and NEVER makes a model or network call
-    (first-run-critical-path D3): ambiguous soft matches are PARKED as pending merge
-    candidates for the ledgered adjudication drain — the resolve path holds no model handle.
+    (first-run-critical-path D3): soft matches are PARKED as pending merge candidates — the
+    resolve path holds no model handle. ``auto_merge_threshold`` is accepted for call
+    compatibility and ignored: no score, however high, attaches or merges.
 
     Routing:
     1. Normalize all identifiers.
-    2. Hard-key path: any match → add identifiers / merge.
-    3. Soft-key-only path: score candidates → merge / queue / create (deterministic only).
-    4. No matches: name-only attempt → create.
+    2. Hard-key path: any match → add identifiers / merge (the ONLY automatic attach/merge).
+    3. Soft-key-only path: a new person plus scored review candidates — never an attach.
+    4. No matches: a new person. Name evidence is scored by the post-projection candidate
+       producer and can only ever reach the review queue.
     5. After resolving canonical, extract and record name variant.
     """
     normalized_pairs: list[tuple[RawIdentifier, str]] = [
@@ -1223,47 +1264,10 @@ def process_signal(
     unique_soft = list(dict.fromkeys(soft_matched))
 
     if not unique_soft:
-        # ── Name-only path ─────────────────────────────
-        allow_name_auto_merge = not hard_pairs
-        name_match_id, review_id = attempt_name_only_merge(
-            conn,
-            signal,
-            normalized_pairs,
-            person_name,
-            now,
-            allow_auto_merge=allow_name_auto_merge,
-        )
-        if name_match_id is not None:
-            new_contact_ids = [
-                v for (i, v) in normalized_pairs if i.identifier_type.value == "apple_contact_id"
-            ]
-            existing_contact_ids = storage.get_apple_contact_ids(conn, name_match_id)
-            snapshot = new_contact_ids + existing_contact_ids
-            existing_person = storage.get_person(conn, name_match_id)
-            existing_name = existing_person["preferred_name"] if existing_person else ""
-            _, breakdown = score_name_only_merge(person_name, existing_name)
-            merge_ops.add_identifiers_from_signal(
-                conn,
-                name_match_id,
-                signal,
-                normalized_pairs,
-                now,
-                fts_available,
-            )
-            storage.insert_merge_log_row(
-                conn,
-                "incoming",
-                name_match_id,
-                f"name-only match via {signal.source}",
-                now,
-                "name_only",
-                breakdown["final_score"],
-                snapshot,
-            )
-            _record_name_variant(conn, name_match_id, signal, now, fts_available=fts_available)
-            return name_match_id
-
         # ── Create new person ──────────────────────────
+        # No identifier matched. A name, however rare, never attaches a signal to an existing
+        # person: the post-projection candidate producer scores the new person against the
+        # store and queues what is worth the owner's review.
         canonical_id_str = _create_person(
             conn,
             signal,
@@ -1272,33 +1276,6 @@ def process_signal(
             now,
             fts_available,
         )
-        # A phonetic / near name candidate below the auto-merge gate is queued for review
-        # (E11a/E11d: phonetic never auto-merges; the pair is never silently dropped). This is
-        # the AMBIGUOUS BAND — when a relationship-context reader is injected, escalate to the
-        # bounded per-person deep-dive (gap A); without a reader it stays a queued candidate.
-        if review_id is not None and review_id != canonical_id_str:
-            existing_person = storage.get_person(conn, review_id)
-            existing_name = existing_person["preferred_name"] if existing_person else ""
-            review_score, review_breakdown = score_name_only_merge(person_name, existing_name)
-            review_reasons = _name_collision_reasons(
-                conn,
-                canonical_id_str,
-                review_id,
-                person_name,
-                existing_name,
-                review_score,
-                review_breakdown,
-            )
-            merge_ops.queue_merge_candidate(
-                conn,
-                canonical_id_str,
-                review_id,
-                review_score,
-                review_reasons,
-                now,
-            )
-            # The queued candidate is adjudicated by the ledgered drain (run_deep_dive there)
-            # — never inline: no model/network call may run inside this transaction.
         _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
         return canonical_id_str
 
@@ -1309,9 +1286,9 @@ def process_signal(
         signal,
         normalized_pairs,
         person_name,
-        auto_merge_threshold,
         now,
         fts_available,
+        frequency_cache,
     )
     _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
     return canonical_id_str
@@ -1574,28 +1551,97 @@ def _first_name_corrob(candidate: str, existing: str) -> bool:
 def queue_activation_name_review(
     conn: sqlite3.Connection,
     canonical_id: str,
-    person_name: str,
+    _person_name: str,
     now: str,
 ) -> bool:
     """Post-activation near-duplicate review (first-run-critical-path D2).
 
-    A card activated onto an existing canonical never soft-scores at assert time (its own hard
-    key resolves first), so the phonetic review pair the bulk path used to produce
-    (Cathy/Kathy) would be silently lost. This runs the SAME name-only matcher at the
-    activation beat — candidates only, never a merge, vetoes honored — and queues the pair
-    for the review/adjudication machinery.
+    A card activated onto an existing canonical resolves on its own hard key, so nothing else
+    would compare its name with the rest of the store. This runs the one candidate producer
+    for that person alone — candidates only, never a merge, vetoes honored.
     """
-    _merge_id, review_id = attempt_name_only_merge(
-        conn, None, [], person_name, now, allow_auto_merge=False, exclude_id=canonical_id
-    )
-    if review_id is None or review_id == canonical_id:
-        return False
-    if storage.is_pair_vetoed(conn, canonical_id, review_id):
-        return False
-    existing = storage.get_person(conn, review_id)
-    existing_name = str(existing["preferred_name"]) if existing else ""
-    score, breakdown = score_name_only_merge(person_name, existing_name)
-    reasons = _name_collision_reasons(
-        conn, canonical_id, review_id, person_name, existing_name, score, breakdown
-    )
-    return bool(merge_ops.queue_merge_candidate(conn, canonical_id, review_id, score, reasons, now))
+    summary = generate_name_collision_merge_candidates(conn, now, only_id=canonical_id)
+    return summary["inserted"] > 0
+
+
+def rescore_pending_candidates(
+    conn: sqlite3.Connection, now: str, *, apply: bool = False
+) -> dict[str, Any]:
+    """Re-score pending candidates the current model did not produce; retire the weak ones.
+
+    A legacy candidate (no ``model_version`` in its reasons, or an older one) is scored by the
+    current model. One that would not be queued today is retired as ``superseded`` — its row,
+    reasons and score stay, with an ``fs_rescore`` evidence entry saying why. One that still
+    earns review keeps its place: its score becomes the posterior and its reasons the new
+    explanation, with the old score and reasons preserved inside. Policy candidates (an
+    ambiguous hard link, a blocked owner stamp) are left alone. Dry-run unless ``apply``.
+    """
+    if apply:
+        storage.supersede_dead_candidates(conn)
+    context = match_context(conn)
+    retired_by_level: dict[str, int] = {}
+    summary: dict[str, Any] = {
+        "applied": apply,
+        "pending": 0,
+        "skipped_current": 0,
+        "skipped_policy": 0,
+        "legacy": 0,
+        "kept": 0,
+        "retired": 0,
+        "retired_by_name_level": retired_by_level,
+        "model_version": matching.MODEL_VERSION,
+        "review_threshold": matching.REVIEW_THRESHOLD,
+    }
+    for candidate in storage.get_pending_candidates(conn):
+        summary["pending"] += 1
+        legacy_reasons = candidate["reasons"]
+        if legacy_reasons.get("model_version") == matching.MODEL_VERSION:
+            summary["skipped_current"] += 1
+            continue
+        if (
+            legacy_reasons.get("source") in _POLICY_CANDIDATE_SOURCES
+            or "owner_stamp_blocked" in legacy_reasons
+        ):
+            summary["skipped_policy"] += 1
+            continue
+        summary["legacy"] += 1
+        a_id, b_id = str(candidate["a_canonical_id"]), str(candidate["b_canonical_id"])
+        result, like_owner = _score_candidate(conn, context, a_id, b_id)
+        if like_owner or matching.reaches_review(result):
+            summary["kept"] += 1
+            if apply:
+                reasons = _candidate_reasons(
+                    conn,
+                    result,
+                    a_id,
+                    b_id,
+                    "rescore",
+                    like_owner,
+                    {"legacy_score": candidate["score"], "legacy_reasons": legacy_reasons},
+                )
+                conn.execute(
+                    "UPDATE merge_candidates SET score = ?, reasons = ?, updated_at = ? "
+                    "WHERE id = ?",
+                    (round(result.posterior, 6), json.dumps(reasons), now, candidate["id"]),
+                )
+            continue
+        summary["retired"] += 1
+        name_level = result.evidence[0].level
+        retired_by_level[name_level] = retired_by_level.get(name_level, 0) + 1
+        if apply:
+            storage.append_candidate_evidence(
+                conn,
+                candidate["id"],
+                {
+                    "ts": now,
+                    "kind": "fs_rescore",
+                    "model_version": matching.MODEL_VERSION,
+                    "posterior": round(result.posterior, 6),
+                    "review_threshold": matching.REVIEW_THRESHOLD,
+                    "name_level": name_level,
+                    "outcome": "superseded_below_review_threshold",
+                },
+                candidate["score"],
+            )
+            storage.update_candidate_status(conn, candidate["id"], "superseded")
+    return summary

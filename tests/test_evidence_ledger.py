@@ -225,10 +225,10 @@ def test_veto_prevents_candidate_creation() -> None:
 
     # Veto pair also marked the original candidate as vetoed
     all_cands = conn.execute(
-        "SELECT status FROM merge_candidates WHERE a_canonical_id = ?", (existing_id,)
+        "SELECT status FROM merge_candidates WHERE canonical_pair_key = ?",
+        (storage.canonical_pair_key(existing_id, new_id),),
     ).fetchall()
-    vetoed = [r[0] for r in all_cands if r[0] == "vetoed"]
-    assert len(vetoed) >= 1
+    assert [r[0] for r in all_cands] == ["vetoed"]
 
 
 # ── Task 2.15 (b) — is_pair_vetoed uses canonical ordering ───────────────

@@ -67,6 +67,29 @@ an email or phone. `--source` names the provenance of the file. Use
 names and current email and phone values and are suitable for address-book exchange.
 The SQLite database holds the full provenance, identifier history and owner facts.
 
+## Matching
+
+Two records merge automatically only when they share an exact, valid, unambiguous hard
+identifier (an email, a phone number, a provider account ID). Everything else is scored,
+never merged: `matching.py` is a Fellegi–Sunter scorer that turns independent pieces of
+evidence into one confidence between 0 and 1.
+
+- Each family (name, title, email or employer, phone, account, city) contributes one weight.
+  Agreement adds, disagreement subtracts, a missing field adds nothing.
+- A name's weight depends on how common it is in your own store: an uncommon full name
+  counts for much more than a common one.
+- A first name alone counts for nothing, unless both records sit at one small mail domain
+  (50 people or fewer).
+- The same surname with different first names, or "Uncle" or "Jr." on one side only, counts
+  against a match.
+- Evidence that repeats itself is counted once: a name read off a mailbox adds nothing on
+  top of that mailbox, and a phone and its WhatsApp account are one number.
+
+Pairs at 0.20 or higher go to the review queue (`candidates`, `review`) with the full
+explanation; a rejected pair is never proposed again. A record carrying your own name at a
+mail domain you already use is listed first as "this looks like you". Nothing in the queue
+merges until you confirm it.
+
 ## CLI
 
 | Command | Purpose |
@@ -79,6 +102,7 @@ The SQLite database holds the full provenance, identifier history and owner fact
 | `undo-merge EVENT_ID [--reason TEXT] [--yes] [--json]` | Undo one merge exactly. Shows what returns and asks first. The merged-away person comes back with the identifiers that came from them, and the pair is marked as different people so an import does not merge them again. Refuses, with the reason, if the record has changed in a way that rules out an exact undo. |
 | `dupes [--fuzzy] [--json]` | List likely duplicates: shared email or phone, identical names, and with `--fuzzy` similar names. |
 | `candidates`, `review`, `merge CANDIDATE_ID`, `veto CANDIDATE_ID` | Review and accept or reject candidate pairs. |
+| `rescore-candidates [--apply] [--json]` | Re-score pending candidates with the current match model and retire the ones it would not queue. Dry run unless `--apply`. |
 | `history REF`, `split ID CONTACT_IDS...` | Inspect merge provenance (event IDs, source, `[undoable]`/`[undone]`) and split source contact IDs. `show` lists it too. |
 | `split --identifier-rows ID ROW_IDS...` | Split specific identifier rows. The MCP `list_identifiers` tool reports their IDs. |
 | `set-owner REF --confirm`, `whoami --json` | Confirm and inspect the owner. |

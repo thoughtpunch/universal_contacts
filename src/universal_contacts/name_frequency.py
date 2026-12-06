@@ -87,3 +87,17 @@ def rarity_weight(first: str, last: str) -> float:
     expected = full_name_expected_count(first, last)
     clamped = min(expected / _MAX_EXPECTED, 1.0)
     return round(1.0 - clamped, 6)
+
+
+def given_name_frequency(first: str) -> float:
+    """Reference share of people carrying this given name (count / reference population).
+
+    A name absent from the bundled table gets the conservative fallback count. Used by
+    ``matching.FrequencyTables`` as the smoothing prior for a store's own given-name counts.
+    """
+    return _FIRSTNAMES.get(first.strip().lower(), _FALLBACK_COUNT) / _US_POPULATION
+
+
+def surname_frequency(last: str) -> float:
+    """Reference share of people carrying this surname (count / reference population)."""
+    return _SURNAMES.get(last.strip().lower(), _FALLBACK_COUNT) / _US_POPULATION

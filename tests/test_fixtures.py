@@ -58,9 +58,10 @@ def _make_engine() -> PeopleEngine:
 
 
 @pytest.mark.fixture
-def test_personal_website_match_merges_into_one_person() -> None:
-    """Two 'Gabe Rivera' contacts with different emails but the same personal URL
-    should be merged into one canonical person (soft-key + matching names ≥ 0.85).
+def test_personal_website_match_queues_review_candidate() -> None:
+    """Two 'Gabe Rivera' contacts with different emails but the same personal URL stay two
+    people with one review candidate. Contract change (probabilistic-matching): this used to
+    auto-merge on soft-key + matching names.
     """
     signals = _load_signals(PERSONAL_WEBSITE_MATCH)
     assert len(signals) == 2
@@ -69,10 +70,9 @@ def test_personal_website_match_merges_into_one_person() -> None:
     ids = engine.assert_identities(signals)
 
     assert len(ids) == 2
-    assert ids[0] == ids[1], (
-        "Two 'Gabe Rivera' contacts sharing a personal URL should merge into one person"
-    )
-    assert engine.health()["person_count"] == 1
+    assert ids[0] != ids[1], "A shared personal URL and a matching name must not auto-merge"
+    assert engine.health()["person_count"] == 2
+    assert len(engine.get_pending_candidates()) == 1
 
 
 @pytest.mark.fixture
@@ -90,10 +90,8 @@ def test_company_homepage_does_not_merge_colleagues() -> None:
     )
     assert engine.health()["person_count"] == 2
 
-    # Near-miss should be logged
-    conn = engine._conn_or_raise()
-    log_rows = conn.execute("SELECT score FROM soft_match_log").fetchall()
-    assert len(log_rows) >= 1, "Expected a near-miss entry in soft_match_log"
+    # Incompatible names plus a shared homepage are not worth the owner's review.
+    assert engine.get_pending_candidates() == []
 
 
 @pytest.mark.fixture
@@ -148,9 +146,9 @@ def test_soft_merge_fixture_determinism() -> None:
 
 
 @pytest.mark.fixture
-def test_nickname_merge_merges_into_one_person() -> None:
-    """'Gabe Rivera' + 'Gabriel L. Rivera' sharing a personal URL must merge
-    after nickname expansion and middle-initial stripping.
+def test_nickname_match_queues_review_candidate() -> None:
+    """'Gabe Rivera' + 'Gabriel L. Rivera' sharing a personal URL are queued at the nickname
+    level (middle initial ignored). Contract change (probabilistic-matching): used to merge.
     """
     signals = _load_signals(NICKNAME_MERGE)
     assert len(signals) == 2
@@ -159,16 +157,16 @@ def test_nickname_merge_merges_into_one_person() -> None:
     ids = engine.assert_identities(signals)
 
     assert len(ids) == 2
-    assert ids[0] == ids[1], (
-        "Gabe Rivera and Gabriel L. Rivera sharing a personal URL should merge into one person"
-    )
-    assert engine.health()["person_count"] == 1
+    assert ids[0] != ids[1]
+    assert engine.health()["person_count"] == 2
+    [candidate] = engine.get_pending_candidates()
+    assert candidate["reasons"]["match_type"] == "nickname_exact_surname"
 
 
 @pytest.mark.fixture
-def test_diacritic_merge_merges_into_one_person() -> None:
-    """'José García' and 'Jose Garcia' sharing a personal URL must merge
-    after diacritic stripping.
+def test_diacritic_match_queues_review_candidate() -> None:
+    """'José García' and 'Jose Garcia' sharing a personal URL compare as the same full name
+    after diacritic stripping. Contract change (probabilistic-matching): used to merge.
     """
     signals = _load_signals(DIACRITIC_MERGE)
     assert len(signals) == 2
@@ -177,10 +175,10 @@ def test_diacritic_merge_merges_into_one_person() -> None:
     ids = engine.assert_identities(signals)
 
     assert len(ids) == 2
-    assert ids[0] == ids[1], (
-        "José García and Jose Garcia sharing a personal URL should merge into one person"
-    )
-    assert engine.health()["person_count"] == 1
+    assert ids[0] != ids[1]
+    assert engine.health()["person_count"] == 2
+    [candidate] = engine.get_pending_candidates()
+    assert candidate["reasons"]["match_type"] == "exact_full_name"
 
 
 @pytest.mark.fixture

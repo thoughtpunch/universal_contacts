@@ -432,6 +432,7 @@ class PeopleEngine(BaseEngine):
         # PROJECTION_COMMIT_BATCH signals, not one per signal — 2,566 cold cards were paying
         # thousands of encrypted-commit barriers. Resolution stays per-signal and deterministic;
         # only the commit grain changes.
+        frequency_cache = resolution.FrequencyCache()
         for chunk_start in range(0, len(miss_indices), PROJECTION_COMMIT_BATCH):
             chunk = miss_indices[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             extracted = [(idx, self._trigger_name_extraction(signals[idx])) for idx in chunk]
@@ -445,6 +446,7 @@ class PeopleEngine(BaseEngine):
                         emitted_at,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
+                        frequency_cache=frequency_cache,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -644,6 +646,7 @@ class PeopleEngine(BaseEngine):
         projected = 0
         # Chunked commits (first-run-critical-path D7): one transaction per
         # PROJECTION_COMMIT_BATCH replayed findings — same grain as the live assert path.
+        frequency_cache = resolution.FrequencyCache()
         for chunk_start in range(0, len(rows), PROJECTION_COMMIT_BATCH):
             chunk = rows[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             with conn:
@@ -656,6 +659,7 @@ class PeopleEngine(BaseEngine):
                         now,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
+                        frequency_cache=frequency_cache,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -687,6 +691,25 @@ class PeopleEngine(BaseEngine):
         with conn:
             summary = self._generate_merge_candidates_or_raise(conn, now)
         logger.info("identity_merge_candidate_generation_complete", extra=summary)
+        return summary
+
+    def rescore_merge_candidates(self, *, apply: bool = False) -> dict[str, Any]:
+        """Re-score pending candidates with the current match model; dry-run unless ``apply``.
+
+        Candidates queued by an older scorer that the current one would not queue (relatives,
+        first-name-only pairs) are retired as ``superseded`` with their history intact. See
+        ``resolution.rescore_pending_candidates``.
+        """
+        conn = self._conn_or_raise()
+        with conn:
+            summary = resolution.rescore_pending_candidates(conn, self._get_now(), apply=apply)
+        logger.info(
+            "merge_candidates_rescored",
+            extra={
+                key: summary[key]
+                for key in ("applied", "pending", "legacy", "kept", "retired", "skipped_policy")
+            },
+        )
         return summary
 
     def _generate_merge_candidates_or_raise(

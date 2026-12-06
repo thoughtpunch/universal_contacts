@@ -124,59 +124,81 @@ def test_resolve_path_has_no_model_parameter() -> None:
     assert "llm" not in inspect.signature(resolve_soft_matches).parameters
 
 
-@pytest.mark.unit
-def test_band_score_parks_candidate_and_never_merges_inline(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A score in the old FM band (0.75) now ALWAYS parks a pending candidate — no model call."""
-    import universal_contacts.resolution as res_mod
+def _pending_between(conn: sqlite3.Connection, id_a: str, id_b: str) -> int:
+    from universal_contacts import storage
 
-    monkeypatch.setattr(res_mod, "score_soft_merge", lambda **_kw: (0.75, {}))
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM merge_candidates WHERE status = 'pending' "
+            "AND canonical_pair_key = ?",
+            (storage.canonical_pair_key(id_a, id_b),),
+        ).fetchone()[0]
+    )
+
+
+@pytest.mark.unit
+def test_soft_match_parks_candidate_and_never_merges_inline() -> None:
+    """A nickname-level name on a shared soft key parks a pending candidate — no model call."""
     conn = _make_db()
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera")
 
     result_id = process_signal(
-        conn, _soft_signal("Gabe R.", "grivera"), auto_merge_threshold=0.85, now=_NOW_STR
+        conn, _soft_signal("Gabriel Rivera", "grivera"), auto_merge_threshold=0.85, now=_NOW_STR
     )
 
     assert result_id != existing_id  # not merged inline
-    pending = conn.execute(
-        "SELECT COUNT(*) FROM merge_candidates WHERE status = 'pending' AND "
-        "((a_canonical_id = ? AND b_canonical_id = ?) "
-        "OR (a_canonical_id = ? AND b_canonical_id = ?))",
-        (existing_id, result_id, result_id, existing_id),
-    ).fetchone()[0]
-    assert pending == 1  # parked for the drain
+    assert _pending_between(conn, existing_id, result_id) == 1  # parked for the owner
 
 
 @pytest.mark.unit
-def test_high_score_still_auto_merges_deterministically(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import universal_contacts.resolution as res_mod
+def test_identical_name_on_soft_key_no_longer_auto_merges() -> None:
+    """Contract change (probabilistic-matching): a high soft score used to attach the signal
+    to the existing person. A record that brings a NEW identifier is now a separate person
+    with a review candidate, however well the names agree."""
+    conn = _make_db()
+    existing_id = _seed_person(conn, "Gabe Rivera", "grivera9")
+    signal = _soft_signal("Gabe Rivera", "grivera9")
+    signal = signal.model_copy(
+        update={
+            "identifiers": [
+                *signal.identifiers,
+                RawIdentifier(
+                    identifier_type=IdentifierType.url,
+                    value="https://gabe.example",
+                    source="test",
+                    observed_at=_NOW,
+                ),
+            ]
+        }
+    )
 
-    monkeypatch.setattr(res_mod, "score_soft_merge", lambda **_kw: (0.95, {}))
+    result_id = process_signal(conn, signal, auto_merge_threshold=0.85, now=_NOW_STR)
+
+    assert result_id != existing_id
+    assert _pending_between(conn, existing_id, result_id) == 1
+
+
+@pytest.mark.unit
+def test_same_record_seen_again_resolves_to_its_holder() -> None:
+    """Re-observing a record the person already holds (same key, same name) is not a merge."""
     conn = _make_db()
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera9")
 
     result_id = process_signal(
         conn, _soft_signal("Gabe Rivera", "grivera9"), auto_merge_threshold=0.85, now=_NOW_STR
     )
-    assert result_id == existing_id  # deterministic auto-merge unchanged
+
+    assert result_id == existing_id
+    assert conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0] == 1
 
 
 @pytest.mark.unit
-def test_low_score_creates_new_person_without_candidate(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import universal_contacts.resolution as res_mod
-
-    monkeypatch.setattr(res_mod, "score_soft_merge", lambda **_kw: (0.30, {}))
+def test_incompatible_name_creates_new_person_without_candidate() -> None:
     conn = _make_db()
     existing_id = _seed_person(conn, "Alice Smith", "asmith")
 
     result_id = process_signal(
-        conn, _soft_signal("Zed Q.", "asmith"), auto_merge_threshold=0.85, now=_NOW_STR
+        conn, _soft_signal("Zed Quorn", "asmith"), auto_merge_threshold=0.85, now=_NOW_STR
     )
     assert result_id != existing_id
     pending = conn.execute(
@@ -186,18 +208,14 @@ def test_low_score_creates_new_person_without_candidate(
 
 
 @pytest.mark.unit
-def test_drain_adjudicates_parked_candidate_with_model(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """run_deep_dive (drain-side) may consult the model — merge still needs corroboration."""
-    import universal_contacts.resolution as res_mod
+def test_drain_adjudicates_parked_candidate_with_model() -> None:
+    """run_deep_dive (drain-side) may consult the model — merge still needs a hard link."""
     from universal_contacts.resolution import run_deep_dive
 
-    monkeypatch.setattr(res_mod, "score_soft_merge", lambda **_kw: (0.75, {}))
     conn = _make_db()
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera5")
     result_id = process_signal(
-        conn, _soft_signal("Gabe R.", "grivera5"), auto_merge_threshold=0.85, now=_NOW_STR
+        conn, _soft_signal("Gabriel Rivera", "grivera5"), auto_merge_threshold=0.85, now=_NOW_STR
     )
     cand_row = conn.execute("SELECT id FROM merge_candidates WHERE status = 'pending'").fetchone()
     assert cand_row is not None

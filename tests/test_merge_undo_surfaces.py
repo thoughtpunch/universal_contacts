@@ -174,7 +174,7 @@ def test_mcp_provenance_preview_and_undo_with_typed_conflicts():
             c = (await call("add_contact", name="Ysolde Marrow", emails=["ysolde@example.com"]))[
                 "canonical_id"
             ]
-            await call("add_contact", name="Ysa Marrow", emails=["ysa@example.com"])
+            await call("add_contact", name="Ysolde Marow", emails=["ysa@example.com"])
             (candidate,) = (await call("list_candidates"))["result"]
             token = (await call("explain_match", candidate_id=candidate["id"]))["merge_preview"][
                 "confirmation_token"
@@ -274,7 +274,7 @@ def test_cli_candidate_acceptance_names_the_cli_as_source(tmp_path):
     db = str(tmp_path / "people.db")
     engine = make_engine(db)
     first = add(engine, "Ysolde Marrow", ["ysolde@example.com"])
-    add(engine, "Ysa Marrow", ["ysa@example.com"])
+    add(engine, "Ysolde Marow", ["ysa@example.com"])
     third = add(engine, "Quenby Hollis", ["quenby@example.com"])
     add(engine, "Quenby Holliss", ["holliss@example.com"])
     by_person = {

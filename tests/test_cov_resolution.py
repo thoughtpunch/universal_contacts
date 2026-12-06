@@ -220,27 +220,30 @@ def test_names_card_ambiguous_never_blocks_on_derived_names() -> None:
 # ── name-only path ────────────────────────────────────────────────────────────
 
 
-def test_rare_name_only_signal_auto_merges_into_existing_person() -> None:
+def test_rare_name_only_signal_creates_a_person_and_never_attaches() -> None:
+    # Contract change (probabilistic-matching): a rare name used to attach the signal and
+    # write a ``name_only`` merge event. Now it is a separate person; the bulk pass queues it.
     engine = _engine()
     existing = _process(engine, _sig([(E, "zq@quill.example")], RARE))
-    merged = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
-    assert merged == existing
-    assert _live_ids(engine) == {existing}
+    created = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
+    assert created != existing
+    assert _live_ids(engine) == {existing, created}
     conn = engine._conn_or_raise()
-    log = conn.execute("SELECT merge_type, merged_into_canonical_id FROM merge_log").fetchall()
-    assert [(str(r[0]), str(r[1])) for r in log] == [("name_only", existing)]
-    held = {r["value"] for r in engine.list_identifier_rows(existing)}
-    assert "https://quill.example/zq" in held
+    assert conn.execute("SELECT COUNT(*) FROM merge_log").fetchone()[0] == 0
+    assert _collide(engine)["inserted"] == 1
+    [cand] = _candidates(engine)
+    assert {cand["a"], cand["b"]} == {existing, created}
 
 
-def test_name_only_low_similarity_is_logged_not_merged() -> None:
+def test_name_only_low_similarity_is_neither_logged_nor_queued() -> None:
     engine = _engine()
     existing = _process(
         engine, _sig([(E, "bi@quill.example")], "Bartholomew-Ignatius Quillfeather")
     )
     created = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
     assert created != existing
-    assert (existing, "incoming") in _soft_log(engine)
+    assert _soft_log(engine) == []
+    assert _collide(engine)["inserted"] == 0
     assert _candidates(engine) == []
 
 
@@ -291,7 +294,7 @@ def test_single_soft_match_with_card_veto_creates_new_person() -> None:
     assert _candidates(engine) == []
 
 
-def test_repeat_ambiguous_soft_match_rescores_the_pending_candidate() -> None:
+def test_repeat_soft_match_with_new_evidence_is_another_person_not_an_attach() -> None:
     engine = _engine()
     existing = _process(engine, _sig([(URL, "https://quill.example/x")], RARE))
     newcomer = _process(
@@ -299,16 +302,17 @@ def test_repeat_ambiguous_soft_match_rescores_the_pending_candidate() -> None:
     )
     assert newcomer != existing
     [cand] = _candidates(engine)
-    assert (cand["a"], cand["b"], cand["status"]) == (existing, newcomer, "pending")
+    assert ({cand["a"], cand["b"]}, cand["status"]) == ({existing, newcomer}, "pending")
+    assert cand["reasons"]["producer"] == "soft_key"
 
-    # The same ambiguity re-observed: the open question gets evidence, no new person/candidate.
+    # Contract change (probabilistic-matching): the same ambiguity re-observed with a NEW
+    # identifier used to resolve to the incumbent. It brings new evidence, so it is its own
+    # record with its own question; nothing is attached.
     again = _process(
         engine, _sig([(URL, "https://quill.example/x"), (DEPT, "Quorbex Labs")], RARE_NEAR)
     )
-    assert again == existing
-    assert _live_ids(engine) == {existing, newcomer}
-    [cand] = _candidates(engine)
-    assert [e["kind"] for e in cand["evidence"]] == ["soft_rescore"]
+    assert again not in {existing, newcomer}
+    assert _live_ids(engine) == {existing, newcomer, again}
 
     # A hard-key observation of the incumbent that also carries the newcomer's value confirms.
     engine_conn = engine._conn_or_raise()
@@ -316,9 +320,14 @@ def test_repeat_ambiguous_soft_match_rescores_the_pending_candidate() -> None:
         storage.insert_identifier(
             engine_conn, existing, "email", "zq@quill.example", "zq@quill.example", "t", NOW_S
         )
-    confirmed = _process(engine, _sig([(E, "zq@quill.example"), (DEPT, "Quorbex Labs")], RARE))
+        engine_conn.execute(
+            "UPDATE merge_candidates SET a_canonical_id = ?, b_canonical_id = ? "
+            "WHERE canonical_pair_key = ?",
+            (existing, newcomer, storage.canonical_pair_key(existing, newcomer)),
+        )
+    confirmed = _process(engine, _sig([(E, "zq@quill.example"), (ORG, "Quorbex Labs")], RARE))
     assert confirmed == existing
-    [cand] = _candidates(engine)
+    cand = next(c for c in _candidates(engine) if {c["a"], c["b"]} == {existing, newcomer})
     assert cand["status"] == "merged"
     assert cand["evidence"][-1]["kind"] == "hard_key_confirm"
 
@@ -333,32 +342,38 @@ def _two_soft_holders(engine: PeopleEngine, name_a: str, name_b: str) -> tuple[s
 BOTH_URLS = [(URL, "https://quill.example/a"), (URL, "https://quill.example/b")]
 
 
-def test_multiple_soft_matches_with_identical_names_merge() -> None:
+def test_multiple_soft_matches_with_identical_names_never_merge() -> None:
+    # Contract change (probabilistic-matching): the holders used to be merged together.
     engine = _engine()
     a, b = _two_soft_holders(engine, RARE, "Zephyrine Quillfeather")
-    winner = _process(engine, _sig(BOTH_URLS, RARE))
-    assert winner in {a, b}
-    assert len(_live_ids(engine) & {a, b}) == 1
+    created = _process(engine, _sig(BOTH_URLS, RARE))
+    assert created not in {a, b}
+    assert {a, b, created} == _live_ids(engine)
+    pairs = {frozenset((c["a"], c["b"])) for c in _candidates(engine)}
+    assert pairs == {frozenset((created, a)), frozenset((created, b))}
 
 
-def test_multiple_soft_matches_in_review_band_queue_and_attach_to_first() -> None:
+def test_multiple_soft_matches_with_a_near_name_queue_each_holder() -> None:
+    # Contract change (probabilistic-matching): the signal used to attach to the first holder.
     engine = _engine()
     a, b = _two_soft_holders(engine, RARE, RARE_NEAR)
-    target = _process(engine, _sig(BOTH_URLS, RARE))
-    assert target == a
-    assert {a, b} <= _live_ids(engine)
-    [cand] = _candidates(engine)
-    assert {cand["a"], cand["b"]} == {a, b}
-    assert (a, b) in _soft_log(engine)
+    created = _process(engine, _sig(BOTH_URLS, RARE))
+    assert created not in {a, b}
+    levels = {
+        next(p for p in (c["a"], c["b"]) if p != created): c["reasons"]["match_type"]
+        for c in _candidates(engine)
+    }
+    assert levels == {a: "exact_full_name", b: "typo_one_component"}
+    assert _soft_log(engine) == []
 
 
-def test_multiple_soft_matches_with_unrelated_names_attach_without_question() -> None:
+def test_multiple_soft_matches_with_unrelated_names_queue_only_the_match() -> None:
     engine = _engine()
     a, b = _two_soft_holders(engine, RARE, "Orlantha Brevik")
-    target = _process(engine, _sig(BOTH_URLS, RARE))
-    assert target == a
-    assert {a, b} <= _live_ids(engine)
-    assert _candidates(engine) == []
+    created = _process(engine, _sig(BOTH_URLS, RARE))
+    assert created not in {a, b}
+    [cand] = _candidates(engine)
+    assert {cand["a"], cand["b"]} == {created, a}
 
 
 def test_multiple_soft_matches_all_vetoed_create_new_person() -> None:
@@ -371,26 +386,29 @@ def test_multiple_soft_matches_all_vetoed_create_new_person() -> None:
     assert {a, b} <= _live_ids(engine)
 
 
-def test_multiple_soft_matches_one_vetoed_attach_to_the_other() -> None:
+def test_multiple_soft_matches_one_vetoed_queue_only_the_other() -> None:
     engine = _engine()
     a, b = _two_soft_holders(engine, RARE, RARE)
     _veto_cards(engine, "cn-a", "cn-new")
-    target = _process(engine, _sig([*BOTH_URLS, (CN, "cn-new")], RARE))
-    assert target == b
-    assert {a, b} <= _live_ids(engine)
+    created = _process(engine, _sig([*BOTH_URLS, (CN, "cn-new")], RARE))
+    assert created not in {a, b}
+    [cand] = _candidates(engine)
+    assert {cand["a"], cand["b"]} == {created, b}
 
 
-def test_soft_scoring_tolerates_a_vanished_second_candidate() -> None:
+def test_soft_scoring_tolerates_a_vanished_candidate() -> None:
     engine = _engine()
     a = _process(engine, _sig([(URL, "https://quill.example/a")], RARE))
-    signal = _sig([(URL, "https://quill.example/a")], RARE)
+    signal = _sig([(URL, "https://quill.example/a"), (ORG, "Quorbex Labs")], RARE)
     pairs = [(i, resolution.normalize_identifier(i)) for i in signal.identifiers]
     conn = engine._conn_or_raise()
     with conn:
-        target = resolution.resolve_soft_matches(
-            conn, [a, "00000000-0000-4000-8000-00000000dead"], signal, pairs, RARE, 0.85, NOW_S
+        created = resolution.resolve_soft_matches(
+            conn, ["00000000-0000-4000-8000-00000000dead", a], signal, pairs, RARE, NOW_S
         )
-    assert target == a
+    assert created != a
+    [cand] = _candidates(engine)
+    assert {cand["a"], cand["b"]} == {created, a}
 
 
 # ── hard-key path: time-sliced ownership ─────────────────────────────────────
@@ -562,13 +580,11 @@ def test_name_collision_skips_pair_linked_by_a_case_variant_identifier() -> None
 
 def test_name_collision_skips_pair_scoring_below_review() -> None:
     engine = _engine()
-    # Same normalized full name, but case + middle initial defeat both token and phonetic match.
-    _bare_person(engine, "00000000-0000-4000-8000-0000000000b1", "William Quillfeatherstonehaugh")
-    _bare_person(
-        engine, "00000000-0000-4000-8000-0000000000b2", "William Q. QUILLFEATHERSTONEHAUGH"
-    )
+    # One very common full name on two records is not worth a question on its own.
+    _bare_person(engine, "00000000-0000-4000-8000-0000000000b1", "John Smith")
+    _bare_person(engine, "00000000-0000-4000-8000-0000000000b2", "John Q. SMITH")
     summary = _collide(engine)
-    assert summary["groups_evaluated"] == 1
+    assert summary["pairs_evaluated"] == 1
     assert summary["skipped_below_review"] == 1
     assert _candidates(engine) == []
 
@@ -585,13 +601,13 @@ def test_name_collision_counts_an_already_queued_pair_as_existing() -> None:
     assert {cand["a"], cand["b"]} == {a, b}
 
 
-def test_name_only_signal_with_two_equal_candidates_attaches_without_merging_them() -> None:
+def test_name_only_signal_with_two_equal_candidates_attaches_to_neither() -> None:
     engine = _engine()
     a = _bare_person(engine, "00000000-0000-4000-8000-0000000000d1", RARE, ("email", "a@q.example"))
     b = _bare_person(engine, "00000000-0000-4000-8000-0000000000d2", RARE, ("email", "b@q.example"))
-    target = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
-    assert target in {a, b}
-    assert _live_ids(engine) == {a, b}
+    created = _process(engine, _sig([(URL, "https://quill.example/zq")], RARE))
+    assert created not in {a, b}
+    assert _live_ids(engine) == {a, b, created}
 
 
 def test_name_only_candidate_far_below_review_is_not_logged() -> None:

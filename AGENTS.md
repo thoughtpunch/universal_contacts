@@ -29,7 +29,8 @@ src/universal_contacts/
   engine.py            PeopleEngine — the public API (IdentitySink + PersonResolver)
   storage.py           schema + all SQL; functions take a sqlite3.Connection
   resolution.py        per-signal resolution, candidate generation, LLM disambiguation
-  scoring.py merge.py  scores; the one merge primitive (snapshot + soft delete), split
+  matching.py          probabilistic pair scorer; every review candidate goes through it
+  scoring.py merge.py  legacy scores (unused by resolution); the one merge primitive, split
   merge_undo.py        merge provenance listing; preview / exact undo of one merge
   normalization.py name_*.py classification.py   deterministic normalization
   enrichment.py        phone enrichment aggregation + cache
