@@ -212,6 +212,14 @@ this change keeps it through a reset (AGENTS.md invariant 3). The rebuild then h
 replayed merges with retained events. Decide before apply: keep all events, or keep only owner
 merges and undos and re-derive automatic ones.
 
+**Implemented pending the owner's answer (the conservative option):** a reset never deletes an
+owner merge, a candidate a person accepted, a split, an undo event, a merge an undo refers to,
+or their snapshots. It deletes only merge events the replay re-derives (automatic hard, name-only
+and soft merges, owner folds). A retained event names canonical IDs from before the reset; the
+replay mints new ones, so a retained event is history and `preview_undo` reports it as blocked
+(`survivor_not_live` / `absorbed_missing`). Replaying owner merges onto rebuilt records is not
+part of this change.
+
 ## Test plan
 1. **Unified provenance across all 4 merge paths**: Execute (a) `same_person.confirm_merge`, (b) `accept_merge`, (c) automatic hard-key merge via `assert_identities`, and (d) `_apply_owner_projection` fold; verify each soft-deletes the absorbed row (no hard delete), records `event_id`, `source`, `reason`, `confirmation_token`, `snapshot_version=1`, and a valid `MergeSnapshot`.
 2. **Exact undo round-trip**: Merge two people with emails, phones, `apple_contact_id`, time-sliced closed tenure, `name_variants`, `entity_kind`, owner facts, pre-existing vetoes, and a third-party pending candidate; run `preview_undo` -> `undo_merge`; verify absorbed person is restored identically, moved `identifiers.seq` rows return with unchanged `valid_from`/`valid_until`, survivor's variant deltas subtract cleanly, only carried vetoes are removed, third-party candidate reopens, owner facts return to absorbed, `persons_fts` passes `health(check_fts=True)` with zero missing/surplus/stale, and both `merge_log(merge_type='undo', undoes_seq=...)` and `corrections(correction_type='undo_merge')` are appended.
