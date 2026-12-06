@@ -8,14 +8,19 @@ reference may be a canonical ID, an email, a phone number, or an exact name or a
 
 from __future__ import annotations
 
+import functools
+import hmac
+import json
+from collections.abc import Callable
 from typing import Any, Literal
 from uuid import UUID
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.types import ToolAnnotations
 
 from universal_contacts.engine import PeopleEngine
-from universal_contacts.errors import PersonNotFoundError
+from universal_contacts.errors import MergeConfirmationError, PersonNotFoundError
 from universal_contacts.file_contacts import (
     ContactFormat,
     ContactRecord,
@@ -24,6 +29,7 @@ from universal_contacts.file_contacts import (
     ingest_records,
 )
 from universal_contacts.same_person import confirm_merge, preview_merge
+from universal_contacts.schemas.errors import UniversalContactsError
 from universal_contacts.schemas.identity import IdentifierType
 from universal_contacts.schemas.ids import CanonicalID
 
@@ -31,9 +37,42 @@ _READ = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=
 _DESTRUCTIVE = ToolAnnotations(readOnlyHint=False, destructiveHint=True, openWorldHint=False)
 
 
+def _typed_errors[F: Callable[..., Any]](fn: F) -> F:
+    """Report a domain error as JSON (type, message, details) so an agent can recover.
+
+    Ambiguous names carry their candidates, conflicts carry the holder, and every error carries
+    the next step (``details.user_action``).
+    """
+
+    @functools.wraps(fn)
+    def run(*args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except UniversalContactsError as exc:
+            raise ToolError(
+                json.dumps(
+                    {"error": type(exc).__name__, "message": str(exc), "details": exc.details},
+                    default=str,
+                    ensure_ascii=False,
+                )
+            ) from exc
+
+    return run  # type: ignore[return-value]  # functools.wraps keeps fn's signature
+
+
 def create_server(engine: PeopleEngine) -> FastMCP:
     """Build a server around an initialized local engine."""
     server = FastMCP("universal-contacts")
+    _tool = server.tool
+
+    def tool(**options: Any) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
+        def register(fn: Callable[..., Any]) -> Callable[..., Any]:
+            _tool(**options)(_typed_errors(fn))
+            return fn
+
+        return register
+
+    server.tool = tool  # type: ignore[method-assign]  # every tool below reports typed errors
 
     @server.tool(annotations=_READ)
     def search_people(query: str, limit: int = 10) -> list[dict[str, Any]]:
@@ -69,8 +108,15 @@ def create_server(engine: PeopleEngine) -> FastMCP:
 
     @server.tool(annotations=_READ)
     def explain_match(candidate_id: str) -> dict[str, Any]:
-        """Read the stored evidence and decision status for an existing merge candidate."""
-        return engine.explain_match(candidate_id)
+        """Read a review candidate's evidence plus a merge preview and confirmation_token.
+
+        To accept, show the preview to the user, then call merge with the token.
+        """
+        candidate = engine.explain_match(candidate_id)
+        if candidate["status"] not in ("pending", "asked"):
+            return {**candidate, "merge_preview": None}  # already decided
+        preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
+        return {**candidate, "merge_preview": preview}
 
     @server.tool(annotations=_READ)
     def find_duplicates(include_similar_names: bool = False) -> list[dict[str, Any]]:
@@ -148,8 +194,17 @@ def create_server(engine: PeopleEngine) -> FastMCP:
         return export_contacts(engine.get_all_known(), format)
 
     @server.tool(annotations=_DESTRUCTIVE)
-    def merge(candidate_id: str) -> dict[str, str]:
-        """Accept a pending merge candidate and return the surviving canonical ID."""
+    def merge(candidate_id: str, confirmation_token: str) -> dict[str, str]:
+        """Accept a review candidate after the user confirmed explain_match's merge_preview."""
+        candidate = engine.explain_match(candidate_id)
+        preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
+        expected = preview["confirmation_token"]
+        if expected is None or not hmac.compare_digest(confirmation_token, expected):
+            raise MergeConfirmationError(
+                "This candidate changed since the preview, or the token is wrong. "
+                "Nothing was merged.",
+                details={"step": "merge", "user_action": "Call explain_match again."},
+            )
         return {"canonical_id": str(engine.accept_merge(candidate_id))}
 
     @server.tool(annotations=_DESTRUCTIVE)

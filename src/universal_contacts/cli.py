@@ -1751,7 +1751,9 @@ def name_variants_cmd(canonical_id: str, db_path: str | None, as_json: bool) -> 
 
 
 @cli.command("corrections")
-@click.option("--entity-id", default=None, help="Filter by canonical person ID.")
+@click.option(
+    "--entity-id", "entity_canonical_id", default=None, help="Filter by canonical person ID."
+)
 @click.option("--limit", default=50, show_default=True, help="Max rows to return.")
 @click.option("--offset", default=0, show_default=True, help="Row offset for pagination.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
@@ -1777,15 +1779,15 @@ def corrections_cmd(
         click.echo("No corrections found.")
         return
 
-    click.echo(f"{'ID':<10}  {'Entity':<38}  {'Field':<18}  {'New value':<20}  {'Created':<12}")
+    click.echo(f"{'ID':<10}  {'Type':<16}  {'Entity':<38}  {'Field':<16}  {'Applied':<12}")
     click.echo("-" * 100)
     for r in rows:
-        rid = str(r.get("id") or "")[:8]
-        eid = str(r.get("entity_canonical_id") or "")[:36]
-        field = str(r.get("field") or "")[:16]
-        new_val = str(r.get("new_value") or "")[:18]
-        created = str(r.get("created_at") or "")[:10]
-        click.echo(f"{rid:<10}  {eid:<38}  {field:<18}  {new_val:<20}  {created:<12}")
+        rid = str(r["correction_id"])[:8]
+        kind = str(r["correction_type"] or "")[:16]
+        eid = str(r["entity_canonical_id"] or "")[:36]
+        field = str(r["field"] or "")[:16]
+        applied = str(r["applied_at"] or "")[:10]
+        click.echo(f"{rid:<10}  {kind:<16}  {eid:<38}  {field:<16}  {applied:<12}")
 
 
 @cli.command("search")

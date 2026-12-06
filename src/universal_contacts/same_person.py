@@ -19,6 +19,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+from datetime import UTC, datetime
 from typing import Any
 
 from universal_contacts import storage
@@ -41,6 +42,34 @@ def _person_view(person: PersonSummary) -> dict[str, Any]:
     }
 
 
+def _merge_state(engine: PeopleEngine, keep_id: str, merge_id: str) -> dict[str, Any]:
+    """Everything else the merge reads or rewrites, so a change to any of it voids the token."""
+    conn = engine._conn_or_raise()
+    ids = (keep_id, merge_id)
+    return {
+        "owner": storage.get_owner_id(conn),
+        "names": sorted(
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                "SELECT canonical_id, variant FROM name_variants WHERE canonical_id IN (?, ?)", ids
+            )
+        ),
+        "vetoes": sorted(
+            (str(r[0]), str(r[1]))
+            for r in conn.execute(
+                "SELECT a_canonical_id, b_canonical_id FROM veto_pairs "
+                "WHERE a_canonical_id IN (?, ?) OR b_canonical_id IN (?, ?)",
+                (*ids, *ids),
+            )
+        ),
+    }
+
+
+def _created(value: object) -> datetime:
+    stamp = datetime.fromisoformat(str(value))
+    return stamp if stamp.tzinfo else stamp.replace(tzinfo=UTC)
+
+
 def _survivor_first(
     engine: PeopleEngine, a: PersonSummary, b: PersonSummary
 ) -> tuple[PersonSummary, PersonSummary]:
@@ -49,16 +78,26 @@ def _survivor_first(
     a_id, b_id = str(a.canonical_id), str(b.canonical_id)
     if owner in (a_id, b_id):
         return (a, b) if owner == a_id else (b, a)
+    # Oldest record survives. Timestamps are compared as instants, not as text.
     rows = conn.execute(
-        "SELECT id FROM persons WHERE id IN (?, ?) ORDER BY created_at ASC, rowid ASC",
-        (a_id, b_id),
+        "SELECT id, created_at, rowid FROM persons WHERE id IN (?, ?)", (a_id, b_id)
     ).fetchall()
-    return (a, b) if str(rows[0][0]) == a_id else (b, a)
+    oldest = min(rows, key=lambda row: (_created(row[1]), row[2]))
+    return (a, b) if str(oldest[0]) == a_id else (b, a)
 
 
-def _token(keep: dict[str, Any], merge: dict[str, Any]) -> str:
-    payload = json.dumps({"keep": keep, "merge": merge}, sort_keys=True, ensure_ascii=False)
+def _token(keep: dict[str, Any], merge: dict[str, Any], state: dict[str, Any]) -> str:
+    payload = json.dumps(
+        {"keep": keep, "merge": merge, "state": state}, sort_keys=True, ensure_ascii=False
+    )
     return hashlib.sha256(payload.encode()).hexdigest()[:16]
+
+
+def _discard(fn: Any) -> Any:
+    def run() -> None:
+        fn()
+
+    return run
 
 
 def preview_merge(engine: PeopleEngine, reference_a: str, reference_b: str) -> dict[str, Any]:
@@ -87,7 +126,13 @@ def preview_merge(engine: PeopleEngine, reference_a: str, reference_b: str) -> d
             f"Merge {merge_view['preferred_name']!r} into {keep_view['preferred_name']!r}: "
             f"{len(moving)} identifier(s) move and one person remains."
         ),
-        "confirmation_token": None if blocked else _token(keep_view, merge_view),
+        "confirmation_token": None
+        if blocked
+        else _token(
+            keep_view,
+            merge_view,
+            _merge_state(engine, keep_view["canonical_id"], merge_view["canonical_id"]),
+        ),
     }
 
 
@@ -99,26 +144,39 @@ def confirm_merge(
     *,
     source: str,
 ) -> dict[str, Any]:
-    """Merge the pair previewed with ``confirmation_token``; refuse if anything changed."""
-    preview = preview_merge(engine, reference_a, reference_b)
-    if preview["blocked"]:
-        raise MergeError(
-            preview["blocked"],
-            details={"step": "confirm_merge", "user_action": "Nothing was merged."},
-        )
-    expected = preview["confirmation_token"]
-    if not hmac.compare_digest(str(confirmation_token), str(expected)):
-        raise MergeConfirmationError(
-            "These records changed since the preview, or the token is wrong. Nothing was merged.",
-            details={
-                "step": "confirm_merge",
-                "user_action": "Preview the merge again and confirm the new preview.",
-            },
-        )
+    """Merge the pair previewed with ``confirmation_token``; refuse if anything changed.
+
+    The token is checked twice: once up front (a cheap early refusal) and again under the
+    merge's write lock, so no write can land between the check and the merge.
+    """
+
+    def check() -> dict[str, Any]:
+        preview = preview_merge(engine, reference_a, reference_b)
+        if preview["blocked"]:
+            raise MergeError(
+                preview["blocked"],
+                details={"step": "confirm_merge", "user_action": "Nothing was merged."},
+            )
+        if not hmac.compare_digest(str(confirmation_token), str(preview["confirmation_token"])):
+            raise MergeConfirmationError(
+                "These records changed since the preview, or the token is wrong. "
+                "Nothing was merged.",
+                details={
+                    "step": "confirm_merge",
+                    "user_action": "Preview the merge again and confirm the new preview.",
+                },
+            )
+        return preview
+
+    preview = check()
     keep_id = preview["keep"]["canonical_id"]
     merge_id = preview["merge"]["canonical_id"]
     correction_id = engine.merge_persons(
-        keep_id, merge_id, "Owner confirmed these are the same person", source
+        keep_id,
+        merge_id,
+        "Owner confirmed these are the same person",
+        source,
+        precondition=_discard(check),
     )
     return {
         "canonical_id": keep_id,
