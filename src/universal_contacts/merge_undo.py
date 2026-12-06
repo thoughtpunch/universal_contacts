@@ -456,7 +456,7 @@ def undo_merge(
     storage.veto_pair(conn, survivor_id, absorbed_id, veto_reason, now)
     storage.record_person_veto(conn, survivor_id, absorbed_id, veto_reason, now)
     for candidate_id, status in plan.reopening:
-        storage.update_candidate_status(conn, candidate_id, status)
+        storage.reopen_candidate(conn, candidate_id, status)
     storage.return_directory_cards(conn, survivor_id, absorbed_id)
     storage.touch_person(conn, survivor_id, now)
     storage.refresh_fts_for_person(conn, survivor_id, fts_available)

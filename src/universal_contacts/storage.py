@@ -2777,6 +2777,14 @@ def update_candidate_status(conn: sqlite3.Connection, candidate_id: str, status:
     )
 
 
+def reopen_candidate(conn: sqlite3.Connection, candidate_id: str, status: str) -> None:
+    """Make a closed review question open again (``pending``/``asked``) with no veto reason."""
+    conn.execute(
+        "UPDATE merge_candidates SET status = ?, veto_reason = NULL WHERE id = ?",
+        (status, candidate_id),
+    )
+
+
 def candidate_pair_exists(
     conn: sqlite3.Connection,
     a_canonical_id: str,
