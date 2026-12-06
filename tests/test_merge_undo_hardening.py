@@ -263,7 +263,8 @@ def test_undo_veto_between_cardless_records_survives_a_projection_rebuild():
     # The veto is bound to the rebuilt records, reason included.
     standing = storage.get_veto_pair(c, new_first, new_second)
     assert standing is not None and "Cousins" in standing["reason"]
-    assert assert_one(engine, linking) in (new_first, new_second)
+    # The vetoed link names two claimants: the record joins neither, it stands alone.
+    assert assert_one(engine, linking) not in (new_first, new_second)
     assert _holder(engine, "zed@example.com") != _holder(engine, "zedekiah@example.org")
     # A second rebuild is no different.
     engine.project_identities(reset=True)

@@ -91,8 +91,11 @@ def test_lookup_email_any_type_no_match(tmp_path):
 
 
 @pytest.mark.unit
-def test_email_collision_merges_on_resync(tmp_path):
-    """Two canonicals with same email under different types merge when a signal arrives."""
+def test_email_collision_goes_to_review_on_resync(tmp_path):
+    """Two canonicals holding one email under different types are NOT merged by a signal.
+
+    One key answering for two people identifies neither: both stay, the pair is queued.
+    """
     from universal_contacts.schemas.evidence import IdentitySignal
     from universal_contacts.schemas.identity import IdentifierType, IdentityName, RawIdentifier
 
@@ -113,7 +116,7 @@ def test_email_collision_merges_on_resync(tmp_path):
 
     assert count_persons(conn) == 2
 
-    # Now process a signal with that email — hard-key path should find both and merge
+    # Now process a signal with that email — the hard-key path finds both claimants
     signal = IdentitySignal(
         source="apple_calendar",
         co_occurrence_context="apple calendar identity",
@@ -128,9 +131,15 @@ def test_email_collision_merges_on_resync(tmp_path):
             ),
         ],
     )
-    engine.assert_identities([signal])
+    [resolved] = engine.assert_identities([signal])
 
-    assert count_persons(conn) == 1
+    assert str(resolved) not in {id_a, id_b}
+    assert count_persons(conn) == 3
+    assert conn.execute("SELECT COUNT(*) FROM merge_log").fetchone()[0] == 0
+    pending = conn.execute(
+        "SELECT a_canonical_id, b_canonical_id FROM merge_candidates WHERE status = 'pending'"
+    ).fetchall()
+    assert {id_a, id_b} in [set(row) for row in pending]
 
 
 # ── rescore command ───────────────────────────────────────────────────────────

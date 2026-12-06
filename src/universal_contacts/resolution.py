@@ -1089,17 +1089,22 @@ def _resolve_blocked_hard(
     new_contact_ids: list[str],
     now: str,
     fts_available: bool,
+    contested_key: bool = False,
 ) -> str | None:
-    """Resolve a hard-key match set that contains a vetoed or card-ambiguous link.
+    """Resolve a hard-key match set that contains a vetoed, card-ambiguous or contested link.
 
     Returns ``None`` when nothing is blocked (caller proceeds with the normal hard-key
-    absorb/merge). Otherwise NO merge happens at all; the ambiguity is queued as a reviewable
-    ``merge_candidates`` row (never silent); a card-ambiguous SHARED identifier is quarantined
-    onto a neutral address-entity stub (so relationship attribution never picks an arbitrary
-    claimant — ID-011/ID-016); and the signal attaches to:
+    absorb/merge). Otherwise — an owner veto, two incompatible Contacts cards, or ONE key
+    answering for several people (``contested_key``) — NO merge happens at all and no
+    existing membership moves. Every pair involved is queued as a reviewable
+    ``merge_candidates`` row (never silent; a vetoed pair is never re-proposed); a
+    card-ambiguous SHARED identifier is quarantined onto a neutral address-entity stub (so
+    relationship attribution never picks an arbitrary claimant — ID-011/ID-016); and the
+    signal attaches to:
       1. the canonical sharing the signal's own ``apple_contact_id`` (its own card), else
-      2. a NEW person when the signal carries its own card (the second household card), else
-      3. an existing CARDLESS matched canonical (the shared-address stub), else a new person.
+      2. a NEW stand-alone person — never an arbitrary claimant.
+    Either way only the values nobody else holds are attached: a contested key stays with
+    its holders (``insert_identifier`` records nothing for a value that is already held).
     """
     infos: dict[str, dict[str, Any]] = {}
     for cid in unique_hard:
@@ -1134,7 +1139,7 @@ def _resolve_blocked_hard(
         if reason is not None:
             signal_blocked[cid] = reason
 
-    if not blocked_pairs and not signal_blocked:
+    if not blocked_pairs and not signal_blocked and not contested_key:
         return None
 
     # A card-ambiguous shared identifier is proof of neither claimant — quarantine it to a
@@ -1154,20 +1159,8 @@ def _resolve_blocked_hard(
         merge_ops.add_identifiers_from_signal(
             conn, target, signal, normalized_pairs, now, fts_available
         )
-    elif new_contact_ids:
-        target = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
     else:
-        cardless = next(
-            (cid for cid in unique_hard if not infos[cid]["cards"] and cid not in signal_blocked),
-            None,
-        )
-        if cardless is not None:
-            target = cardless
-            merge_ops.add_identifiers_from_signal(
-                conn, target, signal, normalized_pairs, now, fts_available
-            )
-        else:
-            target = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
+        target = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
 
     if quarantine_stub is not None and quarantine_stub != target:
         # Pin the neutral holder against the NEW claimant too — a later re-observation of the
@@ -1192,17 +1185,24 @@ def _resolve_blocked_hard(
             },
         )
 
-    for id_a, id_b, reason in blocked_pairs:
+    pair_reasons = {frozenset((id_a, id_b)): reason for id_a, id_b, reason in blocked_pairs}
+    if contested_key:
+        # One key, several holders: every pair of claimants is a question, blocked or not.
+        for id_a, id_b in combinations(unique_hard, 2):
+            pair_reasons.setdefault(frozenset((id_a, id_b)), "contested_key")
+    for id_a, id_b in combinations(unique_hard, 2):
+        reason = pair_reasons.get(frozenset((id_a, id_b)), "veto")
         if reason == "veto":
-            continue  # explicitly rejected — do not re-propose what the owner rejected
+            continue  # unblocked, or explicitly rejected — never re-propose a rejection
         _queue(
             id_a,
             id_b,
             reason,
             sorted(set(infos[id_a]["shared_types"]) | set(infos[id_b]["shared_types"])),
         )
-    for cid, reason in signal_blocked.items():
-        if reason == "veto" or cid == target:
+    for cid in unique_hard:
+        reason = signal_blocked.get(cid, "contested_key" if contested_key else "veto")
+        if reason == "veto" or target in unique_hard:
             continue
         _queue(cid, target, reason, infos[cid]["shared_types"])
 
@@ -1327,6 +1327,7 @@ def _resolve_signal(
     # ── Hard-key path ──────────────────────────────────
     hard_matched: list[str] = []
     attribution_matched: list[str] = []
+    contested_key = False
     for ident, norm_val in hard_pairs:
         # Time-sliced ownership: a value that has provably changed hands is ATTRIBUTION-grade
         # only. It still resolves as-of the observation's instant — a signal whose only key is
@@ -1343,10 +1344,13 @@ def _resolve_signal(
         if ident.identifier_type.value in storage._EMAIL_IDENTIFIER_TYPES:
             # Email is email — match across all email identifier types.
             # Returns a list because the same address can live under different types
-            # across two canonical IDs (split-record case); all are hard-key matches.
-            hard_matched.extend(
-                storage.lookup_email_any_type(conn, norm_val, as_of=iso_utc(ident.observed_at))
+            # across two canonical IDs (split-record case). One key answering for several
+            # people identifies none of them: the holders are claimants, never merged.
+            holders = storage.lookup_email_any_type(
+                conn, norm_val, as_of=iso_utc(ident.observed_at)
             )
+            contested_key = contested_key or len(holders) > 1
+            hard_matched.extend(holders)
         else:
             cid = storage.lookup_identifier(
                 conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
@@ -1376,6 +1380,7 @@ def _resolve_signal(
             ],
             now=now,
             fts_available=fts_available,
+            contested_key=contested_key,
         )
         if blocked_target is not None:
             _record_name_variant(conn, blocked_target, signal, now, fts_available=fts_available)
