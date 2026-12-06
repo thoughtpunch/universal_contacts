@@ -136,6 +136,22 @@ construction and credentials. The built-in CLI and MCP server leave it off.
 Install the `vcard` extra to exercise vCard in the round-trip test. The
 `--real-data`, `--real-api`, and `--llm` tiers are opt-in.
 
+## Working on this repo
+
+Coding agents and people working on the code should read
+[AGENTS.md](AGENTS.md). It holds the scope, the invariants, the rules for real data,
+the OpenSpec workflow, and the checklist before calling a change done. The per-tool
+files add only what is specific to each tool:
+
+| Tool | File |
+|---|---|
+| Claude Code | [CLAUDE.md](CLAUDE.md) (a link to `AGENTS.md`) |
+| Codex | [CODEX.md](CODEX.md), and it reads `AGENTS.md` natively |
+| agy (Antigravity CLI) | [GEMINI.md](GEMINI.md), and it reads `AGENTS.md` natively |
+
+Real contact data never goes in this repository. The default store is
+`~/.universal_contacts/db/people.db`.
+
 ## Roadmap
 
 Additional source adapters and CardDAV write-back. Locale-aware name matching.
