@@ -28,14 +28,6 @@ class UniversalContactsError(Exception):
         if not self.__class__.__dict__.get("code"):
             self.__class__.code = _class_name_to_screaming_snake(type(self).__name__)
 
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "error": type(self).__name__,
-            "code": self.code,
-            "message": str(self),
-            "details": self.details,
-        }
-
 
 # Provider errors
 class ProviderError(UniversalContactsError):

@@ -13,15 +13,7 @@ from datetime import UTC, datetime
 
 from universal_contacts.schemas.errors import TimestampError
 
-APPLE_REFERENCE_EPOCH_UNIX = 978_307_200
-
-__all__ = [
-    "APPLE_REFERENCE_EPOCH_UNIX",
-    "apple_ns_to_utc",
-    "apple_seconds_to_utc",
-    "iso_utc",
-    "utc_to_apple_seconds",
-]
+__all__ = ["iso_utc"]
 
 
 def iso_utc(dt: datetime) -> str:
@@ -35,27 +27,3 @@ def iso_utc(dt: datetime) -> str:
             },
         )
     return dt.astimezone(UTC).isoformat(timespec="microseconds")
-
-
-def apple_seconds_to_utc(seconds: float) -> datetime:
-    """Convert Apple Core-Data seconds since 2001-01-01T00:00:00Z to UTC."""
-    return datetime.fromtimestamp(float(seconds) + APPLE_REFERENCE_EPOCH_UNIX, tz=UTC)
-
-
-def apple_ns_to_utc(nanos: int) -> datetime:
-    """Convert Apple nanoseconds since 2001-01-01T00:00:00Z to UTC."""
-    return apple_seconds_to_utc(int(nanos) / 1_000_000_000)
-
-
-def utc_to_apple_seconds(dt: datetime) -> float:
-    """Convert an aware datetime to Apple Core-Data seconds since 2001-01-01 UTC."""
-    if dt.tzinfo is None:
-        raise TimestampError(
-            "Refusing to convert a timezone-naive datetime to an Apple Core-Data timestamp",
-            details={
-                "step": "utc_to_apple_seconds",
-                "user_action": "Pass a timezone-aware datetime; never a naive one.",
-                "fix_commands": [],
-            },
-        )
-    return dt.astimezone(UTC).timestamp() - APPLE_REFERENCE_EPOCH_UNIX
