@@ -63,3 +63,17 @@ dev = [
     "pytest-cov",
     "ruff",
 ]
+
+[tool.coverage.run]
+source = ["universal_contacts"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = true
+# Only structural no-ops are excluded. Everything else is covered by a test or deleted.
+exclude_also = [
+    "if TYPE_CHECKING:",
+    "^\\s*\\.\\.\\.\\s*$",
+    "if __name__ == .__main__.:",
+]
