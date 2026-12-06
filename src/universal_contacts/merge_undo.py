@@ -53,7 +53,7 @@ class _Plan:
     survivor: dict[str, Any]
     #: Carried vetoes still standing unchanged on the survivor: ``other_canonical_id`` values.
     vetoes_to_remove: list[str]
-    #: ``(candidate_id, status to restore)`` for review questions that become askable again.
+    #: ``(candidate_id, status to restore)`` for review questions the merge closed or relabelled.
     reopening: list[tuple[str, str]]
 
 
@@ -184,9 +184,7 @@ def _reopens(
     snapshot: MergeSnapshot,
     vetoes_to_remove: list[str],
 ) -> bool:
-    """Will this review question be askable again once the merge is undone?"""
-    if transition.previous_status not in _OPEN_STATUSES:
-        return False
+    """Does this review question go back to the status it had before the merge?"""
     candidate = storage.get_merge_candidate(conn, transition.candidate_id)
     if candidate is None or candidate["status"] != transition.new_status:
         return False  # deleted, or decided again since: leave the later decision alone
@@ -195,6 +193,10 @@ def _reopens(
     pair = {str(candidate["a_canonical_id"]), str(candidate["b_canonical_id"])}
     if pair == {survivor_id, absorbed_id}:
         return False  # the undone pair itself: it becomes a veto, not a question
+    if transition.previous_status not in _OPEN_STATUSES:
+        # Already decided before the merge (the merge only relabelled it): the old decision
+        # returns as it was, provided the carried veto that relabelled it is going away.
+        return bool((pair - {survivor_id, absorbed_id}) & set(vetoes_to_remove))
     returning_cards = _returning_card_ids(snapshot)
     if absorbed_id in pair:
         # Retired because the absorbed person stopped being a record of their own.
@@ -365,7 +367,9 @@ def preview_undo(conn: sqlite3.Connection, event_id: str) -> dict[str, Any]:
         "identifiers_returning": returning,
         "identifier_rows_returning": len(snapshot.moved_identifiers),
         "survivor_identifiers_remaining": remaining,
-        "candidates_reopening": [candidate_id for candidate_id, _status in plan.reopening],
+        "candidates_reopening": [
+            candidate_id for candidate_id, status in plan.reopening if status in _OPEN_STATUSES
+        ],
         "veto_will_be_recorded": True,
         "summary": (
             f"Undo the merge of {person.preferred_name!r} into {survivor_view['preferred_name']!r}: "
@@ -492,7 +496,7 @@ def undo_merge(
         "restored_canonical_id": absorbed_id,
         "survivor_canonical_id": survivor_id,
         "identifiers_restored": len(snapshot.moved_identifiers),
-        "candidates_reopened": len(plan.reopening),
+        "candidates_reopened": sum(status in _OPEN_STATUSES for _id, status in plan.reopening),
         "veto_recorded": True,
     }
 
