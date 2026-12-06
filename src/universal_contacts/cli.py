@@ -1,20 +1,30 @@
-"""universal-contacts CLI — standalone entry point (also mountable as a subgroup by a host app)."""
+"""The command line: import, find, review duplicates, merge with confirmation, undo, export."""
 
 from __future__ import annotations
 
+import contextlib
+import itertools
 import json
 import sqlite3
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, cast
-from uuid import UUID
+from typing import Any, NoReturn, cast
 
 import click
 
+from universal_contacts import review
 from universal_contacts.engine import PeopleEngine
-from universal_contacts.file_contacts import ContactFormat, export_contacts, import_contacts
+from universal_contacts.errors import MergeError
+from universal_contacts.file_contacts import (
+    ContactFormat,
+    export_contacts,
+    import_contacts,
+    preview_import,
+)
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
+from universal_contacts.providers import REGISTRY as _PEOPLE_REGISTRY
+from universal_contacts.same_person import confirm_merge, preview_merge
 from universal_contacts.schemas.config import env_flag
 from universal_contacts.schemas.data_dir import DataDir
 from universal_contacts.schemas.errors import (
@@ -22,7 +32,7 @@ from universal_contacts.schemas.errors import (
     ProviderUnavailableError,
     UniversalContactsError,
 )
-from universal_contacts.schemas.ids import CanonicalID
+from universal_contacts.schemas.identity import PersonSummary
 
 
 def _jdump(data: object, _pretty: bool = False) -> str:
@@ -108,10 +118,74 @@ def _find_calendar_appearances(
     return cast("list[dict[str, Any]]", backplane.calendar_appearances(emails))
 
 
+def _prog() -> str:
+    """How this CLI was invoked (``ucontacts``, ``universal-contacts``, or a host's subgroup)."""
+    ctx = click.get_current_context(silent=True)
+    return ctx.parent.command_path if ctx is not None and ctx.parent is not None else "ucontacts"
+
+
+def _fail(exc: UniversalContactsError, as_json: bool = False) -> NoReturn:
+    """Exit 1 with the error, the people an ambiguous name matched, and the next step."""
+    payload = review.error_payload(exc, "cli", _prog())
+    if as_json:
+        click.echo(_jdump(payload))
+        sys.exit(1)
+    details = payload["details"]
+    lines = [payload["message"]]
+    for person in details.get("candidates", []):
+        lines.append(
+            f"  [{person['canonical_id']}] {person['preferred_name']}"
+            f"  {', '.join(person['identifiers'])}".rstrip()
+        )
+    for conflict in details.get("conflicts", []):
+        lines.append(f"  {conflict['code']}: {conflict['message']} {conflict['user_action']}")
+    lines.append(f"Next step: {details['user_action']}")
+    raise click.ClickException("\n".join(lines))
+
+
+def _confirmed(question: str, yes: bool, as_json: bool) -> bool:
+    """Ask before a change. ``--yes`` skips the question; ``--json`` never blocks on a prompt."""
+    if yes:
+        return True
+    if as_json:
+        click.echo(
+            _jdump(
+                {
+                    "error": "ConfirmationRequired",
+                    "code": "CONFIRMATION_REQUIRED",
+                    "message": "This command changes data and was not confirmed.",
+                    "details": {
+                        "user_action": "Pass --dry-run to preview as JSON, or --yes to apply."
+                    },
+                }
+            )
+        )
+        sys.exit(1)
+    return click.confirm(question, default=False)
+
+
+def _snapshot_hint(engine: PeopleEngine) -> None:
+    path = engine._db_path
+    click.echo(f"Tip: snapshot first with: sqlite3 '{path}' \".backup '{path}.bak'\"")
+
+
+def _person(engine: PeopleEngine, reference: str, as_json: bool = False) -> PersonSummary:
+    """A canonical ID, ID prefix, email, phone, or exact name or alias, to one live person."""
+    try:
+        return engine.resolve_reference(reference)
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
+
+
+def _set_db(ctx: click.Context, _param: click.Parameter, value: str | None) -> None:
+    if value is not None:
+        ctx.ensure_object(dict)["db"] = value
+
+
 def _make_engine(db_path: str | None = None) -> PeopleEngine:
     """Open the selected store, preferring a subcommand's explicit path."""
     ctx = click.get_current_context(silent=True)
-    options = ctx.find_root().obj if ctx is not None else None
+    options = ctx.obj if ctx is not None else None
     options = options if isinstance(options, dict) else {}
     db_path = db_path or options.get("db")
     if db_path is None:
@@ -155,23 +229,42 @@ def _resolve_canonical(conn: object, prefix: str) -> str:
     return cast(str, rows[0][0])
 
 
-import contextlib
-
-from universal_contacts.providers import REGISTRY as _PEOPLE_REGISTRY
-
 _PEOPLE_SOURCE_CHOICES = [*list(_PEOPLE_REGISTRY.keys()), "all"]
 
-_COVERAGE_LABELS = {
-    "resolved": "resolved / resueltas",
-    "geo_only": "geo-only / solo geo",
-    "name_poor": "name-poor / sin nombre",
-    "stale": "stale / vencidas",
-    "failed": "failed / fallidas",
-    "degraded": "degraded / degradadas",
+#: What `--help` lists. Every other command still runs; `maintenance` lists those.
+_SECTIONS = {
+    "Bring contacts in and out": ("import", "sync", "export", "mcp"),
+    "Find people": ("search", "show", "list", "whoami"),
+    "Review duplicates": (
+        "review", "candidates", "explain", "merge", "veto", "same-person", "dupes",
+    ),
+    "Undo and correct": (
+        "merges", "undo-merge", "split", "history", "add-identifier", "assert", "set-owner",
+    ),
+    "Housekeeping": ("health", "maintenance"),
 }
+_LISTED = {name for names in _SECTIONS.values() for name in names}
+#: Commands kept for scripts and upkeep, frozen at import time (see the end of this module).
+_MAINTENANCE: list[str] = []
 
 
-@click.group("universal-contacts")
+class _SectionedGroup(click.Group):
+    """Lists the everyday commands by task; anything a host app adds goes under "Other"."""
+
+    def format_commands(self, ctx: click.Context, formatter: click.HelpFormatter) -> None:
+        other = tuple(n for n in self.commands if n not in _LISTED and n not in _MAINTENANCE)
+        for title, names in (*_SECTIONS.items(), ("Other", other)):
+            rows = [
+                (name, self.commands[name].get_short_help_str(formatter.width - 22))
+                for name in names
+                if name in self.commands
+            ]
+            if rows:
+                with formatter.section(title):
+                    formatter.write_dl(rows)
+
+
+@click.group("universal-contacts", cls=_SectionedGroup)
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--phone-region", envvar="UNIVERSAL_CONTACTS_PHONE_REGION", default="US",
               show_default=True, help="Default region for local phone input.")
@@ -181,7 +274,11 @@ _COVERAGE_LABELS = {
 def cli(
     ctx: click.Context, db_path: str | None, phone_region: str, scan_macos_identity: bool | None
 ) -> None:
-    """universal-contacts — identity resolution into canonical people."""
+    """Map contacts from many sources to unique people: find duplicates, merge them after you
+    confirm, undo a merge, and export the result.
+
+    Start with `import` or `sync`, then `review`.
+    """
     ctx.ensure_object(dict)
     ctx.obj.update(
         db=db_path, phone_region=phone_region,
@@ -304,11 +401,10 @@ def _format_bytes(n: int | None) -> str:
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def stats(db_path: str | None, as_json: bool) -> None:
-    """Report per-table rowcounts + on-disk sizes for people.db (no content scan, no PII).
+    """Report per-table row counts and on-disk sizes (metadata only, no contact data).
 
-    Sizes come from page/dbstat metadata through the keyed encrypted seam — never a content scan
-    (RZI-007/RZI-027). Flags the identity-candidate log when it exceeds its retention bound and
-    prints the reclaim command.
+    Flags the identity-candidate log when it exceeds its retention bound and prints the
+    reclaim command.
     """
     import universal_contacts.storage as _storage
 
@@ -330,7 +426,7 @@ def stats(db_path: str | None, as_json: bool) -> None:
         bound = report["identity_candidate_findings_bound"]
         click.echo(
             f"\n⚠ identity_candidate_findings exceeds its retention bound ({bound} rows). "
-            "Run `universal-contacts reclaim` to trim + reclaim disk."
+            f"Run `{_prog()} reclaim` to trim + reclaim disk."
         )
     replay = report["projection_replay"]
     click.echo(
@@ -430,9 +526,8 @@ def assert_replay(db_path: str | None, since: str | None, limit: int, as_json: b
 def reclaim(db_path: str | None, max_rows: int | None, as_json: bool) -> None:
     """Trim the identity-candidate projection log to its bound and VACUUM to reclaim disk.
 
-    The log is a rebuildable projection (RZI-010) — trimming the oldest entries loses no canonical
-    identity state. Runs through the keyed encrypted seam (RZI-027); the VACUUM is non-fatal on
-    failure (the indexes are the real fix; the reclaim is a bonus).
+    The log is a rebuildable projection: trimming the oldest entries loses no canonical
+    identity state. A failed VACUUM is reported and is not an error.
     """
     import universal_contacts.storage as _storage
 
@@ -790,30 +885,23 @@ def list_people(
 @cli.command("show")
 @click.argument("identifier")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
-@click.option(
-    "--include-event-data",
-    "include_events",
-    is_flag=True,
-    default=False,
-    help="Cross-reference calendar DB to show events this person attended.",
+@click.option(  # needs a host app's calendar; not part of the standalone CLI
+    "--include-event-data", "include_events", is_flag=True, default=False, hidden=True
 )
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 @click.pass_context
 def show_person(
     ctx: click.Context, identifier: str, db_path: str | None, include_events: bool, as_json: bool
 ) -> None:
-    """Show full detail for one person (by email, phone, or canonical ID prefix)."""
+    """Show one person in full.
+
+    IDENTIFIER is a canonical ID (or its first 8 characters), an email, a phone, or an exact
+    name or alias. A name several people share lists them instead of guessing.
+    """
     import universal_contacts.storage as _storage
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
-    person = engine.find_person(identifier)
-
-    if person is None:
-        if as_json:
-            click.echo(_jdump({"error": f"No person found for: {identifier}"}))
-        else:
-            click.echo(f"No person found for: {identifier}", err=True)
-        sys.exit(1)
+    person = _person(engine, identifier, as_json)
 
     cid_str = str(person.canonical_id.value)
     variants = _storage.get_name_variants(conn, cid_str)
@@ -854,6 +942,8 @@ def show_person(
     result["owner_facts"] = facts
     provenance = engine.get_person_merge_provenance(cid_str)
     result["merge_provenance"] = provenance
+    rows = engine.list_identifier_rows(cid_str)
+    result["identifier_rows"] = rows
 
     if as_json:
         click.echo(_jdump(result))
@@ -877,6 +967,10 @@ def show_person(
             click.echo("\n  Merge provenance:")
             for merge_event in provenance:
                 click.echo(f"    {merge_event['summary']}  [{merge_event['event_id']}]")
+        if rows:
+            click.echo("\n  Identifier rows (for `split --identifier-rows`):")
+            for row in rows:
+                click.echo(f"    {row['id']:>6}  {row['identifier_type']}  {row['value']}")
         if calendar_appearances:
             click.echo(f"\n  Calendar appearances ({len(calendar_appearances)} events):")
             for app in calendar_appearances:
@@ -942,7 +1036,7 @@ def dupes(fuzzy: bool, db_path: str | None, as_json: bool) -> None:
                 rows.append(f"    [{cid}]  {name:<28}  {'(no email/phone)'}")
             for row in rows:
                 click.echo(row)
-        click.echo(f"    → universal-contacts show {g['members'][0]['canonical_id']}")
+        click.echo(f"    → {_prog()} show {g['members'][0]['canonical_id']}")
         click.echo()
 
 
@@ -1060,56 +1154,31 @@ def coverage(ctx: click.Context, limit: int, as_json: bool) -> None:
         return
 
     counts = report["counts"]
-    click.echo("identity coverage / cobertura de identidad:")
+    click.echo("identity coverage:")
     click.echo(f"  total:       {report['total']}")
-    click.echo(f"  {_COVERAGE_LABELS['resolved']:<28} {counts['resolved']}")
-    click.echo(f"  {_COVERAGE_LABELS['geo_only']:<28} {counts['geo_only']}")
-    click.echo(f"  {_COVERAGE_LABELS['name_poor']:<28} {counts['name_poor']}")
-    click.echo(f"  {_COVERAGE_LABELS['stale']:<28} {counts['stale']}")
-    click.echo(f"  {_COVERAGE_LABELS['failed']:<28} {counts['failed']}")
-    click.echo(f"  {_COVERAGE_LABELS['degraded']:<28} {counts['degraded']}")
-    click.echo(f"  named ratio / ratio con nombre: {report['coverage_ratio']:.1%}")
+    for key in ("resolved", "geo_only", "name_poor", "stale", "failed", "degraded"):
+        click.echo(f"  {key.replace('_', '-'):<28} {counts[key]}")
+    click.echo(f"  named ratio: {report['coverage_ratio']:.1%}")
     identity_review = report["identity_review"]
-    click.echo("identity review / revisión de identidad:")
-    click.echo(
-        f"  pending merge candidates / fusiones pendientes: "
-        f"{identity_review.get('pending_merge_candidates')}"
-    )
-    click.echo(f"  vetoed pairs / pares vetados: {identity_review.get('vetoed_pairs')}")
-    click.echo(
-        f"  unresolved identifiers / identificadores sin resolver: "
-        f"{identity_review.get('unresolved_identifiers')}"
-    )
-    click.echo(
-        f"  held opaque identities / identidades opacas retenidas: "
-        f"{identity_review.get('held_opaque_identities')}"
-    )
-    click.echo(
-        f"  cross-provider split suspicions / divisiones entre proveedores: "
-        f"{identity_review.get('cross_provider_split_suspicions')}"
-    )
+    click.echo("identity review:")
+    for key, label in (
+        ("pending_merge_candidates", "pending merge candidates"),
+        ("vetoed_pairs", "vetoed pairs"),
+        ("unresolved_identifiers", "unresolved identifiers"),
+        ("held_opaque_identities", "held opaque identities"),
+        ("cross_provider_split_suspicions", "cross-provider split suspicions"),
+    ):
+        click.echo(f"  {label}: {identity_review.get(key)}")
     residuals = report["residuals"]
-    click.echo("identity residuals / residuales de identidad:")
-    click.echo(
-        f"  WhatsApp group-as-speaker / grupo como remitente: "
-        f"{residuals.get('group_as_speaker_count')}"
-    )
-    click.echo(
-        f"  Slack raw UID as name / UID crudo como nombre: "
-        f"{residuals.get('slack_raw_uid_name_count')}"
-    )
-    click.echo(
-        f"  phone nodes missing geo / teléfonos sin geo: "
-        f"{residuals.get('phone_nodes_missing_geo_label')}"
-    )
-    click.echo(
-        f"  malformed phone identifiers / teléfonos malformados: "
-        f"{residuals.get('malformed_phone_identifier_count')}"
-    )
-    click.echo(
-        f"  phone canonical aliases / alias canónicos de teléfono: "
-        f"{residuals.get('phone_identifier_alias_count')}"
-    )
+    click.echo("identity residuals:")
+    for key, label in (
+        ("group_as_speaker_count", "group chat recorded as a speaker"),
+        ("slack_raw_uid_name_count", "raw account ID used as a name"),
+        ("phone_nodes_missing_geo_label", "phone nodes missing geo"),
+        ("malformed_phone_identifier_count", "malformed phone identifiers"),
+        ("phone_identifier_alias_count", "phone canonical aliases"),
+    ):
+        click.echo(f"  {label}: {residuals.get(key)}")
 
 
 @cli.command("name-poor")
@@ -1126,16 +1195,16 @@ def name_poor(ctx: click.Context, limit: int, as_json: bool) -> None:
         click.echo(_jdump({"worklist": rows, "total": len(rows)}, False))
         return
     if not rows:
-        click.echo("No name-poor identity rows. / No hay identidades sin nombre.")
+        click.echo("No name-poor identity rows.")
         return
-    click.echo(f"{len(rows)} identity-label worklist rows / filas pendientes de etiqueta:")
+    click.echo(f"{len(rows)} identity-label worklist rows:")
     for row in rows:
         label = row["label"] or "no label"
         source = row["label_source"] or "none"
-        status = _COVERAGE_LABELS.get(str(row["status"]), str(row["status"]))
+        status = str(row["status"]).replace("_", "-")
         click.echo(
             f"  [{row['canonical_id']}] {status:<28} {label}"
-            f"  source/fuente={source} types/tipos={','.join(row['identifier_types']) or 'none'}"
+            f"  source={source} types={','.join(row['identifier_types']) or 'none'}"
         )
 
 
@@ -1168,17 +1237,20 @@ def re_enrich(ctx: click.Context, limit: int, as_json: bool) -> None:
 
 
 @cli.command("renormalize-phones")
-@click.option("--confirm", is_flag=True, default=False, help="Apply the re-key (default: dry-run).")
+@click.option("--yes", is_flag=True, default=False, help="Apply the re-key (default: dry run).")
+@click.option("--confirm", "legacy_confirm", is_flag=True, default=False, hidden=True)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 @click.pass_context
-def renormalize_phones(ctx: click.Context, confirm: bool, as_json: bool) -> None:
-    """Re-key stored phone_e164 identifiers through the single canonical normalizer.
+def renormalize_phones(
+    ctx: click.Context, yes: bool, legacy_confirm: bool, as_json: bool
+) -> None:
+    """Re-key stored phone numbers through the current normalizer.
 
-    A documented, idempotent pre-v1 rebuild (RZI-014 #2): historical rows whose key was
-    produced by the old hand-rolled regex are re-keyed through normalize_phone_e164 so the
-    stored key equals what providers now emit. Idempotent — a second run is a no-op. Without
-    --confirm it is a dry-run (reports counts, writes nothing).
+    Rows keyed by an older normalizer are re-keyed so the stored key equals what imports now
+    produce. Running it twice changes nothing more. Without --yes it is a dry run (counts
+    only, writes nothing).
     """
+    confirm = yes or legacy_confirm
     import universal_contacts.storage as _storage
 
     db_path = ctx.obj.get("db") if ctx.obj else None
@@ -1190,7 +1262,7 @@ def renormalize_phones(ctx: click.Context, confirm: bool, as_json: bool) -> None
     if as_json:
         click.echo(_jdump(result, False))
         return
-    mode = "applied" if confirm else "dry-run (use --confirm to apply)"
+    mode = "applied" if confirm else "dry-run (use --yes to apply)"
     click.echo(f"phone re-normalization — {mode}:")
     click.echo(f"  scanned:              {counts['scanned']}")
     click.echo(f"  re-keyed:             {counts['rekeyed']}")
@@ -1201,23 +1273,28 @@ def renormalize_phones(ctx: click.Context, confirm: bool, as_json: bool) -> None
     if counts["cross_person_conflicts"]:
         click.echo(
             "  note: cross-person splits share one number across two canonicals — "
-            "review and merge with `universal-contacts accept` / `universal-contacts dupes`."
+            f"find them with `{_prog()} dupes` and merge with `{_prog()} same-person`."
         )
+    if not confirm:
+        _snapshot_hint(engine)
 
 
 @cli.command("repair-title-names")
-@click.option("--confirm", is_flag=True, default=False, help="Apply the repair (default: dry-run).")
+@click.option("--yes", is_flag=True, default=False, help="Apply the repair (default: dry run).")
+@click.option("--confirm", "legacy_confirm", is_flag=True, default=False, hidden=True)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 @click.pass_context
-def repair_title_names(ctx: click.Context, confirm: bool, as_json: bool) -> None:
-    """Remove calendar-title / encoded-blob name pollution from persons.
+def repair_title_names(
+    ctx: click.Context, yes: bool, legacy_confirm: bool, as_json: bool
+) -> None:
+    """Remove meeting titles and encoded blobs that were stored as people's names.
 
-    A documented, idempotent pre-v1 rebuild: EventKit falls back to the event
-    SUMMARY when a participant has no contact card, so meeting titles arrived as
-    person names. Deletes polluted name variants, renames affected persons from
-    their best remaining evidence, and rejects merge candidates keyed on a
-    polluted name. Without --confirm it is a dry-run (counts only, writes nothing).
+    A calendar can report an event's title where a participant has no contact card, so
+    meeting titles arrived as person names. Deletes those name variants, renames affected
+    people from their best remaining evidence, and rejects merge candidates keyed on such a
+    name. Without --yes it is a dry run (counts only, writes nothing).
     """
+    confirm = yes or legacy_confirm
     import universal_contacts.storage as _storage
 
     db_path = ctx.obj.get("db") if ctx.obj else None
@@ -1231,7 +1308,7 @@ def repair_title_names(ctx: click.Context, confirm: bool, as_json: bool) -> None
     if as_json:
         click.echo(_jdump(result, False))
         return
-    mode = "applied" if confirm else "dry-run (use --confirm to apply)"
+    mode = "applied" if confirm else "dry-run (use --yes to apply)"
     click.echo(f"title-name pollution repair — {mode}:")
     click.echo(f"  title variants found:       {counts['title_variants']}")
     click.echo(f"  encoded-blob variants:      {counts['blob_variants']}")
@@ -1239,29 +1316,188 @@ def repair_title_names(ctx: click.Context, confirm: bool, as_json: bool) -> None
     click.echo(f"  persons renamed:            {counts['persons_renamed']}")
     click.echo(f"  persons without a fallback: {counts['persons_unrenameable']}")
     click.echo(f"  merge candidates rejected:  {counts['merge_candidates_rejected']}")
+    if not confirm:
+        _snapshot_hint(engine)
+
+
+# ── Review: suggested duplicates ──────────────────────────────────────────────
+
+
+def _person_lines(card: dict[str, Any]) -> list[str]:
+    shown = card["identifiers"][:6]
+    extra = len(card["identifiers"]) - len(shown)
+    return [
+        card["preferred_name"] + ("  [you]" if card["is_owner"] else ""),
+        *(f"{i['type']}: {i['value']} ({i['source']})" for i in shown),
+        *([f"... and {extra} more"] if extra else []),
+        "sources: " + (", ".join(card["sources"]) or "none"),
+        f"id: {card['canonical_id'][:8]}",
+    ]
+
+
+def _echo_people(cards: list[dict[str, Any]]) -> None:
+    """Two records side by side; three or more as a numbered list."""
+    if len(cards) == 2:
+        left, right = _person_lines(cards[0]), _person_lines(cards[1])
+        width = max(len(line) for line in left) + 4
+        for a, b in itertools.zip_longest(left, right, fillvalue=""):
+            click.echo(f"  {a:<{width}}{b}".rstrip())
+        return
+    for number, card in enumerate(cards, start=1):
+        first, *rest = _person_lines(card)
+        click.echo(f"  {number}. {first}")
+        for line in rest:
+            click.echo(f"     {line}")
+
+
+def _confidence(view: dict[str, Any]) -> str:
+    return f"{view['confidence_percent']}% {view['confidence_label']}"
+
+
+def _echo_explanation(view: dict[str, Any], verbose: bool = False) -> None:
+    explanation = view["owner_explanation"]
+    you = "  (this looks like you)" if explanation["looks_like_owner"] else ""
+    click.echo(f"Confidence: {_confidence(view)}{you}")
+    for reason in explanation["reasons_for"]:
+        click.echo(f"  + {reason}")
+    for reason in explanation["reasons_against"]:
+        click.echo(f"  - {reason}")
+    for note in explanation["notes"]:
+        click.echo(f"  note: {note}")
+    evidence = view["reasons"].get("evidence", []) if verbose else []
+    if evidence:
+        click.echo("Scorer evidence:")
+        for line in evidence:
+            click.echo(
+                f"  {line['family']}.{line['level']}  weight {line['weight']:+.2f}  {line['why']}"
+            )
+
+
+def _echo_merged(receipt: dict[str, Any], name: str) -> None:
+    click.echo(f"Merged into {name} [{receipt['canonical_id'][:8]}].")
+    click.echo(f"To undo: {_prog()} undo-merge {receipt['merge_event_id']}")
 
 
 @cli.command("candidates")
+@click.option("--limit", type=click.IntRange(min=1), default=50, show_default=True)
+@click.option("--min-score", type=float, default=0.0, help="Only suggestions at or above this.")
+@click.option("--owner-only", is_flag=True, help='Only suggestions that "look like you".')
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
-def candidates(db_path: str | None, as_json: bool) -> None:
-    """List pending merge candidates for review."""
+def candidates(
+    limit: int, min_score: float, owner_only: bool, db_path: str | None, as_json: bool
+) -> None:
+    """List suggested duplicates: who, how confident, and why. `review` walks through them."""
     engine = _make_engine(db_path)
-    rows = engine.get_pending_candidates()
-
+    rows = review.open_candidates(engine, min_score=min_score, owner_only=owner_only)
+    views = [review.candidate_view(engine, row) for row in rows[:limit]]
     if as_json:
-        click.echo(_jdump(rows))
+        click.echo(_jdump(views))
+        return
+    if not views:
+        click.echo("No suggested duplicates.")
+        return
+    for view in views:
+        you = "  [you?]" if view["looks_like_owner"] else ""
+        later = "  (skipped earlier)" if view["status"] == "asked" else ""
+        click.echo(
+            f"[{view['id'][:8]}]  {_confidence(view)}{you}  "
+            f"{view['person_a']['preferred_name']} ↔ {view['person_b']['preferred_name']}"
+            f"  — {view['headline']}{later}"
+        )
+    click.echo(f"{len(views)} of {len(rows)} shown. Decide them one by one: {_prog()} review")
+
+
+@cli.command("explain")
+@click.argument("candidate_id")
+@click.option("--verbose", is_flag=True, help="Also show the scorer's own evidence lines.")
+@click.option("--db", "db_path", default=None, help="Override DB path.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def explain(candidate_id: str, verbose: bool, db_path: str | None, as_json: bool) -> None:
+    """Show one suggested duplicate: both records and why they might be one person.
+
+    CANDIDATE_ID is the ID from `candidates` (the first 8 characters are enough).
+    """
+    engine = _make_engine(db_path)
+    try:
+        candidate_id = review.resolve_candidate_id(engine, candidate_id)
+        view = review.candidate_view(engine, engine.explain_match(candidate_id))
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
+    if as_json:
+        click.echo(_jdump(view))
+        return
+    _echo_people([view["person_a"], view["person_b"]])
+    _echo_explanation(view, verbose)
+    if view["status"] in review.OPEN_STATUSES:
+        click.echo(f"Same person: {_prog()} merge {view['id'][:8]}")
+        click.echo(f"Not the same: {_prog()} veto {view['id'][:8]}")
     else:
-        if not rows:
-            click.echo("No pending merge candidates.")
+        click.echo(f"Already decided: {view['status']}.")
+
+
+def _merge_candidate(
+    candidate_id: str,
+    db_path: str | None,
+    as_json: bool,
+    *,
+    yes: bool,
+    dry_run: bool = False,
+    name: str | None = None,
+    status: str = "merged",
+) -> None:
+    engine = _make_engine(db_path)
+    try:
+        candidate_id = review.resolve_candidate_id(engine, candidate_id)
+        view = review.candidate_view(engine, review.open_candidate(engine, candidate_id))
+        preview = preview_merge(engine, view["a_canonical_id"], view["b_canonical_id"])
+        if dry_run:
+            click.echo(_jdump({"dry_run": True, **preview}) if as_json else preview["summary"])
             return
-        click.echo(f"{len(rows)} pending candidates:")
-        for row in rows:
-            cid = row["id"]
-            score = row["score"]
-            a = row["a_canonical_id"]
-            b = row["b_canonical_id"]
-            click.echo(f"  [{cid}] score={score:.3f}  {a} ↔ {b}")
+        if not yes and not as_json:
+            _echo_people([view["person_a"], view["person_b"]])
+            _echo_explanation(view)
+            click.echo(preview["summary"])
+        if not _confirmed("Merge them?", yes, as_json):
+            raise click.ClickException("Not merged.")
+        receipt = review.accept_candidate(
+            engine,
+            candidate_id,
+            preview["confirmation_token"] or "",
+            source="cli",
+            preferred_name=name,
+        )
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
+    if as_json:
+        click.echo(
+            _jdump({"status": status, "winner_canonical_id": receipt["canonical_id"], **receipt})
+        )
+    else:
+        _echo_merged(receipt, name or preview["result_name"])
+
+
+@cli.command("merge")
+@click.argument("candidate_id")
+@click.option("--yes", is_flag=True, help="Merge without asking (scripts).")
+@click.option("--dry-run", is_flag=True, help="Show what would happen; change nothing.")
+@click.option("--name", default=None, help="Name for the merged person (default: the kept one).")
+@click.option("--db", "db_path", default=None, help="Override DB path.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def merge(
+    candidate_id: str,
+    yes: bool,
+    dry_run: bool,
+    name: str | None,
+    db_path: str | None,
+    as_json: bool,
+) -> None:
+    """Merge one suggested duplicate, after showing both records and asking.
+
+    CANDIDATE_ID is the ID from `candidates` (the first 8 characters are enough). The merge can
+    be undone with `undo-merge`.
+    """
+    _merge_candidate(candidate_id, db_path, as_json, yes=yes, dry_run=dry_run, name=name)
 
 
 @cli.command("accept")
@@ -1269,49 +1505,237 @@ def candidates(db_path: str | None, as_json: bool) -> None:
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def accept(candidate_id: str, db_path: str | None, as_json: bool) -> None:
-    """Accept a pending merge candidate."""
-    from universal_contacts.errors import CandidateNotFoundError, InvalidCandidateStateError
-
-    engine = _make_engine(db_path)
-    try:
-        winner = engine.accept_merge(candidate_id, source="cli")
-    except CandidateNotFoundError:
-        click.echo(f"Candidate not found: {candidate_id}", err=True)
-        sys.exit(1)
-    except InvalidCandidateStateError as exc:
-        click.echo(f"Invalid state: {exc}", err=True)
-        sys.exit(1)
-
-    result = {"status": "accepted", "winner_canonical_id": str(winner.value)}
-    if as_json:
-        click.echo(_jdump(result))
-    else:
-        click.echo(f"Merged → winner: {winner.value!s}")
+    """Merge a suggested duplicate without asking (same as `merge --yes`)."""
+    _merge_candidate(candidate_id, db_path, as_json, yes=True, status="accepted")
 
 
-@cli.command("reject")
-@click.argument("candidate_id")
+@cli.command("veto")
+@click.argument("candidate_ids", nargs=-1)
+@click.option("--below", type=float, help="Also reject every open suggestion scoring under this.")
+@click.option("--yes", is_flag=True, help="With --below: reject without asking (scripts).")
+@click.option("--dry-run", is_flag=True, help="List what would be rejected; change nothing.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
-def reject(candidate_id: str, db_path: str | None, as_json: bool) -> None:
-    """Reject a pending merge candidate (inserts veto)."""
-    from universal_contacts.errors import CandidateNotFoundError, InvalidCandidateStateError
+def veto(
+    candidate_ids: tuple[str, ...],
+    below: float | None,
+    yes: bool,
+    dry_run: bool,
+    db_path: str | None,
+    as_json: bool,
+) -> None:
+    """Mark suggested duplicates as different people, so they are never suggested again.
 
+    Give one or more candidate IDs from `candidates`, or `--below SCORE` to clear the
+    low-confidence tail in one go (it lists the pairs and asks first).
+    """
     engine = _make_engine(db_path)
+    ids = [review.resolve_candidate_id(engine, candidate_id) for candidate_id in candidate_ids]
+    if below is not None:
+        ids += [
+            row["id"]
+            for row in review.open_candidates(engine)
+            if row["score"] < below and row["id"] not in ids
+        ]
+    if not ids and below is None:
+        raise click.UsageError("Give one or more candidate IDs, or --below SCORE.")
     try:
-        engine.reject_merge(candidate_id)
-    except CandidateNotFoundError:
-        click.echo(f"Candidate not found: {candidate_id}", err=True)
-        sys.exit(1)
-    except InvalidCandidateStateError as exc:
-        click.echo(f"Invalid state: {exc}", err=True)
-        sys.exit(1)
-
-    result = {"status": "rejected", "candidate_id": candidate_id}
+        views = [review.candidate_view(engine, engine.explain_match(i)) for i in ids]
+        pairs = [
+            f"{view['person_a']['preferred_name']} ↔ {view['person_b']['preferred_name']}"
+            f"  [{view['id'][:8]}]  {_confidence(view)}"
+            for view in views
+        ]
+        bulk = below is not None and not yes and bool(ids)
+        if not as_json and (dry_run or bulk):
+            for pair in pairs:
+                click.echo(f"  {pair}")
+        if dry_run:
+            click.echo(
+                _jdump({"dry_run": True, "candidate_ids": ids})
+                if as_json
+                else f"Would mark {len(ids)} pair(s) as different people."
+            )
+            return
+        if bulk and not _confirmed(
+            f"Mark these {len(ids)} pair(s) as different people?", yes, as_json
+        ):
+            raise click.ClickException("Nothing rejected.")
+        for candidate_id in ids:
+            engine.reject_merge(candidate_id)
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
+    result: dict[str, Any] = {"status": "rejected", "candidate_ids": ids}
+    if len(ids) == 1:
+        result["candidate_id"] = ids[0]
     if as_json:
         click.echo(_jdump(result))
     else:
-        click.echo(f"Rejected and vetoed: {candidate_id}")
+        for pair in pairs:
+            click.echo(f"  {pair}")
+        click.echo(f"Marked {len(ids)} pair(s) as different people.")
+
+
+_PAIR_KEYS = "[m] same person, merge  [d] not the same  [s] skip"
+_GROUP_KEYS = "[d] all different  [p] pair by pair  [s] skip"
+_GROUP_BLOCKED = (
+    "You marked two of these as different people earlier, so they cannot all be merged. "
+    "Decide them pair by pair."
+)
+
+
+def _key(prompt: str, valid: str) -> str:
+    """One keypress. End of input counts as quit, so a script cannot spin."""
+    while True:
+        click.echo(prompt + "  [?] details  [q] quit: ", nl=False)
+        key = click.getchar().lower()
+        click.echo()
+        if key == "":
+            return "q"
+        if key in valid + "?q":
+            return key
+        click.echo(f"Press one of: {' '.join(valid + '?q')}")
+
+
+def _merge_group(engine: PeopleEngine, people: list[str]) -> list[dict[str, Any]]:
+    """Merge every record of a group into one, each step its own undoable merge."""
+    survivor, receipts = people[0], []
+    for other in people[1:]:
+        preview = preview_merge(engine, survivor, other)
+        receipt = confirm_merge(
+            engine, survivor, other, str(preview["confirmation_token"]), source="cli"
+        )
+        receipts.append(receipt)
+        survivor = receipt["canonical_id"]
+        click.echo(f"Merged {preview['merge']['preferred_name']} into "
+                   f"{preview['keep']['preferred_name']}. "
+                   f"To undo: {_prog()} undo-merge {receipt['merge_event_id']}")
+    return receipts
+
+
+@cli.command("review")
+@click.option("--min-score", type=float, default=0.0, help="Only suggestions at or above this.")
+@click.option("--owner-only", is_flag=True, help='Only suggestions that "look like you".')
+@click.option("--db", "db_path", default=None, help="Override DB path.")
+@click.option("--json", "as_json", is_flag=True, default=False, help="List the queue as JSON.")
+def review_cmd(min_score: float, owner_only: bool, db_path: str | None, as_json: bool) -> None:
+    """Go through suggested duplicates, one decision at a time.
+
+    Shows both records, why they might be one person, and how confident the match is, then
+    takes one key: same person (merge), not the same, or skip. Records that chain together
+    (three or more of one person) are one decision. "This looks like you" comes first, then the
+    most confident. A skipped suggestion comes back after everything you have not seen yet.
+    Every merge can be undone (`undo-merge`, or `u` right after it).
+    """
+    engine = _make_engine(db_path)
+
+    def queue_now() -> list[dict[str, Any]]:
+        return review.open_candidates(engine, min_score=min_score, owner_only=owner_only)
+
+    queue = review.cluster_candidates(queue_now())
+    if as_json:
+        click.echo(
+            _jdump([[review.candidate_view(engine, row) for row in group] for group in queue])
+        )
+        return
+    if not queue:
+        click.echo("Nothing to review.")
+        return
+    done = {"merged": 0, "different": 0, "skipped": 0}
+    last_event: str | None = None
+    while queue:
+        still_open = {row["id"] for row in queue_now()}
+        group = [row for row in queue.pop(0) if row["id"] in still_open]
+        if not group:
+            continue  # decided as part of an earlier group
+        views = [review.candidate_view(engine, row) for row in group]
+        cards = {
+            card["canonical_id"]: card
+            for view in views
+            for card in (view["person_a"], view["person_b"])
+        }
+        remaining = len(still_open) - len(group)
+        click.echo(f"\n── {len(cards)} records, {remaining} more suggestion(s) after this ──")
+        _echo_people(list(cards.values()))
+        pair = len(group) == 1
+        keys, prompt, other_name = "mds", _PAIR_KEYS, ""
+        if pair:
+            _echo_explanation(views[0])
+            preview = preview_merge(engine, *cards)
+            click.echo(preview["blocked"] or preview["summary"])
+            if preview["merge"]["preferred_name"] != preview["keep"]["preferred_name"]:
+                other_name = preview["merge"]["preferred_name"]
+                keys, prompt = keys + "n", prompt + f'  [n] merge, name it "{other_name}"'
+        else:
+            for view in views:
+                click.echo(
+                    f"  {view['person_a']['preferred_name']} ↔ "
+                    f"{view['person_b']['preferred_name']}: {_confidence(view)}"
+                    f" — {view['headline']}"
+                )
+            # One refused pair would leave the group half merged: offer the merge only if none.
+            if any(
+                preview_merge(engine, a, b)["blocked"]
+                for a, b in itertools.combinations(cards, 2)
+            ):
+                click.echo(_GROUP_BLOCKED)
+                keys, prompt = "dps", _GROUP_KEYS
+            else:
+                keys, prompt = "mdps", "[m] all one person, merge  " + _GROUP_KEYS
+        if last_event:
+            keys, prompt = keys + "u", prompt + "  [u] undo last merge"
+        key = _key(prompt, keys)
+        if key == "q":
+            break
+        try:
+            if key == "?":
+                for view in views:
+                    _echo_explanation(view, verbose=True)
+                queue.insert(0, group)
+            elif key == "u":
+                undo = engine.preview_undo(str(last_event))
+                engine.undo_merge(str(last_event), str(undo["confirmation_token"]), source="cli")
+                click.echo(
+                    "Undone. Those two are now marked as different people; "
+                    f"`{_prog()} same-person A B --override-veto` merges them after all."
+                )
+                done["merged"] -= 1
+                last_event = None
+                queue.insert(0, group)
+            elif key == "p":
+                queue[0:0] = [[row] for row in group]
+            elif key == "s":
+                for row in group:
+                    engine.defer_candidate(row["id"])
+                done["skipped"] += 1
+                click.echo("Skipped. It comes back after the suggestions you have not seen.")
+            elif key == "d":
+                for row in group:
+                    engine.reject_merge(row["id"])
+                done["different"] += 1
+                click.echo("Marked as different people. They will not be suggested again.")
+            elif pair:
+                receipt = review.accept_candidate(
+                    engine,
+                    group[0]["id"],
+                    str(preview["confirmation_token"]),
+                    source="cli",
+                    preferred_name=other_name if key == "n" else None,
+                )
+                _echo_merged(receipt, other_name if key == "n" else preview["result_name"])
+                last_event = receipt["merge_event_id"]
+                done["merged"] += 1
+            else:
+                last_event = _merge_group(engine, list(cards))[-1]["merge_event_id"]
+                done["merged"] += 1
+        except UniversalContactsError as exc:
+            action = review.error_payload(exc, "cli", _prog())["details"]["user_action"]
+            click.echo(f"Not done: {exc} {action}")
+    click.echo(
+        f"\nMerged {done['merged']}, marked {done['different']} as different, "
+        f"skipped {done['skipped']}. {len(queue_now())} suggestion(s) left."
+    )
+    click.echo(f"See or undo merges: {_prog()} merges")
 
 
 @cli.command("review-queue")
@@ -1373,7 +1797,7 @@ def review_queue(ctx: click.Context, queue_type: str, db_path: str | None, as_js
             if queue_type == "sphere":
                 click.echo(
                     "Sphere review needs the relationship graph. "
-                    "Run under the backplane: `universal-contacts review-queue --type sphere`.",
+                    "Only a host application supplies it.",
                     err=True,
                 )
         else:
@@ -1418,47 +1842,22 @@ def review_queue(ctx: click.Context, queue_type: str, db_path: str | None, as_js
                 )
 
 
-@cli.command("merge")
-@click.argument("candidate_id")
-@click.option("--db", "db_path", default=None, help="Override DB path.")
-@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
-def merge(candidate_id: str, db_path: str | None, as_json: bool) -> None:
-    """Accept and merge a pending merge candidate."""
-    from universal_contacts.errors import CandidateNotFoundError, InvalidCandidateStateError
-
-    engine = _make_engine(db_path)
-    try:
-        winner = engine.accept_merge(candidate_id, source="cli")
-    except CandidateNotFoundError:
-        click.echo(f"Candidate not found: {candidate_id}", err=True)
-        sys.exit(1)
-    except InvalidCandidateStateError as exc:
-        click.echo(f"Invalid state: {exc}", err=True)
-        sys.exit(1)
-
-    result = {"status": "merged", "winner_canonical_id": str(winner.value)}
-    if as_json:
-        click.echo(_jdump(result))
-    else:
-        click.echo(f"Merged → winner: {winner.value!s}")
-
-
 @cli.command("rescore-candidates")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option(
-    "--apply",
-    "apply",
-    is_flag=True,
-    default=False,
-    help="Write the result. Without it nothing changes (dry run).",
+    "--yes", is_flag=True, default=False, help="Write the result. Without it: a dry run."
 )
+@click.option("--apply", "legacy_apply", is_flag=True, default=False, hidden=True)
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
-def rescore_candidates(db_path: str | None, apply: bool, as_json: bool) -> None:
+def rescore_candidates(
+    db_path: str | None, yes: bool, legacy_apply: bool, as_json: bool
+) -> None:
     """Re-score pending review candidates with the current match model.
 
     Candidates queued by an older scorer that the current one would not queue are retired as
-    'superseded' (history kept). Dry run unless --apply. Never merges anyone.
+    'superseded' (history kept). Dry run unless --yes. Never merges anyone.
     """
+    apply = yes or legacy_apply
     engine = _make_engine(db_path)
     summary = engine.rescore_merge_candidates(apply=apply)
     if as_json:
@@ -1472,7 +1871,8 @@ def rescore_candidates(db_path: str | None, apply: bool, as_json: bool) -> None:
     for level, count in sorted(summary["retired_by_name_level"].items()):
         click.echo(f"  {level}: {count}")
     if not apply:
-        click.echo("Dry run — pass --apply to write.")
+        click.echo("Dry run — pass --yes to write.")
+        _snapshot_hint(engine)
 
 
 @cli.command("rescore")
@@ -1516,31 +1916,37 @@ def rescore(db_path: str | None, as_json: bool) -> None:
 
 
 @cli.command("rebuild")
-@click.option("--yes", "confirmed", is_flag=True, default=False, help="Skip confirmation prompt.")
+@click.option("--yes", "confirmed", is_flag=True, default=False, help="Delete without asking.")
+@click.option("--dry-run", is_flag=True, help="Report what would be deleted; change nothing.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
-def rebuild(confirmed: bool, db_path: str | None) -> None:
-    """Flush all person data and prepare for a clean re-sync.
+@click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
+def rebuild(confirmed: bool, dry_run: bool, db_path: str | None, as_json: bool) -> None:
+    """Delete every person, identifier, merge and candidate, ready for a clean re-import.
 
-    Deletes all persons, identifiers, merge history, and candidates.
-    Run 'universal-contacts sync' after to rebuild from sources.
+    This cannot be undone. Take a snapshot first, then run `sync` or `import` afterwards.
     """
     import universal_contacts.storage as _storage
 
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
 
-    person_count = _storage.count_persons(conn)
-    identifier_count = _storage.count_identifiers(conn)
-
-    if not confirmed:
-        click.echo(
-            f"This will delete {person_count} persons and {identifier_count} identifiers "
-            f"and ALL merge history.",
-        )
-        answer = click.prompt("Type 'yes' to continue", default="no")
-        if answer.strip().lower() != "yes":
-            click.echo("Aborted.")
-            return
+    counts = {
+        "persons": _storage.count_persons(conn),
+        "identifiers": _storage.count_identifiers(conn),
+    }
+    warning = (
+        f"This will delete {counts['persons']} persons and {counts['identifiers']} identifiers "
+        "and ALL merge history."
+    )
+    if dry_run:
+        click.echo(_jdump({"dry_run": True, **counts}) if as_json else f"Dry run. {warning}")
+        return
+    if not confirmed and not as_json:
+        click.echo(warning)
+        _snapshot_hint(engine)
+    if not _confirmed("Delete everything?", confirmed, as_json):
+        click.echo("Aborted.")
+        return
 
     with conn:
         # Delete in FK-safe order
@@ -1561,8 +1967,11 @@ def rebuild(confirmed: bool, db_path: str | None) -> None:
 
     conn.execute("VACUUM")
 
-    click.echo(f"Flushed {person_count} persons, {identifier_count} identifiers.")
-    click.echo("Run 'universal-contacts sync' to rebuild from sources.")
+    if as_json:
+        click.echo(_jdump({"deleted": counts}))
+        return
+    click.echo(f"Flushed {counts['persons']} persons, {counts['identifiers']} identifiers.")
+    click.echo(f"Run '{_prog()} sync' or '{_prog()} import' to rebuild from sources.")
 
 
 @cli.command("history")
@@ -1575,8 +1984,8 @@ def history(canonical_id: str, db_path: str | None, as_json: bool) -> None:
     CANONICAL_ID may be a canonical ID or prefix (a merged-away person's too), an email, a
     phone, or an exact name. Displays every merge this person was party to — who was
     absorbed, when, by what, with what confidence — and each event's ID. Pass an event ID
-    marked [undoable] to 'universal-contacts undo-merge' to reverse that merge exactly;
-    'universal-contacts split' carves selected identifiers off instead.
+    marked [undoable] to `undo-merge` to reverse that merge exactly; `split` carves selected
+    identifiers off instead.
     """
     import universal_contacts.storage as _storage
     from universal_contacts.errors import AmbiguousReferenceError, PersonNotFoundError
@@ -1587,7 +1996,7 @@ def history(canonical_id: str, db_path: str | None, as_json: bool) -> None:
     try:
         cid = engine.require_person_id(canonical_id)
     except AmbiguousReferenceError as exc:
-        raise click.ClickException(str(exc)) from exc
+        _fail(exc, as_json)
     except PersonNotFoundError:
         # A merged-away person is not an active reference, but their history is the point.
         cid = _resolve_canonical(conn, canonical_id)
@@ -1635,13 +2044,13 @@ def history(canonical_id: str, db_path: str | None, as_json: bool) -> None:
 def merges_cmd(reference: str | None, limit: int, as_json: bool) -> None:
     """List recent merges, newest first: who was merged into whom, by what, and its status.
 
-    Use an event ID with 'universal-contacts undo-merge' to reverse that merge.
+    Use an event ID with `undo-merge` to reverse that merge.
     """
     engine = _make_engine()
     try:
         merges = engine.list_merges(reference, limit=limit)
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
+        _fail(exc, as_json)
     if as_json:
         click.echo(_jdump(merges))
         return
@@ -1667,31 +2076,40 @@ def merges_cmd(reference: str | None, limit: int, as_json: bool) -> None:
 @click.argument("event_id")
 @click.option("--reason", default="Owner undid merge", show_default=True, help="Why (recorded).")
 @click.option("--yes", is_flag=True, help="Undo without asking (scripts).")
+@click.option("--dry-run", is_flag=True, help="Show what would return; change nothing.")
 @click.option("--json", "as_json", is_flag=True, help="Output JSON.")
-def undo_merge_cmd(event_id: str, reason: str, yes: bool, as_json: bool) -> None:
+def undo_merge_cmd(event_id: str, reason: str, yes: bool, dry_run: bool, as_json: bool) -> None:
     """Undo one merge exactly, after showing what will be restored.
 
-    EVENT_ID comes from 'universal-contacts merges' or 'history'. The merged-away person
-    returns with exactly the identifiers that came from them; the two are then marked as
-    different people so a later import does not merge them again.
+    EVENT_ID comes from `merges` or `history`. The merged-away person returns with exactly
+    the identifiers that came from them; the two are then marked as different people so a
+    later import does not merge them again.
     """
     engine = _make_engine()
     try:
-        preview = engine.preview_undo(event_id)
+        preview = review.reword(engine.preview_undo(event_id), "cli", _prog())
         if preview["blocked"]:
+            if as_json:
+                click.echo(_jdump(preview))
+                sys.exit(1)
             actions = "".join(f"\n  {c['code']}: {c['user_action']}" for c in preview["conflicts"])
             raise click.ClickException(f"Not undone: {preview['blocked']}{actions}")
+        if dry_run and as_json:
+            click.echo(_jdump({"dry_run": True, **preview}))
+            return
         if not as_json:
             click.echo(preview["summary"])
             for identifier in preview["identifiers_returning"]:
                 click.echo(f"    returns: {identifier}")
-        if not yes and not click.confirm("Undo this merge?", default=False):
+        if dry_run:
+            return
+        if not _confirmed("Undo this merge?", yes, as_json):
             raise click.ClickException("Not undone.")
         result = engine.undo_merge(
             event_id, preview["confirmation_token"], source="cli", reason=reason
         )
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
+        _fail(exc, as_json)
     click.echo(
         _jdump(result)
         if as_json
@@ -1701,61 +2119,71 @@ def undo_merge_cmd(event_id: str, reason: str, yes: bool, as_json: bool) -> None
 
 
 @cli.command("split")
-@click.argument("canonical_id")
-@click.argument("contact_ids", nargs=-1, required=True)
+@click.argument("reference")
+@click.argument("ids", nargs=-1, required=True)
 @click.option("--identifier-rows", is_flag=True, help="Interpret arguments as identifier row IDs.")
+@click.option("--yes", is_flag=True, help="Split without asking (scripts).")
+@click.option("--dry-run", is_flag=True, help="Show what would move; change nothing.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output JSON.")
 def split_cmd(
-    canonical_id: str,
-    contact_ids: tuple[str, ...],
+    reference: str,
+    ids: tuple[str, ...],
+    identifier_rows: bool,
+    yes: bool,
+    dry_run: bool,
     db_path: str | None,
     as_json: bool,
-    identifier_rows: bool,
 ) -> None:
-    """Peel source contact IDs off a canonical into a new separate person.
+    """Move some of a person's identifiers to a new, separate person.
 
-    Use 'universal-contacts history <id>' first to see which contact_ids were merged
-    in and what you'd be splitting off. Automatically inserts veto pairs so
-    the split records will not re-merge on the next rescore or sync.
-
-    Example:
-        universal-contacts split cb5ddaba apple_contact_id_abc123
-
+    REFERENCE is a canonical ID (or its first 8 characters), email, phone, or exact name.
+    IDS are source contact IDs (see `history`), or with --identifier-rows the row IDs that
+    `show` lists. The two people are then kept apart: a later import or review will not merge
+    them again.
     """
-    from universal_contacts.errors import InvalidSplitError, PersonNotFoundError
-
     engine = _make_engine(db_path)
-    conn = engine._conn_or_raise()
-
-    cid = _resolve_canonical(conn, canonical_id)
-
+    person = _person(engine, reference, as_json)
+    cid = str(person.canonical_id)
+    rows = {row["id"]: row for row in engine.list_identifier_rows(cid)}
+    moving = [
+        f"{rows[i]['identifier_type']}:{rows[i]['value']}" if identifier_rows and i in rows else i
+        for i in ids
+    ]
+    summary = (
+        f"Split {len(ids)} {'identifier' if identifier_rows else 'source contact'}(s) off "
+        f"{person.preferred_name!r} into a new person: {', '.join(moving)}."
+    )
+    if dry_run:
+        click.echo(_jdump({"dry_run": True, "original_id": cid, "moving": moving})
+                   if as_json else f"Dry run. {summary}")
+        return
+    if not yes and not as_json:
+        click.echo(summary)
+    if not _confirmed("Split them off?", yes, as_json):
+        raise click.ClickException("Not split.")
     try:
         if identifier_rows:
             new_id, _ = engine.merge_persons_split_person(
-                cid, list(contact_ids), "Owner split", "cli", strict=True,
+                cid, list(ids), "Owner split", "cli", strict=True,
             )
         else:
-            new_id = engine.split_person(cid, list(contact_ids))
-    except PersonNotFoundError:
-        click.echo(f"No person found with canonical ID: {cid}", err=True)
-        sys.exit(1)
-    except InvalidSplitError as exc:
-        click.echo(f"Cannot split: {exc}", err=True)
-        sys.exit(1)
+            new_id = engine.split_person(cid, list(ids))
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
 
     result = {
         "original_id": cid,
         "new_id": new_id,
-        "split_contact_ids": list(contact_ids),
+        "split_contact_ids": list(ids),
         "veto_inserted": True,
     }
 
     if as_json:
         click.echo(_jdump(result))
     else:
-        click.echo(f"Split off → new canonical [{new_id[:8]}…]")
-        click.echo("Veto inserted — will not re-merge on rescore/sync")
+        click.echo(f"Split off → new person [{new_id[:8]}…]")
+        click.echo("The two are kept apart: they will not be merged again on import or review.")
 
 
 # ── correct ───────────────────────────────────────────────────────────────────
@@ -1765,7 +2193,7 @@ def split_cmd(
 @click.argument("person_id")
 @click.argument("field", type=click.Choice(["preferred_name"]))
 @click.argument("value")
-@click.option("--reason", required=True, help="Reason for this correction.")
+@click.option("--reason", default="Owner correction", show_default=True, help="Why (recorded).")
 @click.option("--source", default="admin", show_default=True, help="Source label for audit.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
@@ -1778,17 +2206,13 @@ def correct_cmd(
     db_path: str | None,
     as_json: bool,
 ) -> None:
-    """Apply a field correction to a person."""
-    from universal_contacts.errors import PersonNotFoundError
-
+    """Apply a field correction to a person (for example, a new preferred name)."""
     engine = _make_engine(db_path)
-    conn = engine._conn_or_raise()
-    cid = _resolve_canonical(conn, person_id)
     try:
+        cid = engine.require_person_id(person_id)
         correction_id = engine.correct_person(cid, field, value, reason, source)
-    except PersonNotFoundError as exc:
-        click.echo(f"Error: {exc}", err=True)
-        sys.exit(1)
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
 
     if as_json:
         click.echo(_jdump({"correction_id": correction_id}))
@@ -1806,7 +2230,7 @@ def correct_cmd(
     type=click.Choice(["email", "phone_e164", "slack_uid", "github_handle", "linkedin_url"]),
 )
 @click.argument("value")
-@click.option("--reason", required=True, help="Reason for adding this identifier.")
+@click.option("--reason", default="Added by owner", show_default=True, help="Why (recorded).")
 @click.option("--source", default="admin", show_default=True, help="Source label for audit.")
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--json", "as_json", is_flag=True, default=False, help="Output as JSON.")
@@ -1821,12 +2245,11 @@ def add_identifier_cmd(
 ) -> None:
     """Add an identifier to a person."""
     engine = _make_engine(db_path)
-    conn = engine._conn_or_raise()
-    cid = _resolve_canonical(conn, person_id)
+    cid = str(_person(engine, person_id, as_json).canonical_id)
     try:
         correction_id = engine.add_identifier(cid, identifier_type, value, reason, source)
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
+        _fail(exc, as_json)
 
     if as_json:
         click.echo(_jdump({"correction_id": correction_id}))
@@ -1847,7 +2270,7 @@ def name_variants_cmd(canonical_id: str, db_path: str | None, as_json: bool) -> 
 
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
-    cid = _resolve_canonical(conn, canonical_id)
+    cid = str(_person(engine, canonical_id, as_json).canonical_id)
     rows = _storage.get_name_variants(conn, cid)
 
     if as_json:
@@ -1935,8 +2358,16 @@ def search_people(query: str, limit: int, as_json: bool) -> None:
 @click.argument("path", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--format", "format", type=click.Choice(["json", "csv", "vcard"]))
 @click.option("--source", default="file_import", show_default=True)
-def import_cmd(path: Path, format: ContactFormat | None, source: str) -> None:
-    """Import a CSV, JSON, or vCard file."""
+@click.option("--dry-run", is_flag=True, help="Check the file and report; write nothing.")
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def import_cmd(
+    path: Path, format: ContactFormat | None, source: str, dry_run: bool, as_json: bool
+) -> None:
+    """Import a CSV, JSON, or vCard file.
+
+    A record sharing an email or phone with someone already here joins that person; everything
+    else is added, and look-alikes go to `review`. Nothing merges on a name alone.
+    """
     if format is None:
         format = {".json": "json", ".csv": "csv", ".vcf": "vcard", ".vcard": "vcard"}.get(
             path.suffix.lower()
@@ -1944,14 +2375,39 @@ def import_cmd(path: Path, format: ContactFormat | None, source: str) -> None:
     if format is None:
         raise click.UsageError("Supply --format json, csv, or vcard for this file.")
     engine = _make_engine()
+    region, now = engine.default_phone_region, engine._get_now_dt()
     try:
-        result = import_contacts(
-            engine, path.read_text(encoding="utf-8-sig"), format,
-            source=source, now=engine._get_now_dt(), default_phone_region=engine.default_phone_region,
-        )
-    except (OSError, UnicodeError, UniversalContactsError, sqlite3.Error) as exc:
+        content = path.read_text(encoding="utf-8-sig")
+        if dry_run:
+            result = preview_import(engine, content, format, now=now, default_phone_region=region)
+        else:
+            before = engine.health()["person_count"]
+            result = import_contacts(
+                engine, content, format, source=source, now=now, default_phone_region=region
+            )
+    except UniversalContactsError as exc:
+        _fail(exc, as_json)
+    except (OSError, UnicodeError, sqlite3.Error) as exc:
         raise click.ClickException(str(exc)) from exc
-    click.echo(_jdump(result))
+    if as_json:
+        click.echo(_jdump(result))
+    elif dry_run:
+        click.echo(
+            f"Dry run: {result['records']} contact(s) are valid. {result['would_match_existing']} "
+            f"share an email or phone with someone already here; {result['would_create']} are "
+            "new. Nothing was written."
+        )
+        _snapshot_hint(engine)
+    else:
+        after = engine.health()
+        click.echo(
+            f"Imported {result['records_imported']} contact(s): "
+            f"{max(after['person_count'] - before, 0)} new people, "
+            f"{after['person_count']} in all."
+        )
+        click.echo(
+            f"{after['pending_candidates']} suggested duplicate(s) to review: {_prog()} review"
+        )
 
 
 @cli.command("export")
@@ -1962,7 +2418,7 @@ def export_cmd(format: ContactFormat) -> None:
     try:
         result = export_contacts(_make_engine().get_all_known(), format)
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
+        _fail(exc)
     click.echo(result, nl=not result.endswith("\n"))
 
 
@@ -1970,26 +2426,48 @@ def export_cmd(format: ContactFormat) -> None:
 @click.argument("person_a")
 @click.argument("person_b")
 @click.option("--yes", is_flag=True, help="Merge without asking (scripts).")
+@click.option("--dry-run", is_flag=True, help="Show what would happen; change nothing.")
 @click.option(
     "--override-veto",
     is_flag=True,
     help="Merge even though you marked these as different people or un-merged them before.",
 )
+@click.option("--name", default=None, help="Name for the merged person (default: the kept one).")
 @click.option("--json", "as_json", is_flag=True, help="Output JSON.")
 def same_person_cmd(
-    person_a: str, person_b: str, yes: bool, override_veto: bool, as_json: bool
+    person_a: str,
+    person_b: str,
+    yes: bool,
+    dry_run: bool,
+    override_veto: bool,
+    name: str | None,
+    as_json: bool,
 ) -> None:
     """Merge two people you know are the same, after showing what will happen.
 
-    PERSON_A and PERSON_B may be a canonical ID, email, phone, or exact name or alias.
+    PERSON_A and PERSON_B may be a canonical ID, email, phone, or exact name or alias. The
+    merge can be undone with `undo-merge`.
     """
-    from universal_contacts.same_person import confirm_merge, preview_merge
-
     engine = _make_engine()
     try:
         preview = preview_merge(engine, person_a, person_b, override_veto=override_veto)
         if preview["blocked"]:
-            raise click.ClickException(f"Not merged: {preview['blocked']}")
+            earlier = preview_merge(engine, person_a, person_b, override_veto=True)
+            reasons = (earlier.get("veto_override") or {}).get("reasons", [])
+            raise MergeError(
+                f"Not merged: {preview['blocked']}"
+                + (f" Earlier decision: {'; '.join(reasons)}." if reasons else ""),
+                details={
+                    "step": "same_person",
+                    "veto_reasons": reasons,
+                    "user_action": "Re-run with --override-veto to merge them anyway."
+                    if reasons
+                    else "Nothing to merge.",
+                },
+            )
+        if dry_run and as_json:
+            click.echo(_jdump({"dry_run": True, **preview}))
+            return
         if not as_json:
             click.echo(preview["summary"])
             for role in ("keep", "merge"):
@@ -1997,7 +2475,9 @@ def same_person_cmd(
                 click.echo(f"  {role + ':':<6} {person['preferred_name']}  [{person['canonical_id']}]")
             for identifier in preview["identifiers_moving"]:
                 click.echo(f"    moves: {identifier}")
-        if not yes and not click.confirm("Merge them?", default=False):
+        if dry_run:
+            return
+        if not _confirmed("Merge them?", yes, as_json):
             raise click.ClickException("Not merged.")
         result = confirm_merge(
             engine,
@@ -2007,25 +2487,38 @@ def same_person_cmd(
             source="cli",
             override_veto=override_veto,
         )
+        if name:
+            engine.correct_person(
+                result["canonical_id"], "preferred_name", name,
+                "Owner chose this name at merge", "cli",
+            )
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
-    click.echo(_jdump(result) if as_json else f"Merged into {result['canonical_id']}")
+        _fail(exc, as_json)
+    if as_json:
+        click.echo(_jdump(result))
+    else:
+        _echo_merged(result, name or preview["result_name"])
 
 
 @cli.command("set-owner")
 @click.argument("reference")
-@click.option("--confirm", is_flag=True, help="Confirm this change of owner.")
-def set_owner(reference: str, confirm: bool) -> None:
-    """Confirm an active canonical person as the owner."""
-    if not confirm:
-        raise click.UsageError("Use --confirm to set the owner.")
+@click.option("--yes", is_flag=True, help="Set the owner without asking (scripts).")
+@click.option("--confirm", "legacy_confirm", is_flag=True, hidden=True)
+@click.option("--json", "as_json", is_flag=True, help="Output JSON.")
+def set_owner(reference: str, yes: bool, legacy_confirm: bool, as_json: bool) -> None:
+    """Say which person is you. Replaces any earlier owner."""
     engine = _make_engine()
+    confirm = yes or legacy_confirm
     try:
-        canonical_id = CanonicalID(value=UUID(engine.require_person_id(reference)))
-        owner = engine.confirm_owner(canonical_id)
+        person = engine.resolve_reference(reference)
+        if not confirm and not as_json:
+            click.echo(f"{person.preferred_name} [{person.canonical_id}] becomes the owner (you).")
+        if not _confirmed("Set the owner?", confirm, as_json):
+            raise click.ClickException("Owner not changed.")
+        owner = engine.confirm_owner(person.canonical_id)
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
-    click.echo(str(owner))
+        _fail(exc, as_json)
+    click.echo(_jdump({"canonical_id": str(owner)}) if as_json else str(owner))
 
 
 @cli.command("whoami")
@@ -2056,20 +2549,24 @@ def whoami(as_json: bool) -> None:
 @click.option("--value", default="", help="Alias text or relationship label.")
 @click.option("--other", help="Second person's canonical ID, email, or phone.")
 @click.option("--db", "db_path", help="Override DB path.")
-@click.option("--since", hidden=True)
-@click.option("--limit", type=int, default=200, hidden=True)
 @click.option("--json", "as_json", is_flag=True)
 @click.pass_context
 def assert_fact_cmd(
     ctx: click.Context, kind: str | None, reference: str | None, value: str, other: str | None,
-    db_path: str | None, since: str | None, limit: int, as_json: bool,
+    db_path: str | None, as_json: bool,
 ) -> None:
-    """Record an explicit alias, relationship, or distinct-person fact."""
-    if kind is None and reference is None and not value and other is None:
-        ctx.invoke(assert_replay, db_path=db_path, since=since, limit=limit, as_json=as_json)
+    """Record a fact you know: an alias, a relationship, or that two people are different.
+
+    \b
+    assert alias REF --value NAME            a searchable other name for REF
+    assert relationship REF --value LABEL    REF's relationship to you (or to --other REF)
+    assert not_same REF --other REF          two different people; never merge them
+    """
+    if kind is None:
+        click.echo(ctx.get_help())
         return
-    if kind is None or reference is None:
-        raise click.UsageError("Specify the fact kind and person.")
+    if reference is None:
+        raise click.UsageError("Specify the person.")
     engine = _make_engine(db_path)
     try:
         correction_id = engine.assert_fact(
@@ -2077,7 +2574,7 @@ def assert_fact_cmd(
             other_person_id=engine.require_person_id(other) if other is not None else None,
         )
     except UniversalContactsError as exc:
-        raise click.ClickException(str(exc)) from exc
+        _fail(exc, as_json)
     click.echo(_jdump({"correction_id": correction_id}) if as_json else correction_id)
 
 
@@ -2100,6 +2597,21 @@ def mcp_cmd() -> None:
     create_server(_make_engine()).run(transport="stdio")
 
 
+@cli.command("maintenance")
+def maintenance() -> None:
+    """List the upkeep and legacy commands that `--help` leaves out."""
+    for name in _MAINTENANCE:
+        click.echo(f"  {name:<22}{cli.commands[name].get_short_help_str(72)}")
+    click.echo(f"Run one as: {_prog()} COMMAND --help")
+
+
 cli.add_command(show_person, "whois")
-cli.add_command(review_queue, "review")
-cli.add_command(reject, "veto")
+cli.add_command(veto, "reject")
+_MAINTENANCE.extend(sorted(name for name in cli.commands if name not in _LISTED))
+for _command in set(cli.commands.values()):
+    if not any(param.name == "db_path" for param in _command.params):
+        _command.params.append(
+            click.Option(
+                ["--db"], expose_value=False, callback=_set_db, help="Override DB path."
+            )
+        )

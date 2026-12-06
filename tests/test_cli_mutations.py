@@ -79,25 +79,34 @@ def _two_people_with_candidate(tmp_path: Path) -> tuple[str, str]:
 def test_accept_and_merge_text_json_and_errors(tmp_path: Path, command: str, status: str) -> None:
     db, cand = _two_people_with_candidate(tmp_path)
 
-    text = _run([command, cand, "--db", db])
+    yes = ["--yes"] if command == "merge" else []  # `accept` never asks
+
+    text = _run([command, cand[:8], "--db", db, *yes])  # a short ID is enough
     assert text.exit_code == 0, text.output
-    assert "Merged → winner: " in text.output
-    winner = text.output.strip().split("winner: ")[1]
-    assert winner in (ID_A, ID_C)
+    assert f"Merged into Morwen Ashby [{ID_A[:8]}]." in text.output
+    assert "To undo: universal-contacts undo-merge " in text.output
+    event_id = text.output.strip().rsplit(" ", 1)[1]
+    assert _run(["undo-merge", event_id, "--yes", "--db", db]).exit_code == 0
 
-    again = _run([command, cand, "--db", db])
+    (tmp_path / "again").mkdir()
+    db, cand = _two_people_with_candidate(tmp_path / "again")
+    assert _run([command, cand, "--db", db, *yes]).exit_code == 0
+    again = _run([command, cand, "--db", db, *yes])
     assert again.exit_code == 1
-    assert "Invalid state:" in again.output
+    assert "already decided (status: accepted)" in again.output
+    assert "Next step: List the open suggestions." in again.output
 
-    missing = _run([command, "no-such-candidate", "--db", db])
+    missing = _run([command, "no-such-candidate", "--db", db, *yes])
     assert missing.exit_code == 1
-    assert "Candidate not found: no-such-candidate" in missing.output
+    assert "No merge candidate matches this ID." in missing.output
 
     (tmp_path / "j").mkdir()
     db2, cand2 = _two_people_with_candidate(tmp_path / "j")
-    js = json.loads(_run([command, cand2, "--db", db2, "--json"]).output)
+    js = json.loads(_run([command, cand2, "--db", db2, "--json", *yes]).output)
     assert js["status"] == status
-    assert js["winner_canonical_id"] in (ID_A, ID_C)
+    assert js["winner_canonical_id"] == js["canonical_id"] == ID_A
+    assert js["merged_canonical_id"] == ID_C and js["merge_event_id"]
+    assert js["candidate_id"] == cand2
 
 
 @pytest.mark.unit
@@ -105,22 +114,25 @@ def test_reject_text_json_and_errors(tmp_path: Path) -> None:
     db, cand = _two_people_with_candidate(tmp_path)
     text = _run(["reject", cand, "--db", db])
     assert text.exit_code == 0, text.output
-    assert f"Rejected and vetoed: {cand}" in text.output
+    assert f"  Morwen Ashby ↔ Morwen Ashbey  [{cand[:8]}]  81% likely" in text.output
+    assert "Marked 1 pair(s) as different people." in text.output
     conn = _store(db)[1]
     assert storage.get_merge_candidate(conn, cand)["status"] == "rejected"
 
     again = _run(["veto", cand, "--db", db])  # alias
     assert again.exit_code == 1
-    assert "Invalid state:" in again.output
+    assert "not actionable (status=rejected)" in again.output
 
     missing = _run(["reject", "nope", "--db", db])
     assert missing.exit_code == 1
-    assert "Candidate not found: nope" in missing.output
+    assert "No merge candidate matches this ID." in missing.output
+    assert "Next step: List merge candidates." in missing.output
+    assert _run(["veto", "--db", db]).exit_code == 2  # nothing named
 
     (tmp_path / "j").mkdir()
     db2, cand2 = _two_people_with_candidate(tmp_path / "j")
     js = json.loads(_run(["reject", cand2, "--db", db2, "--json"]).output)
-    assert js == {"status": "rejected", "candidate_id": cand2}
+    assert js == {"status": "rejected", "candidate_ids": [cand2], "candidate_id": cand2}
 
 
 @pytest.mark.unit
@@ -129,14 +141,13 @@ def test_candidates_text_and_empty(tmp_path: Path) -> None:
     db_empty, _ = _store(str(tmp_path / "e" / "people.db"))
     empty = _run(["candidates", "--db", db_empty])
     assert empty.exit_code == 0
-    assert "No pending merge candidates." in empty.output
+    assert "No suggested duplicates." in empty.output
 
     db, cand = _two_people_with_candidate(tmp_path)
     result = _run(["candidates", "--db", db])
     assert result.exit_code == 0, result.output
-    assert "1 pending candidates:" in result.output
-    assert f"[{cand}] score=0.810  " in result.output
-    assert "↔" in result.output
+    assert f"[{cand[:8]}]  81% likely  Morwen Ashby ↔ Morwen Ashbey  — " in result.output
+    assert "1 of 1 shown. Decide them one by one: universal-contacts review" in result.output
 
 
 # ── history / split / prefix resolution ─────────────────────────────────────
@@ -202,10 +213,29 @@ def test_split_by_identifier_rows_text(tmp_path: Path) -> None:
     row = _i(conn, ID_A, "email", "sundra.work@corp.example")
     conn.commit()
 
-    result = _run(["split", ID_A, str(row), "--identifier-rows", "--db", db])
+    args = ["split", "Sundra Pell", str(row), "--identifier-rows", "--db", db]  # by name
+    preview = _run([*args, "--dry-run"])
+    assert preview.exit_code == 0, preview.output
+    assert preview.output.strip() == (
+        "Dry run. Split 1 identifier(s) off 'Sundra Pell' into a new person: "
+        "email:sundra.work@corp.example."
+    )
+    assert json.loads(_run([*args, "--dry-run", "--json"]).output) == {
+        "dry_run": True,
+        "original_id": ID_A,
+        "moving": ["email:sundra.work@corp.example"],
+    }
+    declined = _run(args, input="n\n")
+    assert declined.exit_code == 1 and "Not split." in declined.output
+    unconfirmed = _run([*args, "--json"])  # a script is never left at a prompt
+    assert unconfirmed.exit_code == 1
+    assert json.loads(unconfirmed.output)["code"] == "CONFIRMATION_REQUIRED"
+
+    result = _run(args, input="y\n")
     assert result.exit_code == 0, result.output
-    assert "Split off → new canonical [" in result.output
-    assert "Veto inserted — will not re-merge on rescore/sync" in result.output
+    assert "Split 1 identifier(s) off 'Sundra Pell'" in result.output
+    assert "Split off → new person [" in result.output
+    assert "The two are kept apart" in result.output
     conn = _store(db)[1]
     owners = conn.execute(
         "SELECT canonical_id FROM identifiers WHERE value = 'sundra.work@corp.example'"
@@ -222,7 +252,7 @@ def test_split_inactive_person_reports_not_found(tmp_path: Path) -> None:
     conn.commit()
     result = _run(["split", ID_A, "apple:x", "--db", db])
     assert result.exit_code == 1, result.output
-    assert f"No person found with canonical ID: {ID_A}" in result.output
+    assert "No active person matches this reference." in result.output
 
 
 # ── correct / add-identifier / name-variants / corrections ──────────────────
@@ -325,13 +355,24 @@ def test_corrections_log_text_json_and_entity_filter(tmp_path: Path) -> None:
 
 @pytest.mark.unit
 def test_set_owner_requires_confirm_and_reports_unknown_reference() -> None:
-    no_confirm = _run(["set-owner", "anyone@corp.example"])
-    assert no_confirm.exit_code == 2
-    assert "Use --confirm to set the owner." in no_confirm.output
-
-    unknown = _run(["set-owner", "ghost@corp.example", "--confirm"])
+    unknown = _run(["set-owner", "ghost@corp.example", "--yes"])
     assert unknown.exit_code == 1
-    assert "Error:" in unknown.output
+    assert "Error: No active person matches this reference." in unknown.output
+
+    _, conn = _store()
+    _p(conn, ID_A, "Owner Person")
+    _i(conn, ID_A, "email", "owner@corp.example")
+    conn.commit()
+    declined = _run(["set-owner", "Owner Person"], input="n\n")
+    assert declined.exit_code == 1 and "Owner not changed." in declined.output
+    assert f"Owner Person [{ID_A}] becomes the owner (you)." in declined.output
+    unconfirmed = _run(["set-owner", ID_A, "--json"])
+    assert json.loads(unconfirmed.output)["code"] == "CONFIRMATION_REQUIRED"
+    assert json.loads(_run(["whoami", "--json"]).output)["canonical_id"] is None
+    asked = _run(["set-owner", "Owner Person"], input="y\n")
+    assert asked.exit_code == 0, asked.output
+    scripted = _run(["set-owner", "owner@corp.example", "--yes", "--json"])
+    assert json.loads(scripted.output) == {"canonical_id": ID_A}
 
 
 @pytest.mark.unit
@@ -373,7 +414,10 @@ def test_assert_requires_kind_and_reference_and_surfaces_errors() -> None:
 
     partial = _run(["assert", "alias"])
     assert partial.exit_code == 2
-    assert "Specify the fact kind and person." in partial.output
+    assert "Specify the person." in partial.output
+    bare = _run(["assert"])  # shows how to use it; never runs something else
+    assert bare.exit_code == 0
+    assert "assert not_same REF --other REF" in bare.output
 
     bad = _run(["assert", "alias", ID_A])  # alias with no value
     assert bad.exit_code == 1
@@ -438,10 +482,10 @@ def test_import_format_resolution_and_errors(tmp_path: Path) -> None:
     assert "Supply --format json, csv, or vcard" in no_fmt.output
 
     explicit = _run(
-        ["import", str(unknown), "--format", "json"],
+        ["import", str(unknown), "--format", "json", "--json"],
     )
     assert explicit.exit_code == 0, explicit.output
-    assert isinstance(json.loads(explicit.output), dict)
+    assert json.loads(explicit.output) == {"records_imported": 0, "canonical_ids": []}
 
     broken = tmp_path / "broken.json"
     broken.write_text("{not json", encoding="utf-8")

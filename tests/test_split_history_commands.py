@@ -182,7 +182,7 @@ def test_split_creates_new_canonical(tmp_path):
 
     result = CliRunner().invoke(
         cli,
-        ["split", ID_A, "contact-bbb", "--json", "--db", db],
+        ["split", ID_A, "contact-bbb", "--yes", "--json", "--db", db],
     )
     assert result.exit_code == 0
     data = json.loads(result.output)
@@ -206,7 +206,7 @@ def test_split_original_retains_remaining_identifiers(tmp_path):
     _i(conn, ID_A, "email", "alice@work.com")
     conn.commit()
 
-    result = CliRunner().invoke(cli, ["split", ID_A, "contact-bbb", "--json", "--db", db])
+    result = CliRunner().invoke(cli, ["split", ID_A, "contact-bbb", "--yes", "--json", "--db", db])
     assert result.exit_code == 0
     data = json.loads(result.output)
     new_id = data["new_id"]
@@ -240,7 +240,7 @@ def test_split_veto_prevents_rescore_remerge(tmp_path):
     conn.commit()
 
     # Split off contact-bbb
-    split_result = CliRunner().invoke(cli, ["split", ID_A, "contact-bbb", "--json", "--db", db])
+    split_result = CliRunner().invoke(cli, ["split", ID_A, "contact-bbb", "--yes", "--json", "--db", db])
     assert split_result.exit_code == 0
 
     # Rescore should find 0 merges (veto blocks it)
@@ -270,6 +270,7 @@ def test_split_invalid_contact_id_exits_1(tmp_path):
     conn.commit()
 
     # contact-bbb doesn't exist — split_person raises InvalidSplitError (would empty original)
-    result = CliRunner().invoke(cli, ["split", ID_A, "contact-aaa", "--json", "--db", db])
+    result = CliRunner().invoke(cli, ["split", ID_A, "contact-aaa", "--yes", "--json", "--db", db])
     # This splits the ONLY contact off — should fail (would leave original empty)
     assert result.exit_code == 1
+    assert json.loads(result.output)["code"] == "INVALID_SPLIT_ERROR"

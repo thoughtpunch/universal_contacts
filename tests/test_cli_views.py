@@ -187,10 +187,13 @@ def test_show_unknown_person_exits_1_text_and_json(tmp_path: Path) -> None:
     db, _ = _store(tmp_path)
     text = _run(["show", "nobody@nowhere.example", "--db", db])
     assert text.exit_code == 1
-    assert "No person found for: nobody@nowhere.example" in text.output
+    assert "No active person matches this reference." in text.output
+    assert "Next step: Search for the person" in text.output
     js = _run(["show", "nobody@nowhere.example", "--db", db, "--json"])
     assert js.exit_code == 1
-    assert json.loads(js.output) == {"error": "No person found for: nobody@nowhere.example"}
+    error = json.loads(js.output)
+    assert (error["error"], error["code"]) == ("PersonNotFoundError", "PERSON_NOT_FOUND_ERROR")
+    assert error["details"]["user_action"]
 
 
 def _seed_show_person(tmp_path: Path) -> tuple[str, Any]:

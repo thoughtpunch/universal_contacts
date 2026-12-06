@@ -194,7 +194,8 @@ def test_cli_rescore_candidates_is_a_dry_run_unless_apply(tmp_path: Path) -> Non
     assert dry.exit_code == 0, dry.output
     assert "Would retire 2 of 3 legacy candidates" in dry.output
     assert "given_only: 1" in dry.output
-    assert "Dry run — pass --apply to write." in dry.output
+    assert "Dry run — pass --yes to write." in dry.output
+    assert "Tip: snapshot first with: sqlite3 " in dry.output
 
     as_json = runner.invoke(cli, ["rescore-candidates", "--db", db, "--json"])
     assert json.loads(as_json.output)["applied"] is False
