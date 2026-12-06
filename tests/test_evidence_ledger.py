@@ -163,7 +163,7 @@ def test_hard_key_confirmation_updates_pending_candidate() -> None:
     conn.commit()
 
     # Now process signal with that email — hard-key path fires, should confirm candidate
-    process_signal(conn, sig, auto_merge_threshold=0.85, now=_NOW_STR)
+    process_signal(conn, sig, now=_NOW_STR)
     conn.commit()
 
     # Candidate status updated to merged (or evidence appended)
@@ -193,7 +193,7 @@ def test_veto_prevents_candidate_creation() -> None:
 
     # Process first signal to create a merge candidate
     sig1 = _soft_signal("Bobby Jones", "bjones")
-    new_id = process_signal(conn, sig1, auto_merge_threshold=0.90, now=_NOW_STR)
+    new_id = process_signal(conn, sig1, now=_NOW_STR)
     conn.commit()
 
     # Veto the pair
@@ -217,7 +217,7 @@ def test_veto_prevents_candidate_creation() -> None:
         display_name=IdentityName(value="Robert Jones", source="test2", confidence=0.8),
         observed_at=_NOW,
     )
-    process_signal(conn, sig2b, auto_merge_threshold=0.90, now=_NOW_STR)
+    process_signal(conn, sig2b, now=_NOW_STR)
     conn.commit()
 
     # is_pair_vetoed returns True for this pair

@@ -30,7 +30,7 @@ src/universal_contacts/
   storage.py           schema + all SQL; functions take a sqlite3.Connection
   resolution.py        per-signal resolution, candidate generation, LLM disambiguation
   matching.py          probabilistic pair scorer; every review candidate goes through it
-  scoring.py merge.py  legacy scores (unused by resolution); the one merge primitive, split
+  merge.py             the one merge primitive, split
   merge_undo.py        merge provenance listing; preview / exact undo of one merge
   normalization.py name_*.py classification.py   deterministic normalization
   enrichment.py        phone enrichment aggregation + cache
@@ -51,7 +51,7 @@ examples/quickstart.py hermetic end-to-end example
 ```bash
 uv sync                    # --extra macos for the Apple Contacts connector
 uv run pytest -q           # unit + fixture tiers; must stay green and hermetic
-uv run pytest -q tests/test_scoring.py -k rare
+uv run pytest -q tests/test_matching_scorer.py -k rare
 uv run python examples/quickstart.py
 uv run ruff check
 ```

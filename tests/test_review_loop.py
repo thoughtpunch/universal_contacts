@@ -353,16 +353,16 @@ def test_help_lists_everyday_commands_by_task_and_maintenance_lists_the_rest():
     listed = {
         line.split()[0] for line in out.splitlines() if line.startswith("  ") and line[2] != " "
     }
-    assert {"review", "merge", "veto", "undo-merge", "import", "maintenance"} <= listed
-    assert not {"reclaim", "rescore-candidates", "review-queue", "accept", "whois"} & listed
+    assert {"review", "merge", "veto", "undo-merge", "import", "whois", "maintenance"} <= listed
+    assert not {"reclaim", "rescore-candidates", "review-queue", "accept", "resolve"} & listed
     assert "Other:" not in out
 
     upkeep = CliRunner().invoke(cli, ["maintenance"])
     assert upkeep.exit_code == 0
-    for name in ("reclaim", "rescore-candidates", "review-queue", "accept", "reject", "whois"):
+    for name in ("reclaim", "rescore-candidates", "review-queue", "accept", "reject", "resolve"):
         assert f"  {name} " in upkeep.output
     assert "Run one as: universal-contacts COMMAND --help" in upkeep.output
-    for name in ("reclaim", "accept", "whois"):  # hidden, never removed
+    for name in ("reclaim", "accept", "resolve"):  # hidden, never removed
         assert CliRunner().invoke(cli, [name, "--help"]).exit_code == 0
 
     @cli.command("host-extra")
@@ -520,3 +520,14 @@ def test_errors_name_the_next_step(store, tmp_path):
     shown_bare = _cli(db, "show", "dddddddd")
     assert shown_bare.exit_code == 0 and "Identifier rows" not in shown_bare.output
     assert "Identifier rows (for `split --identifier-rows`):" in _cli(db, "show", ids["ysa"]).output
+
+
+@pytest.mark.unit
+def test_whois_with_nothing_to_look_up_finds_nobody(store):
+    db, _ids = store
+    blank = _cli(db, "whois", "  ")
+    assert blank.exit_code == 1 and "No person found for:" in blank.output
+    accent_only = _cli(db, "whois", "́", "--json")  # folds to nothing
+    assert accent_only.exit_code == 1
+    assert json.loads(accent_only.output) == {"error": "No person found for: ́"}
+    assert storage._lookup_first_name(None) == "" and storage._lookup_fold(None) == ""

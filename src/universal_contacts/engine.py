@@ -31,11 +31,11 @@ from universal_contacts.errors import (
     PersonNotFoundError,
 )
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
+from universal_contacts.normalization import normalize_identifier_value
 from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
 from universal_contacts.schemas.errors import (
-    ConfigError,
     EngineNotReadyError,
     OwnerNotConfirmedError,
 )
@@ -126,7 +126,6 @@ class PeopleEngine(BaseEngine):
         self,
         db_path: str = ":memory:",
         now: datetime | None = None,
-        soft_merge_threshold: float = 0.85,
         signal_reader: Any | None = None,
         family_reader: Any | None = None,
         me_reader: Any | None = None,
@@ -138,16 +137,10 @@ class PeopleEngine(BaseEngine):
         scan_macos_identity: bool = False,
         default_phone_region: str = "US",
     ) -> None:
-        if not (0.0 < soft_merge_threshold <= 1.0):
-            raise ConfigError(
-                f"soft_merge_threshold must be in (0.0, 1.0], got {soft_merge_threshold}",
-                details={"soft_merge_threshold": soft_merge_threshold},
-            )
         self._db_path = db_path
         self.default_phone_region = validate_phone_region(default_phone_region)
         self._scan_macos_identity = scan_macos_identity
         self._now = now
-        self.soft_merge_threshold = soft_merge_threshold
         self._signal_reader = signal_reader
         self._family_reader = family_reader
         self._me_reader = me_reader
@@ -433,7 +426,7 @@ class PeopleEngine(BaseEngine):
         # PROJECTION_COMMIT_BATCH signals, not one per signal — 2,566 cold cards were paying
         # thousands of encrypted-commit barriers. Resolution stays per-signal and deterministic;
         # only the commit grain changes.
-        frequency_cache = resolution.FrequencyCache()
+        deferred = resolution.DeferredSoftPairs()
         for chunk_start in range(0, len(miss_indices), PROJECTION_COMMIT_BATCH):
             chunk = miss_indices[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             extracted = [(idx, self._trigger_name_extraction(signals[idx])) for idx in chunk]
@@ -443,11 +436,10 @@ class PeopleEngine(BaseEngine):
                     canonical_id_str = resolution.process_signal(
                         conn,
                         signal,
-                        self.soft_merge_threshold,
                         emitted_at,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
-                        frequency_cache=frequency_cache,
+                        deferred=deferred,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -466,7 +458,7 @@ class PeopleEngine(BaseEngine):
                     resolved[idx] = canonical_id_str
         if miss_indices:
             with conn:
-                self._generate_merge_candidates_or_raise(conn, emitted_at)
+                self._generate_merge_candidates_or_raise(conn, emitted_at, deferred)
 
         # Demote-revive sweep (D12): any resolved canonical that was soft-retired by demote
         # revives on a genuine re-appearance from ANY source; forgotten rows never revive.
@@ -647,7 +639,7 @@ class PeopleEngine(BaseEngine):
         projected = 0
         # Chunked commits (first-run-critical-path D7): one transaction per
         # PROJECTION_COMMIT_BATCH replayed findings — same grain as the live assert path.
-        frequency_cache = resolution.FrequencyCache()
+        deferred = resolution.DeferredSoftPairs()
         for chunk_start in range(0, len(rows), PROJECTION_COMMIT_BATCH):
             chunk = rows[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             with conn:
@@ -656,11 +648,10 @@ class PeopleEngine(BaseEngine):
                     canonical_id_str = resolution.process_signal(
                         conn,
                         signal,
-                        self.soft_merge_threshold,
                         now,
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
-                        frequency_cache=frequency_cache,
+                        deferred=deferred,
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -682,7 +673,7 @@ class PeopleEngine(BaseEngine):
                     projected += 1
         if projected:
             with conn:
-                self._generate_merge_candidates_or_raise(conn, now)
+                self._generate_merge_candidates_or_raise(conn, now, deferred)
         return projected
 
     def generate_merge_candidates(self) -> dict[str, int]:
@@ -717,12 +708,15 @@ class PeopleEngine(BaseEngine):
         self,
         conn: sqlite3.Connection,
         now: str,
+        deferred: resolution.DeferredSoftPairs | None = None,
     ) -> dict[str, int]:
         retired = storage.supersede_dead_candidates(conn)
         if retired:
             logger.info("merge_candidates_dead_retired", extra={"count": retired})
         try:
-            return resolution.generate_name_collision_merge_candidates(conn, now)
+            return resolution.generate_name_collision_merge_candidates(
+                conn, now, deferred=deferred
+            )
         except Exception:
             logger.exception(
                 "identity_merge_candidate_generation_failed",
@@ -1165,6 +1159,48 @@ class PeopleEngine(BaseEngine):
 
     def require_person_id(self, reference: str) -> str:
         return str(self.resolve_reference(reference).canonical_id)
+
+    def lookup_person(
+        self, reference: str
+    ) -> tuple[PersonSummary | None, list[dict[str, str]]]:
+        """Return one person, or up to five candidates when a whois lookup is ambiguous."""
+        reference = reference.strip()
+        if not reference:
+            return None, []
+        conn = self._conn_or_raise()
+        if canonical_id := storage.find_live_person_id(conn, reference):
+            return self.get_active_person(CanonicalID(value=_uuid_from_str(canonical_id))), []
+
+        keys = {
+            kind.value: normalize_identifier_value(kind, reference)
+            for kind in IdentifierType
+            if kind != IdentifierType.phone_e164
+        }
+        if phone := normalize_phone_e164(reference, default_region=self.default_phone_region):
+            keys[IdentifierType.phone_e164.value] = phone
+        matches = storage.find_live_people_by_lookup_identifier(
+            conn, keys, as_of=iso_utc(self._get_now_dt()), limit=5
+        )
+        if not matches:
+            matches = storage.find_live_people_by_lookup_name(conn, reference, limit=5)
+        if len(matches) == 1:
+            canonical_id, _ = matches[0]
+            return self.get_active_person(CanonicalID(value=_uuid_from_str(canonical_id))), []
+        return None, [
+            {"canonical_id": canonical_id, "preferred_name": name}
+            for canonical_id, name in matches
+        ]
+
+    def get_lookup_details(self, canonical_id: str) -> dict[str, Any]:
+        """Read the stored identifier keys and both kinds of alternate names for whois."""
+        conn = self._conn_or_raise()
+        facts = self.get_owner_facts(canonical_id)
+        return {
+            "identifiers": storage.get_identifiers_for_canonical(conn, canonical_id),
+            "name_variants": storage.get_name_variants(conn, canonical_id),
+            "nicknames": list(dict.fromkeys(f["value"] for f in facts if f["kind"] == "alias")),
+            "owner_facts": facts,
+        }
 
     def resolve_reference(self, reference: str) -> PersonSummary:
         """Resolve how a person or agent names someone to exactly one live person.

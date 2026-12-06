@@ -12,6 +12,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 from universal_contacts import storage
 from universal_contacts.cli import cli
 from universal_contacts.engine import PeopleEngine
+from universal_contacts.errors import PersonNotFoundError
 from universal_contacts.mcp_server import create_server
 from universal_contacts.schemas.identity import IdentifierType
 
@@ -309,6 +310,139 @@ def test_mcp_session_tools():
             )
 
     asyncio.run(exercise())
+
+
+@pytest.fixture
+def whois_store(tmp_path):
+    db = tmp_path / "people.db"
+    engine = PeopleEngine(db_path=str(db), now=NOW, default_phone_region="CR")
+    engine.initialize()
+    person = "06666666-0000-4000-8000-000000000001"
+    other = "06666666-0000-4000-8000-000000000002"
+    conn = engine._conn_or_raise()
+    with conn:
+        storage.create_person(conn, person, "Liórava Quillmere", NOW.isoformat())
+        storage.create_person(conn, other, "Nerel Quillmere", NOW.isoformat())
+        storage.upsert_name_variant(conn, person, "Lióra Ashmere", "sample")
+        storage.upsert_name_variant(conn, person, "Fernbriar, Zírella", "sample")
+        storage.insert_merge_candidate(conn, "review", person, other, 0.75, {}, NOW.isoformat())
+    for kind, value in (
+        ("email", "Liórava@EXAMPLE.COM"),
+        ("phone_e164", "2222 0147"),
+        ("whatsapp_jid", "15550100123@LID"),
+        ("slack_uid", "USAMPLE01"),
+    ):
+        engine.add_identifier(person, kind, value, "Synthetic lookup fixture", "sample")
+    engine.assert_fact("alias", person, value="Lívy")
+    engine.assert_fact("alias", person, value="Quill")
+    engine.assert_fact("alias", other, value="Quíll")
+    return db, engine, person, other
+
+
+def test_read_only_mcp_tools_and_whois(whois_store):
+    _, engine, person, other = whois_store
+
+    async def exercise():
+        server = create_server(engine, read_only=True)
+        conn = engine._conn_or_raise()
+        before = tuple(conn.iterdump())
+        async with create_connected_server_and_client_session(server._mcp_server) as session:
+            tools = (await session.list_tools()).tools
+            assert {tool.name for tool in tools} == {
+                "get_status", "search_people", "get_person", "whois", "list_identifiers",
+                "list_candidates", "explain_match",
+            }
+            assert all(tool.annotations.readOnlyHint for tool in tools)
+            preview = await session.call_tool("explain_match", {"candidate_id": "review"})
+            assert not preview.isError
+            token = preview.structuredContent["merge_preview"]["confirmation_token"]
+            assert token
+            refused = await session.call_tool(
+                "merge", {"candidate_id": "review", "confirmation_token": token}
+            )
+            assert refused.isError
+            assert "unknown tool" in refused.content[0].text.lower()
+
+            found = []
+            for reference in (
+                "LIVY", "LIORAVA", "liorava quillmere", "Liora Ashmere", "Liora", "2222 0147",
+                "LIORAVA@EXAMPLE.COM", "15550100123@lid", "usample01", "Zirella", person,
+            ):
+                result = await session.call_tool("whois", {"reference": reference})
+                assert not result.isError, result.content
+                card = result.structuredContent
+                assert card["person"]["canonical_id"]["value"] == person
+                found.append(card)
+            assert all(card == found[0] for card in found)
+            card = found[0]
+            assert card["person"]["preferred_name"] == "Liórava Quillmere"
+            assert "Lívy" in card["nicknames"]
+            assert "Lióra Ashmere" in {v["variant"] for v in card["name_variants"]}
+            assert {
+                (i["identifier_type"], i["normalized_value"]) for i in card["person"]["identifiers"]
+            } == {
+                ("email", "liórava@example.com"), ("phone_e164", "+50622220147"),
+                ("whatsapp_jid", "15550100123@lid"), ("slack_uid", "USAMPLE01"),
+            }
+
+            ambiguous = await session.call_tool("whois", {"reference": "QUILL"})
+            assert not ambiguous.isError
+            assert ambiguous.structuredContent["person"] is None
+            assert {c["canonical_id"] for c in ambiguous.structuredContent["candidates"]} == {
+                person, other,
+            }
+            missing = await session.call_tool("whois", {"reference": "Lior"})
+            assert missing.structuredContent == {"person": None}
+        assert tuple(conn.iterdump()) == before
+
+    asyncio.run(exercise())
+
+
+def test_cli_whois_and_phone_region_precedence(whois_store):
+    db, _, person, other = whois_store
+    runner = CliRunner()
+
+    def invoke(reference, *options, as_json=True):
+        args = ["--db", str(db), *options, "whois", reference]
+        if as_json:
+            args.append("--json")
+        return runner.invoke(cli, args, env={"UNIVERSAL_CONTACTS_PHONE_REGION": "CR"})
+
+    for reference in ("LIVY", "Liorava", "Liora Ashmere", "15550100123@lid", "2222 0147"):
+        result = invoke(reference)
+        assert result.exit_code == 0, result.output
+        card = json.loads(result.output)
+        assert card["canonical_id"] == person
+        assert "Lívy" in card["nicknames"]
+        assert card["identifiers"]["phone_e164"][0]["normalized_value"] == "+50622220147"
+
+    assert invoke("2222 0147", "--phone-region", "US").exit_code == 1
+    ambiguous = invoke("quill")
+    assert ambiguous.exit_code == 0
+    assert {item["canonical_id"] for item in json.loads(ambiguous.output)["candidates"]} == {
+        person, other,
+    }
+    text_result = invoke("quill", as_json=False)
+    assert text_result.exit_code == 0
+    assert person in text_result.output and other in text_result.output
+
+
+def test_whois_shared_first_name_returns_five_live_candidates(whois_store):
+    _, engine, person, _ = whois_store
+    conn = engine._conn_or_raise()
+    ids = [f"06666666-0000-4000-8000-{n:012d}" for n in range(3, 10)]
+    with conn:
+        for n, canonical_id in enumerate(ids):
+            storage.create_person(conn, canonical_id, f"Liorava Fernbriar {n}", NOW.isoformat())
+        conn.execute("UPDATE persons SET forgotten_at = ? WHERE id = ?", (NOW.isoformat(), ids[0]))
+        conn.execute("UPDATE persons SET is_active = 0 WHERE id = ?", (ids[1],))
+
+    found, candidates = engine.lookup_person("Liorava")
+    assert found is None
+    assert [c["canonical_id"] for c in candidates] == [person, *ids[2:6]]
+    assert engine.lookup_person("LIÓRAVA") == (None, candidates)
+    with pytest.raises(PersonNotFoundError):
+        engine.require_person_id("Liorava")
 
 
 def test_vcard_roundtrip_when_codec_is_installed(tmp_path):

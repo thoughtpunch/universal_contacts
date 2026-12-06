@@ -83,16 +83,24 @@ evidence into one confidence between 0 and 1.
 - A name's weight depends on how common it is in your own store: an uncommon full name
   counts for much more than a common one.
 - A first name alone counts for nothing, unless both records sit at one small mail domain
-  (50 people or fewer).
+  (50 people or fewer) — and only when the shared word is a first name, not a surname,
+  a role ("Support") or the organisation's own name.
+- Public mail providers are never an employer or a small context. The list ships as data
+  (`data/public_mail_domains.txt`, about 35,000 free and disposable domains); a domain
+  whose holders carry more than 50 different surnames in your store counts as public too.
 - The same surname with different first names, or "Uncle" or "Jr." on one side only, counts
-  against a match.
-- Evidence that repeats itself is counted once: a name read off a mailbox adds nothing on
-  top of that mailbox, and a phone and its WhatsApp account are one number.
+  against a match. First names that only resemble each other (one letter apart) under one
+  surname are not enough on their own.
+- Evidence that repeats itself is counted once: a name read off a mailbox both records
+  hold adds nothing on top of that mailbox, and a phone and its WhatsApp account are one
+  number. Stronger agreement never scores lower than weaker agreement.
 
 Pairs at 0.20 or higher go to the review queue (`candidates`, `review`) with the full
-explanation; a rejected pair is never proposed again. A record carrying your own name at a
-mail domain you already use is listed first as "this looks like you". Nothing in the queue
-merges until you confirm it.
+explanation, and so does every pair of people with the same full name, however common:
+it is ranked by its confidence, so a very common name lists last. Relatives, a shared
+first name and names that only sound alike stay out. A rejected pair is never proposed
+again. A record carrying your own name at a non-public mail domain already on your record
+is listed first as "this looks like you". Nothing in the queue merges until you confirm it.
 
 ## CLI
 
@@ -107,7 +115,7 @@ nothing is guessed. An error prints what went wrong and a `Next step:` line.
 |---|---|
 | `import PATH [--format json\|csv\|vcard] [--source LABEL] [--dry-run]` | Read a contact file and print a summary. The extension determines the default format. |
 | `sync [--source apple_contacts]` | Sync Apple Contacts on macOS after `uv sync --extra macos`. |
-| `list`, `show REF`, `search QUERY` | Browse active people. `show` also lists merge provenance and the identifier row IDs `split` takes. |
+| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. `show` also lists merge provenance and the identifier row IDs `split` takes. `whois` is the looser lookup: it also accepts first names, name variants and nicknames, and an ambiguous `whois` returns up to five candidates. |
 | `review [--min-score N] [--owner-only]` | Go through suggested duplicates one decision at a time (see below). |
 | `candidates`, `explain CANDIDATE_ID [--verbose]` | List the suggestions, or show one: both records, the reasons in plain words, and a confidence. `--verbose` adds the scorer's own evidence lines. |
 | `merge CANDIDATE_ID [--yes] [--dry-run] [--name NAME]` | Merge one suggestion. Shows both records and asks first. |
@@ -162,15 +170,15 @@ merge as `same-person`, prints its `undo-merge` command, and shows up in `merges
 
 ## MCP
 
-Run `uv run universal-contacts mcp` from the checkout for stdio, or configure the
-client with the installed executable's absolute path.
+Run `uv run universal-contacts mcp --read-only` from the checkout for stdio, or
+configure the client with the installed executable's absolute path.
 
 ```json
 {
   "mcpServers": {
     "universal-contacts": {
       "command": "/absolute/path/to/universal_contacts/.venv/bin/universal-contacts",
-      "args": ["--db", "/absolute/path/to/people.db", "mcp"]
+      "args": ["--db", "/absolute/path/to/people.db", "mcp", "--read-only"]
     }
   }
 }
@@ -197,9 +205,13 @@ writes nothing; show the summary, then `merge_people(reference_a, reference_b, t
 pair was marked as different people; `override_veto=true` on both calls merges them anyway,
 only when the person asks.
 
-- Read tools: `get_status`, `search_people`, `get_person`, `list_identifiers`,
-  `list_candidates`, `explain_match`, `find_duplicates`, `propose_merge`, `list_merges`,
-  `preview_undo`, `export` (`limit`, `offset`).
+- `mcp --read-only` exposes only `get_status`, `search_people`, `get_person`, `whois`,
+  `list_identifiers`, `list_candidates` and `explain_match`. `whois` matches case- and
+  accent-insensitively and returns name variants, nicknames and typed, normalized
+  identifiers, including E.164 phone numbers. Ambiguous lookups return a list of candidates.
+- The full server adds the read tools `find_duplicates`, `propose_merge`, `list_merges`,
+  `preview_undo` and `export` (`limit`, `offset`). `get_person` includes `merge_provenance`:
+  each merge the person was party to, with its event ID and whether it can be undone.
 - Tools that add without changing an earlier decision: `add_contact`, `add_identifier`,
   `rename_person`, `assert_fact`, `reject_candidate`.
 - Tools annotated destructive, so a client asks first: `accept_candidate`, `merge_people`,
@@ -211,8 +223,8 @@ only when the person asks.
 - Errors are JSON: `{"error", "code", "message", "details"}`. `code` is stable,
   `details.user_action` names the next tool call, and an ambiguous name carries its
   candidates.
-- Renamed: `merge` is now `accept_candidate`, `veto` is `reject_candidate`, and `whois` is
-  `get_person`; the old names still work. Arguments `person`, `person_a`/`person_b`,
+- Renamed: `merge` is now `accept_candidate` and `veto` is `reject_candidate`; the old
+  names still work. Arguments `person`, `person_a`/`person_b`,
   `identifier_id` and `identifier_ids` became `reference`, `reference_a`/`reference_b`,
   `identifier_row_id` and `identifier_row_ids`.
 - Both front ends run without an LLM. An embedding app can optionally inject an
@@ -224,7 +236,7 @@ only when the person asks.
 |---|---|
 | `UNIVERSAL_CONTACTS_HOME` | Data root. Defaults to `~/.universal_contacts` with `db/people.db` and `logs/`. |
 | `--db PATH` | Use a specific SQLite store. Works before or after the command name. |
-| `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. Defaults to `US`. International numbers keep their country code. |
+| `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. The flag overrides the environment variable. The default is `US`. International numbers keep their country code. |
 | `UNIVERSAL_CONTACTS_SCAN_MACOS_IDENTITY`, `--scan-macos-identity` | Opt in to using local macOS identity signals and the Contacts Me card to discover owner candidates. Use `--no-scan-macos-identity` to override the environment. |
 | `UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE` | Optional macOS bundle ID supplied by an embedding app for permission diagnostics. |
 | `UNIVERSAL_CONTACTS_LOG_LEVEL` | Package log level. Defaults to `WARNING`. |

@@ -74,8 +74,8 @@ def _typed_errors[F: Callable[..., Any]](fn: F) -> F:
     return run  # type: ignore[return-value]  # functools.wraps keeps fn's signature
 
 
-def create_server(engine: PeopleEngine) -> FastMCP:
-    """Build a server around an initialized local engine."""
+def create_server(engine: PeopleEngine, *, read_only: bool = False) -> FastMCP:
+    """Build a server around an initialized local engine, optionally limited to lookup tools."""
     server = FastMCP("universal-contacts")
     _tool = server.tool
 
@@ -132,6 +132,26 @@ def create_server(engine: PeopleEngine) -> FastMCP:
         }
 
     @server.tool(annotations=_READ)
+    def whois(reference: str) -> dict[str, Any]:
+        """Look up a name, first name, nickname, canonical ID, or identifier — looser than
+        get_person.
+
+        Returns names and normalized identifiers for one person, or a short candidate list.
+        """
+        person, candidates = engine.lookup_person(reference)
+        if person is None:
+            return {"person": None, "candidates": candidates} if candidates else {"person": None}
+        canonical_id = str(person.canonical_id)
+        details = engine.get_lookup_details(canonical_id)
+        card = person.model_dump(mode="json", exclude={"identifiers"})
+        card["identifiers"] = details.pop("identifiers")
+        return {
+            "person": card,
+            **details,
+            "merge_provenance": engine.get_person_merge_provenance(canonical_id),
+        }
+
+    @server.tool(annotations=_READ)
     def list_identifiers(reference: str) -> list[dict[str, str]]:
         """List a person's current identifiers, each with the row_id that split and
         remove_identifier take."""
@@ -184,6 +204,9 @@ def create_server(engine: PeopleEngine) -> FastMCP:
         preview = preview_merge(engine, candidate["a_canonical_id"], candidate["b_canonical_id"])
         return {**view, "merge_preview": preview}
 
+    if read_only:
+        return server
+
     @server.tool(annotations=_DESTRUCTIVE)
     def accept_candidate(
         candidate_id: str, confirmation_token: str, preferred_name: str | None = None
@@ -208,7 +231,6 @@ def create_server(engine: PeopleEngine) -> FastMCP:
     for old_name, replacement, hints in (
         ("merge", accept_candidate, _DESTRUCTIVE),
         ("veto", reject_candidate, _ADDITIVE),
-        ("whois", get_person, _READ),
     ):
         server.tool(
             name=old_name,

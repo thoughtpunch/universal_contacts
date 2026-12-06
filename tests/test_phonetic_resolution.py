@@ -21,7 +21,6 @@ from universal_contacts.resolution import (
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import IdentifierType, IdentityName, RawIdentifier
 from universal_contacts.schemas.ids import CanonicalID
-from universal_contacts.scoring import score_name_only_merge
 from universal_contacts.testing.factories import make_identifier, make_identity_signal
 from universal_contacts.testing.mocks import FakeLLM
 
@@ -95,16 +94,6 @@ def _queue(e: PeopleEngine, a: str, b: str, score: float = 0.88) -> str:
             "SELECT id FROM merge_candidates WHERE status = 'pending' LIMIT 1"
         ).fetchone()
     return str(row[0])
-
-
-# ── 7.2 phonetic alone scores below auto-merge ────────────────────────────────
-
-
-def test_phonetic_similarity_alone_below_auto_merge() -> None:
-    """Cathy/Kathy share a phonetic key but the score stays below the 0.92 name-only gate."""
-    score, breakdown = score_name_only_merge("Cathy", "Kathy")
-    assert breakdown["phonetic_match"] == 1.0
-    assert score < 0.92  # phonetic floor (0.90) is below the auto-merge gate
 
 
 # ── 7.4 cross-sphere first-name guard / 7.3 corroboration ─────────────────────

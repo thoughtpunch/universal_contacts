@@ -234,7 +234,7 @@ _PEOPLE_SOURCE_CHOICES = [*list(_PEOPLE_REGISTRY.keys()), "all"]
 #: What `--help` lists. Every other command still runs; `maintenance` lists those.
 _SECTIONS = {
     "Bring contacts in and out": ("import", "sync", "export", "mcp"),
-    "Find people": ("search", "show", "list", "whoami"),
+    "Find people": ("search", "show", "whois", "list", "whoami"),
     "Review duplicates": (
         "review", "candidates", "explain", "merge", "veto", "same-person", "dupes",
     ),
@@ -267,7 +267,7 @@ class _SectionedGroup(click.Group):
 @click.group("universal-contacts", cls=_SectionedGroup)
 @click.option("--db", "db_path", default=None, help="Override DB path.")
 @click.option("--phone-region", envvar="UNIVERSAL_CONTACTS_PHONE_REGION", default="US",
-              show_default=True, help="Default region for local phone input.")
+              show_default=True, show_envvar=True, help="Default region for local phone input.")
 @click.option("--scan-macos-identity/--no-scan-macos-identity", default=None,
               help="Allow discovery of owner identity signals on this Mac.")
 @click.pass_context
@@ -896,26 +896,49 @@ def show_person(
     """Show one person in full.
 
     IDENTIFIER is a canonical ID (or its first 8 characters), an email, a phone, or an exact
-    name or alias. A name several people share lists them instead of guessing.
+    name or alias. A name several people share lists them instead of guessing. `whois` is the
+    looser lookup: it also takes a first name, a nickname or a name variant.
     """
     import universal_contacts.storage as _storage
     engine = _make_engine(db_path)
     conn = engine._conn_or_raise()
-    person = _person(engine, identifier, as_json)
+    is_whois = ctx.info_name == "whois"
+    if is_whois:
+        found, candidates = engine.lookup_person(identifier)
+        if candidates:
+            if as_json:
+                click.echo(_jdump({"person": None, "candidates": candidates}))
+            else:
+                click.echo("Multiple matches. Use a canonical ID to pick a person.")
+                for candidate in candidates:
+                    click.echo(f"  {candidate['preferred_name']} [{candidate['canonical_id']}]")
+            return
+        if found is None:
+            if as_json:
+                click.echo(_jdump({"error": f"No person found for: {identifier}"}))
+            else:
+                click.echo(f"No person found for: {identifier}", err=True)
+            sys.exit(1)
+        person = found
+    else:
+        person = _person(engine, identifier, as_json)
 
     cid_str = str(person.canonical_id.value)
-    variants = _storage.get_name_variants(conn, cid_str)
+    details = engine.get_lookup_details(cid_str) if is_whois else None
+    variants = details["name_variants"] if details else _storage.get_name_variants(conn, cid_str)
 
     by_type: dict[str, list[dict[str, Any]]] = {}
-    for ident in person.identifiers:
-        t = ident.identifier_type.value
-        by_type.setdefault(t, []).append(
-            {
+    if details:
+        for ident in details["identifiers"]:
+            kind = ident["identifier_type"]
+            by_type.setdefault(kind, []).append(ident)
+    else:
+        for ident in person.identifiers:
+            by_type.setdefault(ident.identifier_type.value, []).append({
                 "value": ident.value,
                 "source": ident.source,
                 "observed_at": ident.observed_at.isoformat(),
-            }
-        )
+            })
 
     # Cross-reference calendar DB if requested
     calendar_appearances: list[dict[str, Any]] = []
@@ -933,11 +956,13 @@ def show_person(
             for v in variants
         ],
     }
+    if details:
+        result["nicknames"] = details["nicknames"]
     if include_events:
         result["calendar_appearances"] = calendar_appearances
 
     is_owner = _storage.get_owner_id(conn) == cid_str
-    facts = engine.get_owner_facts(cid_str)
+    facts = details["owner_facts"] if details else engine.get_owner_facts(cid_str)
     result["is_owner"] = is_owner
     result["owner_facts"] = facts
     provenance = engine.get_person_merge_provenance(cid_str)
@@ -952,7 +977,8 @@ def show_person(
         click.echo(f"{person.preferred_name}  [{cid_str}]{owner_badge}")
         for id_type, id_list in sorted(by_type.items()):
             for id_rec in id_list:
-                click.echo(f"  {id_type:25s}  {id_rec['value']}  (via {id_rec['source']})")
+                value = id_rec.get("normalized_value", id_rec["value"])
+                click.echo(f"  {id_type:25s}  {value}  (via {id_rec['source']})")
         if variants:
             click.echo("\n  Name variants:")
             for v in variants:
@@ -2590,11 +2616,12 @@ def reindex(as_json: bool) -> None:
 
 
 @cli.command("mcp")
-def mcp_cmd() -> None:
+@click.option("--read-only", is_flag=True, help="Expose only contact lookup and review tools.")
+def mcp_cmd(read_only: bool) -> None:
     """Start the MCP server over standard input and output."""
     from universal_contacts.mcp_server import create_server
 
-    create_server(_make_engine()).run(transport="stdio")
+    create_server(_make_engine(), read_only=read_only).run(transport="stdio")
 
 
 @cli.command("maintenance")
@@ -2605,7 +2632,14 @@ def maintenance() -> None:
     click.echo(f"Run one as: {_prog()} COMMAND --help")
 
 
-cli.add_command(show_person, "whois")
+cli.add_command(
+    click.Command(
+        "whois",
+        callback=show_person.callback,
+        params=show_person.params,
+        help="Look up a person by name, first name, nickname, or identifier.",
+    )
+)
 cli.add_command(veto, "reject")
 _MAINTENANCE.extend(sorted(name for name in cli.commands if name not in _LISTED))
 for _command in set(cli.commands.values()):
