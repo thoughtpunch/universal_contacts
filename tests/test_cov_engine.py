@@ -1037,3 +1037,121 @@ def test_malformed_identifier_rows_are_skipped_on_load() -> None:
     _raw_identifier_row(engine, pid, "fax", "5550100")
     loaded = engine._load_identifiers(engine._conn_or_raise(), pid)
     assert [i.identifier_type for i in loaded] == [E]
+
+
+# ── projection beat + candidate generation ────────────────────────────────────
+
+
+def test_forward_project_beat_with_nothing_unprojected_is_a_no_op() -> None:
+    engine = _engine()
+    _person(engine, (E, "fwd@quill.example"), name="Ada Quorn")
+    summary = engine.project_identities()
+    assert summary["identity_candidates_processed"] == 0
+    assert summary["person_count"] == 1
+
+
+def test_candidate_generation_retires_questions_about_inactive_people() -> None:
+    engine = _engine()
+    a = _person(engine, (E, "a@quill.example"), name="Ada Quorn")
+    b = _person(engine, (E, "b@quill.example"), name="Tamsin Velloway")
+    conn = engine._conn_or_raise()
+    with conn:
+        storage.insert_merge_candidate(conn, "cand-dead", a, b, 0.7, {"name": 0.7}, NOW_S)
+        conn.execute("UPDATE persons SET is_active = 0 WHERE id = ?", (b,))
+    engine.generate_merge_candidates()
+    status = conn.execute("SELECT status FROM merge_candidates WHERE id = 'cand-dead'").fetchone()
+    assert status[0] == "superseded"
+
+
+def test_candidate_generation_failure_is_raised_not_swallowed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    engine = _engine()
+
+    def _broken(_conn: sqlite3.Connection, _now: str) -> dict[str, int]:
+        raise sqlite3.DatabaseError("database disk image is malformed")
+
+    monkeypatch.setattr(
+        engine_module.resolution, "generate_name_collision_merge_candidates", _broken
+    )
+    with pytest.raises(sqlite3.DatabaseError, match="malformed"):
+        engine.generate_merge_candidates()
+
+
+def test_find_person_unknown_address_returns_none() -> None:
+    engine = _engine()
+    _person(engine, (E, "known@quill.example"))
+    assert engine.find_person("unknown@quill.example") is None
+
+
+def test_merge_history_filters_by_contact_id() -> None:
+    engine = _engine()
+    a = _person(engine, (E, "a@quill.example"), (CN, "card-hist"), name="Ada Quorn")
+    b = _person(engine, (E, "b@quill.example"), name="Tamsin Velloway")
+    c = _person(engine, (E, "c@quill.example"), name="Orla Brevik")
+    d = _person(engine, (E, "d@quill.example"), (CN, "card-other"), name="Corin Maddox")
+    engine.merge_persons(a, b, "same person", "owner")
+    engine.merge_persons(d, c, "same person", "owner")
+    history = engine.get_merge_history("card-hist")
+    assert [row["merged_from_canonical_id"] for row in history] == [b]
+
+
+# ── directory activation leftovers ────────────────────────────────────────────
+
+
+def test_stale_activation_stamp_is_repaired_and_card_reactivates() -> None:
+    engine = _engine()
+    engine.upsert_directory_cards([_card("card-a", "Ada Quorn", (E, "a@quill.example"))], NOW)
+    pid = engine.activate_card_by_owner_pick("card-a", NOW)
+    conn = engine._conn_or_raise()
+    with conn:
+        conn.execute(
+            "UPDATE directory_cards SET activated_canonical_id = ? WHERE card_id = 'card-a'",
+            ("00000000-0000-4000-8000-000000000011",),
+        )
+    activated, remaining = engine.activate_interaction_matching_cards(NOW)
+    assert (activated, remaining) == (1, 0)
+    assert (
+        storage.directory_card_row(conn, "apple_contacts", "card-a")["activated_canonical_id"]
+        == pid
+    )
+
+
+def test_relation_web_concurrent_duplicate_park_is_tolerated() -> None:
+    engine = _engine()
+    engine.upsert_directory_cards(
+        [
+            _card("card-me", "Ada Quorn", is_me=True, relations=(("sister", "Isolde Quorn"),)),
+            _card("card-i1", "Isolde Quorn"),
+            _card("card-i2", "Isolde Quorn"),
+        ],
+        NOW,
+    )
+    conn = engine._conn_or_raise()
+    with conn:
+        # Another writer parks the same digest between our existence check and our insert.
+        conn.execute(
+            "CREATE TRIGGER racing_park BEFORE INSERT ON family_candidate_suggestions "
+            "BEGIN SELECT RAISE(ABORT, 'UNIQUE constraint failed: evidence_digest'); END"
+        )
+    assert engine.activate_relation_web(NOW) == 0
+    assert engine.directory_status()["activated"] == 0
+
+
+def test_reasserting_an_activated_card_without_identifiers_is_a_no_op() -> None:
+    engine = _engine()
+    engine.upsert_directory_cards([_card("card-a", "Ada Quorn", (E, "a@quill.example"))], NOW)
+    pid = engine.activate_card_by_owner_pick("card-a", NOW)
+    conn = engine._conn_or_raise()
+    with conn:
+        conn.execute("DELETE FROM directory_identifiers WHERE card_id = 'card-a'")
+    engine._reassert_activated_card("apple_contacts", "card-a", NOW)
+    assert storage.is_live_person(conn, pid)
+
+
+def test_nameless_card_activates_without_name_review() -> None:
+    engine = _engine()
+    engine.upsert_directory_cards([_card("card-n", "", (E, "nameless@quill.example"))], NOW)
+    pid = engine.activate_card_by_owner_pick("card-n", NOW)
+    assert pid is not None
+    assert engine.directory_status() == {"cards": 1, "activated": 1}
