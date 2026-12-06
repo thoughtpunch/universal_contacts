@@ -246,7 +246,8 @@ def test_list_phone_numbers_and_all_enrichments() -> None:
     assert [e.normalized_number for e in storage.list_enrichments(conn)] == ["+15550100121"]
 
 
-def test_phone_held_by_successive_people_is_reported_as_a_collision() -> None:
+def test_phone_held_by_successive_people_is_not_a_collision() -> None:
+    """A number that moved from one person to another has one current holder: no collision."""
     conn = _conn()
     storage.create_person(conn, A, "Orlantha Brevik", NOW_S)
     storage.create_person(conn, B, "Teodor Quill", NOW_S)
@@ -254,7 +255,4 @@ def test_phone_held_by_successive_people_is_reported_as_a_collision() -> None:
     storage.record_identifier_transfer(
         conn, "phone_e164", "+15550100133", "+15550100133", B, JULY_S, NOW_S, "owner", "moved"
     )
-    [hit] = storage.find_phone_collisions(conn)
-    assert hit["value"] == "+15550100133"
-    assert sorted(hit["canonical_ids"]) == sorted([A, B])
-    assert sorted(hit["preferred_names"]) == ["Orlantha Brevik", "Teodor Quill"]
+    assert storage.find_phone_collisions(conn) == []
