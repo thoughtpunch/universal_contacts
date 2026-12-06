@@ -293,8 +293,8 @@ def _format_bytes(n: int | None) -> str:
     if n is None:
         return "n/a"
     size = float(n)
-    for unit in ("B", "KB", "MB", "GB"):
-        if size < 1024 or unit == "GB":
+    for unit in ("B", "KB", "MB"):
+        if size < 1024:
             return f"{size:.1f} {unit}" if unit != "B" else f"{int(size)} B"
         size /= 1024
     return f"{size:.1f} GB"
@@ -1063,49 +1063,47 @@ def coverage(ctx: click.Context, limit: int, as_json: bool) -> None:
     click.echo(f"  {_COVERAGE_LABELS['failed']:<28} {counts['failed']}")
     click.echo(f"  {_COVERAGE_LABELS['degraded']:<28} {counts['degraded']}")
     click.echo(f"  named ratio / ratio con nombre: {report['coverage_ratio']:.1%}")
-    identity_review = report.get("identity_review", {})
-    if identity_review:
-        click.echo("identity review / revisión de identidad:")
-        click.echo(
-            f"  pending merge candidates / fusiones pendientes: "
-            f"{identity_review.get('pending_merge_candidates')}"
-        )
-        click.echo(f"  vetoed pairs / pares vetados: {identity_review.get('vetoed_pairs')}")
-        click.echo(
-            f"  unresolved identifiers / identificadores sin resolver: "
-            f"{identity_review.get('unresolved_identifiers')}"
-        )
-        click.echo(
-            f"  held opaque identities / identidades opacas retenidas: "
-            f"{identity_review.get('held_opaque_identities')}"
-        )
-        click.echo(
-            f"  cross-provider split suspicions / divisiones entre proveedores: "
-            f"{identity_review.get('cross_provider_split_suspicions')}"
-        )
-    residuals = report.get("residuals", {})
-    if residuals:
-        click.echo("identity residuals / residuales de identidad:")
-        click.echo(
-            f"  WhatsApp group-as-speaker / grupo como remitente: "
-            f"{residuals.get('group_as_speaker_count')}"
-        )
-        click.echo(
-            f"  Slack raw UID as name / UID crudo como nombre: "
-            f"{residuals.get('slack_raw_uid_name_count')}"
-        )
-        click.echo(
-            f"  phone nodes missing geo / teléfonos sin geo: "
-            f"{residuals.get('phone_nodes_missing_geo_label')}"
-        )
-        click.echo(
-            f"  malformed phone identifiers / teléfonos malformados: "
-            f"{residuals.get('malformed_phone_identifier_count')}"
-        )
-        click.echo(
-            f"  phone canonical aliases / alias canónicos de teléfono: "
-            f"{residuals.get('phone_identifier_alias_count')}"
-        )
+    identity_review = report["identity_review"]
+    click.echo("identity review / revisión de identidad:")
+    click.echo(
+        f"  pending merge candidates / fusiones pendientes: "
+        f"{identity_review.get('pending_merge_candidates')}"
+    )
+    click.echo(f"  vetoed pairs / pares vetados: {identity_review.get('vetoed_pairs')}")
+    click.echo(
+        f"  unresolved identifiers / identificadores sin resolver: "
+        f"{identity_review.get('unresolved_identifiers')}"
+    )
+    click.echo(
+        f"  held opaque identities / identidades opacas retenidas: "
+        f"{identity_review.get('held_opaque_identities')}"
+    )
+    click.echo(
+        f"  cross-provider split suspicions / divisiones entre proveedores: "
+        f"{identity_review.get('cross_provider_split_suspicions')}"
+    )
+    residuals = report["residuals"]
+    click.echo("identity residuals / residuales de identidad:")
+    click.echo(
+        f"  WhatsApp group-as-speaker / grupo como remitente: "
+        f"{residuals.get('group_as_speaker_count')}"
+    )
+    click.echo(
+        f"  Slack raw UID as name / UID crudo como nombre: "
+        f"{residuals.get('slack_raw_uid_name_count')}"
+    )
+    click.echo(
+        f"  phone nodes missing geo / teléfonos sin geo: "
+        f"{residuals.get('phone_nodes_missing_geo_label')}"
+    )
+    click.echo(
+        f"  malformed phone identifiers / teléfonos malformados: "
+        f"{residuals.get('malformed_phone_identifier_count')}"
+    )
+    click.echo(
+        f"  phone canonical aliases / alias canónicos de teléfono: "
+        f"{residuals.get('phone_identifier_alias_count')}"
+    )
 
 
 @cli.command("name-poor")
