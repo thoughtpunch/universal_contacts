@@ -187,7 +187,7 @@ def test_legacy_owner_lookalike_is_kept_whatever_its_score() -> None:
 
 def test_cli_rescore_candidates_is_a_dry_run_unless_apply(tmp_path: Path) -> None:
     db = str(tmp_path / "people.db")
-    engine, candidates = _seed(db)
+    _engine, candidates = _seed(db)
     runner = CliRunner()
 
     dry = runner.invoke(cli, ["rescore-candidates", "--db", db])
