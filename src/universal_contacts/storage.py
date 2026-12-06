@@ -20,7 +20,7 @@ from typing import Any, ClassVar
 from universal_contacts.schemas.db import BaseDB, TableCategory
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.evidence import IdentitySignal
-from universal_contacts.schemas.identity import is_opaque_provider_handle
+from universal_contacts.schemas.identity import is_opaque_identity_name, is_opaque_provider_handle
 from universal_contacts.schemas.name_inference import (
     EMAIL_FAMILY_IDENTIFIER_TYPES,
     LLM_NAME_INFERENCE_SOURCE,
@@ -478,6 +478,7 @@ def create_tables(conn: sqlite3.Connection) -> None:
     ):
         with contextlib.suppress(sqlite3.OperationalError):
             conn.execute(f"ALTER TABLE merge_log ADD COLUMN {col_def}")
+    _migrate_merge_log_provenance(conn)
 
     # Migration (first-run-integrity-hardening, audit finding 5): provider-qualified
     # directory identity — rebuild directory_cards/-identifiers onto the (source, card_id)
@@ -631,6 +632,40 @@ def create_tables(conn: sqlite3.Connection) -> None:
     # Source-provenance views (global-provenance §2.3). Created LAST so every referenced
     # base column is already in canonical form (post vocabulary-migration + contract columns).
     _create_source_provenance_views(conn)
+
+
+#: merge_log provenance + undo columns (merge-provenance-undo). All nullable: a row written
+#: before the migration keeps working, gets ``event_id = 'legacy-<seq>'`` and has no snapshot.
+_MERGE_LOG_PROVENANCE_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("event_id", "TEXT"),
+    ("source", "TEXT"),
+    ("confirmation_token", "TEXT"),
+    ("snapshot_version", "INTEGER"),
+    ("pre_merge_snapshot_json", "TEXT"),
+    ("undoes_seq", "INTEGER REFERENCES merge_log(seq)"),
+)
+
+
+def _migrate_merge_log_provenance(conn: sqlite3.Connection) -> None:
+    """Additive, idempotent: provenance + snapshot + undo columns and their indexes."""
+    for name, ddl in _MERGE_LOG_PROVENANCE_COLUMNS:
+        BaseDB.add_column_if_missing(conn, "merge_log", name, ddl)
+    conn.execute("UPDATE merge_log SET event_id = 'legacy-' || seq WHERE event_id IS NULL")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_log_event_id "
+        "ON merge_log(event_id) WHERE event_id IS NOT NULL"
+    )
+    # One undo per merge, enforced by the database even under concurrent writers.
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_log_undoes_seq "
+        "ON merge_log(undoes_seq) WHERE undoes_seq IS NOT NULL"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_merge_log_into ON merge_log(merged_into_canonical_id)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_merge_log_from ON merge_log(merged_from_canonical_id)"
+    )
 
 
 def _create_source_provenance_views(conn: sqlite3.Connection) -> None:
@@ -1334,11 +1369,16 @@ def identity_projection_replay_stats(conn: sqlite3.Connection) -> dict[str, Any]
 
 
 def reset_identity_projection(conn: sqlite3.Connection, *, fts_available: bool) -> None:
-    """Clear rebuildable identity projections while retaining the candidate log."""
+    """Clear rebuildable identity projections while retaining the candidate log.
+
+    ``merge_log`` is provenance: only merge events the replay re-derives are removed. Owner
+    merges, owner-accepted candidates, splits, undo events and any merge an undo refers to
+    (with their snapshots) are kept.
+    """
     conn.execute("DELETE FROM identity_projection_state")
     conn.execute("DELETE FROM identifiers")
     conn.execute("DELETE FROM name_variants")
-    conn.execute("DELETE FROM merge_log")
+    conn.execute(DELETE_DERIVED_MERGE_EVENTS_SQL)
     conn.execute("DELETE FROM soft_match_log")
     conn.execute("DELETE FROM merge_candidates")
     conn.execute("DELETE FROM persons")
@@ -1892,6 +1932,29 @@ def lookup_email_any_type(
 # ── Merge log ─────────────────────────────────────────────────────────────────
 
 
+#: Merge events a projection replay re-derives from the candidate log. Everything else in
+#: ``merge_log`` is owner-authored provenance and survives ``reset_identity_projection``:
+#: owner merges, candidates a person accepted, splits, undo events, and any merge an undo
+#: event points at (its snapshot is what the undo restored from).
+DELETE_DERIVED_MERGE_EVENTS_SQL = """
+    DELETE FROM merge_log
+    WHERE COALESCE(merge_type, '') NOT IN ('owner_correction', 'split', 'undo')
+      AND (
+            source = 'auto' OR source LIKE 'import:%'
+            OR (source IS NULL AND (
+                    COALESCE(merge_type, '') IN ('hard', 'name_only', 'owner_fold')
+                    OR merged_from_canonical_id = 'incoming'))
+          )
+      AND seq NOT IN (SELECT undoes_seq FROM merge_log WHERE undoes_seq IS NOT NULL)
+"""
+
+#: A forward merge that still stands: not a split, not an undo row, and not undone.
+ACTIVE_MERGE_SQL = (
+    "COALESCE({m}.merge_type, '') NOT IN ('split', 'undo') "
+    "AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = {m}.seq)"
+)
+
+
 def insert_merge_log_row(
     conn: sqlite3.Connection,
     merged_from_canonical_id: str,
@@ -1901,13 +1964,22 @@ def insert_merge_log_row(
     merge_type: str,
     confidence: float | None,
     snapshot: list[str] | None,
-) -> None:
+    *,
+    source: str | None = None,
+    confirmation_token: str | None = None,
+    pre_merge_snapshot_json: str | None = None,
+    undoes_seq: int | None = None,
+) -> tuple[int, str]:
+    """Append one merge / split / undo event. Returns ``(seq, event_id)``."""
     stamp = _PEOPLE_DB.now_stamp()
-    conn.execute(
+    event_id = str(uuid.uuid4())
+    cursor = conn.execute(
         """INSERT INTO merge_log
            (merged_from_canonical_id, merged_into_canonical_id, reason, merged_at,
-            merge_type, confidence, source_identifiers_snapshot, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            merge_type, confidence, source_identifiers_snapshot, created_at, updated_at,
+            event_id, source, confirmation_token, snapshot_version, pre_merge_snapshot_json,
+            undoes_seq)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             merged_from_canonical_id,
             merged_into_canonical_id,
@@ -1918,8 +1990,110 @@ def insert_merge_log_row(
             json.dumps(snapshot) if snapshot is not None else None,
             stamp,
             stamp,
+            event_id,
+            source,
+            confirmation_token,
+            1 if pre_merge_snapshot_json is not None else None,
+            pre_merge_snapshot_json,
+            undoes_seq,
         ),
     )
+    return int(cursor.lastrowid or 0), event_id
+
+
+_MERGE_EVENT_COLUMNS = (
+    "seq, event_id, merged_from_canonical_id, merged_into_canonical_id, reason, merged_at, "
+    "merge_type, confidence, source, confirmation_token, snapshot_version, "
+    "pre_merge_snapshot_json, undoes_seq, source_identifiers_snapshot"
+)
+_MERGE_EVENT_KEYS = tuple(name.strip() for name in _MERGE_EVENT_COLUMNS.split(","))
+
+
+def _merge_event(row: Any) -> dict[str, Any]:
+    return dict(zip(_MERGE_EVENT_KEYS, row, strict=True))
+
+
+def get_merge_event(conn: sqlite3.Connection, event_id: str) -> dict[str, Any] | None:
+    """One ``merge_log`` row by its event ID, with every provenance column."""
+    row = conn.execute(
+        f"SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log WHERE event_id = ?", (event_id,)
+    ).fetchone()
+    return _merge_event(row) if row is not None else None
+
+
+def get_undo_event_for(conn: sqlite3.Connection, seq: int) -> dict[str, Any] | None:
+    """The undo event that reversed merge ``seq``, if any."""
+    row = conn.execute(
+        f"SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log WHERE undoes_seq = ?", (seq,)
+    ).fetchone()
+    return _merge_event(row) if row is not None else None
+
+
+def latest_active_merge_from(conn: sqlite3.Connection, canonical_id: str) -> dict[str, Any] | None:
+    """The standing merge that absorbed ``canonical_id`` into someone else (newest first)."""
+    row = conn.execute(
+        f"SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m "
+        f"WHERE m.merged_from_canonical_id = ? AND {ACTIVE_MERGE_SQL.format(m='m')} "
+        "ORDER BY m.seq DESC LIMIT 1",
+        (canonical_id,),
+    ).fetchone()
+    return _merge_event(row) if row is not None else None
+
+
+def list_merge_events(
+    conn: sqlite3.Connection, canonical_id: str | None, limit: int
+) -> list[dict[str, Any]]:
+    """Forward merge events, newest first: the whole store, or one person's lineage.
+
+    A person's lineage is the person plus everyone merged into them through merges that still
+    stand. Events touching any lineage member are listed, undone ones included (they are
+    history), so a restored person still shows the merge that was reversed.
+    """
+    if canonical_id is None:
+        rows = conn.execute(
+            f"SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m "
+            "WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo') "
+            "ORDER BY m.seq DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            f"""
+            WITH RECURSIVE lineage(id) AS (
+                SELECT ?
+                UNION
+                SELECT m.merged_from_canonical_id FROM merge_log m
+                JOIN lineage l ON m.merged_into_canonical_id = l.id
+                WHERE {ACTIVE_MERGE_SQL.format(m="m")}
+            )
+            SELECT {_MERGE_EVENT_COLUMNS} FROM merge_log m
+            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+              AND (m.merged_into_canonical_id IN lineage
+                   OR m.merged_from_canonical_id IN lineage)
+            ORDER BY m.seq DESC LIMIT ?""",
+            (canonical_id, limit),
+        ).fetchall()
+    return [_merge_event(row) for row in rows]
+
+
+def person_names(conn: sqlite3.Connection, canonical_ids: Collection[str]) -> dict[str, str]:
+    """``canonical_id -> preferred_name`` for any person row, live or merged away."""
+    ids = sorted(set(canonical_ids))
+    if not ids:
+        return {}
+    rows = conn.execute(
+        f"SELECT id, preferred_name FROM persons WHERE id IN ({','.join('?' * len(ids))})", ids
+    ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def find_person_id_any_state(conn: sqlite3.Connection, prefix: str) -> str | None:
+    """Resolve a UUID prefix among ALL person rows (merged-away ones still have history)."""
+    prefix = prefix.lower()
+    if len(prefix) < MIN_ID_PREFIX or any(char not in "0123456789abcdef-" for char in prefix):
+        return None
+    rows = conn.execute("SELECT id FROM persons WHERE id LIKE ? LIMIT 2", (prefix + "%",)).fetchall()
+    return str(rows[0][0]) if len(rows) == 1 else None
 
 
 def get_merge_history_for_canonical(
@@ -1939,11 +2113,13 @@ def get_merge_history_for_canonical(
     split_person() to undo a specific merge.
     """
     rows = conn.execute(
-        """SELECT merged_from_canonical_id, merged_into_canonical_id, reason, merged_at,
-                  merge_type, confidence, source_identifiers_snapshot
-           FROM merge_log
-           WHERE merged_into_canonical_id = ? OR merged_from_canonical_id = ?
-           ORDER BY merged_at DESC""",
+        """SELECT m.merged_from_canonical_id, m.merged_into_canonical_id, m.reason, m.merged_at,
+                  m.merge_type, m.confidence, m.source_identifiers_snapshot, m.event_id,
+                  m.source, m.pre_merge_snapshot_json,
+                  (SELECT u.event_id FROM merge_log u WHERE u.undoes_seq = m.seq)
+           FROM merge_log m
+           WHERE m.merged_into_canonical_id = ? OR m.merged_from_canonical_id = ?
+           ORDER BY m.merged_at DESC, m.seq DESC""",
         (canonical_id, canonical_id),
     ).fetchall()
     result = []
@@ -1958,6 +2134,10 @@ def get_merge_history_for_canonical(
                 "merge_type": row[4],
                 "confidence": row[5],
                 "contact_ids_snapshot": json.loads(snapshot_raw) if snapshot_raw else [],
+                "event_id": row[7],
+                "source": row[8],
+                "has_snapshot": row[9] is not None,
+                "undone_by_event_id": row[10],
             }
         )
     return result
@@ -2068,22 +2248,38 @@ def open_identifier_holder(
     return str(row[0]) if row else None
 
 
-def carry_name_variants(conn: sqlite3.Connection, winner: str, loser: str) -> None:
-    """Keep every name the absorbed person was known by searchable on the survivor."""
+def carry_name_variants(conn: sqlite3.Connection, winner: str, loser: str) -> list[tuple[str, int]]:
+    """Keep every name the absorbed person was known by searchable on the survivor.
+
+    Returns the exact ``(variant, observed_count increment)`` applied to the survivor, so an
+    undo can subtract precisely what the merge added. The absorbed person's preferred name is
+    carried once (not double-counted when it is already one of their variants) and a name that
+    is only a raw handle, address or number is not carried as a name.
+    """
     stamp = _PEOPLE_DB.now_stamp()
-    conn.execute(
-        """INSERT INTO name_variants
-               (canonical_id, variant, source, observed_count, created_at, updated_at)
-           SELECT ?, variant, source, observed_count, created_at, ? FROM name_variants
-           WHERE canonical_id = ?
-           UNION ALL
-           SELECT ?, preferred_name, 'merge', 1, ?, ? FROM persons
-           WHERE id = ? AND TRIM(COALESCE(preferred_name, '')) <> ''
-           ON CONFLICT(canonical_id, variant) DO UPDATE SET
-               observed_count = observed_count + excluded.observed_count,
-               updated_at = excluded.updated_at""",
-        (winner, stamp, loser, winner, stamp, stamp, loser),
-    )
+    carried: dict[str, tuple[str, int, str]] = {
+        str(variant): (str(source), int(count), str(created))
+        for variant, source, count, created in conn.execute(
+            "SELECT variant, source, observed_count, created_at FROM name_variants "
+            "WHERE canonical_id = ? ORDER BY seq",
+            (loser,),
+        )
+    }
+    row = conn.execute("SELECT preferred_name FROM persons WHERE id = ?", (loser,)).fetchone()
+    preferred = str(row[0] or "") if row else ""
+    if preferred.strip() and preferred not in carried and not is_opaque_identity_name(preferred):
+        carried[preferred] = ("merge", 1, stamp)
+    for variant, (source, count, created) in carried.items():
+        conn.execute(
+            """INSERT INTO name_variants
+                   (canonical_id, variant, source, observed_count, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(canonical_id, variant) DO UPDATE SET
+                   observed_count = observed_count + excluded.observed_count,
+                   updated_at = excluded.updated_at""",
+            (winner, variant, source, count, created, stamp),
+        )
+    return [(variant, count) for variant, (_source, count, _created) in carried.items()]
 
 
 def get_name_variants(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
@@ -2842,16 +3038,50 @@ def record_person_veto(
     invalidate_identity_projections_for_canonicals(conn, [a_id, b_id])
 
 
-def carry_person_vetoes(conn: sqlite3.Connection, winner: str, loser: str, now: str) -> None:
-    """Keep existing veto history and extend the loser’s exclusions to its survivor."""
+def carry_person_vetoes(
+    conn: sqlite3.Connection, winner: str, loser: str, now: str
+) -> list[tuple[str, str]]:
+    """Keep existing veto history and extend the loser’s exclusions to its survivor.
+
+    Returns the ``(other_canonical_id, reason)`` vetoes newly placed on the survivor.
+    """
     rows = conn.execute(
         "SELECT CASE WHEN a_canonical_id = ? THEN b_canonical_id ELSE a_canonical_id END, "
-        "reason FROM veto_pairs WHERE a_canonical_id = ? OR b_canonical_id = ?",
+        "reason FROM veto_pairs WHERE a_canonical_id = ? OR b_canonical_id = ? "
+        "ORDER BY a_canonical_id, b_canonical_id",
         (loser, loser, loser),
     ).fetchall()
+    carried: list[tuple[str, str]] = []
     for other, reason in rows:
         if other != winner and not is_pair_vetoed(conn, winner, other):
             veto_pair(conn, winner, other, reason, now)
+            carried.append((str(other), str(reason)))
+    return carried
+
+
+def pair_veto_reasons(conn: sqlite3.Connection, a_id: str, b_id: str) -> list[str]:
+    """Why this pair is blocked: canonical-level and source-record veto reasons, de-duplicated."""
+    min_id, max_id = sorted((a_id, b_id))
+    reasons = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT reason FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?",
+            (min_id, max_id),
+        )
+    ]
+    a_cards, b_cards = get_apple_contact_ids(conn, a_id), get_apple_contact_ids(conn, b_id)
+    for a_card in a_cards:
+        for b_card in b_cards:
+            reasons.extend(
+                str(row[0] or "rejected")
+                for row in conn.execute(
+                    """SELECT reason FROM merge_veto
+                       WHERE (a_source_item_id = ? AND b_source_item_id = ?)
+                          OR (a_source_item_id = ? AND b_source_item_id = ?)""",
+                    (a_card, b_card, b_card, a_card),
+                )
+            )
+    return list(dict.fromkeys(reasons))
 
 
 #: Shortest canonical-ID prefix accepted as a reference: one full UUID block. Shorter hex strings
@@ -2879,7 +3109,8 @@ _NAME_KEYS_CTE = """
         UNION
         SELECT m.merged_into_canonical_id, a.variant FROM owner_aliases a
         JOIN merge_log m ON m.merged_from_canonical_id = a.canonical_id
-        WHERE m.merge_type <> 'split'
+        WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+          AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)
     ), names AS (
         SELECT canonical_id, variant, observed_count FROM name_variants
         UNION ALL
@@ -2953,7 +3184,8 @@ def read_owner_facts(conn: sqlite3.Connection, person_id: str) -> list[dict[str,
             UNION
             SELECT m.merged_from_canonical_id FROM merge_log m
             JOIN lineage l ON m.merged_into_canonical_id = l.id
-            WHERE m.merge_type <> 'split'
+            WHERE COALESCE(m.merge_type, '') NOT IN ('split', 'undo')
+              AND NOT EXISTS (SELECT 1 FROM merge_log u WHERE u.undoes_seq = m.seq)
         )
         SELECT correction_id, entity_canonical_id, entity_b_canonical_id, field, new_value,
                reason, source, applied_at FROM corrections
@@ -5151,3 +5383,246 @@ def record_identifier_transfer(
         entity_b_canonical_id=to_canonical_id,
     )
     return {"status": "transferred", "closed": 1, "opened": 1}
+
+
+# ── Merge snapshot / undo row access (merge-provenance-undo) ──────────────────────
+
+_PERSON_STATE_KEYS = (
+    "canonical_id", "preferred_name", "entity_kind", "entity_kind_source", "birth_year",
+    "created_at", "updated_at", "is_active", "merged_into_canonical_id", "merged_at",
+    "forgotten_at",
+)  # fmt: skip
+
+_IDENTIFIER_ROW_KEYS = (
+    "seq", "canonical_id", "identifier_type", "value", "normalized_value", "source",
+    "observed_at", "created_at", "updated_at", "ingested_at", "valid_from", "valid_until",
+)  # fmt: skip
+_IDENTIFIER_ROW_COLUMNS = ", ".join(_IDENTIFIER_ROW_KEYS)
+
+
+def get_person_state(conn: sqlite3.Connection, canonical_id: str) -> dict[str, Any] | None:
+    """Every person field a merge snapshot or an undo check reads (any row, live or not)."""
+    row = conn.execute(
+        "SELECT id, preferred_name, COALESCE(entity_kind, 'person'), entity_kind_source, "
+        "birth_year, created_at, updated_at, COALESCE(is_active, 1), merged_into_canonical_id, "
+        "merged_at, forgotten_at FROM persons WHERE id = ?",
+        (canonical_id,),
+    ).fetchone()
+    return dict(zip(_PERSON_STATE_KEYS, row, strict=True)) if row is not None else None
+
+
+def get_entity_kind_assertion(conn: sqlite3.Connection, canonical_id: str) -> dict[str, str] | None:
+    row = conn.execute(
+        "SELECT entity_kind, asserted_at FROM entity_kind_assertions WHERE canonical_id = ?",
+        (canonical_id,),
+    ).fetchone()
+    return {"entity_kind": str(row[0]), "asserted_at": str(row[1])} if row is not None else None
+
+
+def name_variant_rows(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
+    """Exact ``name_variants`` rows for one person, in insertion order."""
+    keys = ("variant", "source", "observed_count", "created_at", "updated_at")
+    rows = conn.execute(
+        "SELECT variant, source, observed_count, created_at, updated_at FROM name_variants "
+        "WHERE canonical_id = ? ORDER BY seq",
+        (canonical_id,),
+    ).fetchall()
+    return [dict(zip(keys, row, strict=True)) for row in rows]
+
+
+def identifier_rows_for_person(conn: sqlite3.Connection, canonical_id: str) -> list[dict[str, Any]]:
+    """Every identifier row a person holds — open and closed tenures — ordered by ``seq``."""
+    rows = conn.execute(
+        f"SELECT {_IDENTIFIER_ROW_COLUMNS} FROM identifiers WHERE canonical_id = ? ORDER BY seq",
+        (canonical_id,),
+    ).fetchall()
+    return [dict(zip(_IDENTIFIER_ROW_KEYS, row, strict=True)) for row in rows]
+
+
+def identifier_rows_by_seq(
+    conn: sqlite3.Connection, seqs: Collection[int]
+) -> dict[int, dict[str, Any]]:
+    """Current state of specific identifier rows, keyed by ``seq`` (missing = deleted)."""
+    found: dict[int, dict[str, Any]] = {}
+    for seq in seqs:
+        row = conn.execute(
+            f"SELECT {_IDENTIFIER_ROW_COLUMNS} FROM identifiers WHERE seq = ?", (seq,)
+        ).fetchone()
+        if row is not None:
+            found[int(seq)] = dict(zip(_IDENTIFIER_ROW_KEYS, row, strict=True))
+    return found
+
+
+def move_identifier_row(
+    conn: sqlite3.Connection, seq: int, from_id: str, to_id: str, now: str, *, step: str
+) -> None:
+    """Repoint ONE identifier row by its ``seq``; anything but exactly one row is a hard fault."""
+    cursor = conn.execute(
+        "UPDATE identifiers SET canonical_id = ?, updated_at = ? WHERE seq = ? AND canonical_id = ?",
+        (to_id, now, seq, from_id),
+    )
+    _require_one_row(cursor.rowcount, step)
+
+
+def candidate_statuses_naming(
+    conn: sqlite3.Connection, canonical_ids: Collection[str]
+) -> dict[str, str]:
+    """``candidate_id -> status`` for every merge candidate naming any of these people."""
+    ids = sorted(set(canonical_ids))
+    marks = ",".join("?" * len(ids))
+    rows = conn.execute(
+        f"SELECT id, status FROM merge_candidates WHERE a_canonical_id IN ({marks}) "
+        f"OR b_canonical_id IN ({marks}) ORDER BY id",
+        (*ids, *ids),
+    ).fetchall()
+    return {str(row[0]): str(row[1]) for row in rows}
+
+
+def owner_fact_ids_naming(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
+    """Correction IDs of the owner facts recorded directly on this person."""
+    rows = conn.execute(
+        "SELECT correction_id FROM corrections WHERE correction_type = 'owner_fact' "
+        "AND (entity_canonical_id = ? OR entity_b_canonical_id = ?) ORDER BY rowid",
+        (canonical_id, canonical_id),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def repoint_directory_cards(conn: sqlite3.Connection, from_id: str, to_id: str) -> int:
+    """Activated directory cards follow a merged person to the survivor."""
+    cursor = conn.execute(
+        "UPDATE directory_cards SET activated_canonical_id = ? WHERE activated_canonical_id = ?",
+        (to_id, from_id),
+    )
+    return int(cursor.rowcount)
+
+
+def return_directory_cards(conn: sqlite3.Connection, survivor_id: str, restored_id: str) -> int:
+    """Hand back the cards whose card ID the restored person holds again (merge undo)."""
+    cursor = conn.execute(
+        """UPDATE directory_cards SET activated_canonical_id = ?
+           WHERE activated_canonical_id = ? AND card_id IN (
+               SELECT value FROM identifiers
+               WHERE canonical_id = ? AND identifier_type = 'apple_contact_id')""",
+        (restored_id, survivor_id, restored_id),
+    )
+    return int(cursor.rowcount)
+
+
+def restore_merged_person(
+    conn: sqlite3.Connection,
+    canonical_id: str,
+    *,
+    preferred_name: str,
+    entity_kind: str,
+    entity_kind_source: str | None,
+    birth_year: int | None,
+    is_active: bool,
+    now: str,
+) -> None:
+    """Bring a merged-away person back as their own record with their pre-merge fields."""
+    conn.execute(
+        "UPDATE persons SET is_active = ?, merged_into_canonical_id = NULL, merged_at = NULL, "
+        "preferred_name = ?, entity_kind = ?, entity_kind_source = ?, birth_year = ?, "
+        "updated_at = ? WHERE id = ?",
+        (
+            1 if is_active else 0,
+            preferred_name,
+            entity_kind,
+            entity_kind_source,
+            birth_year,
+            now,
+            canonical_id,
+        ),
+    )
+
+
+def restore_entity_kind_assertion(
+    conn: sqlite3.Connection, canonical_id: str, entity_kind: str, asserted_at: str, now: str
+) -> None:
+    """Put back the owner's entity-kind assertion exactly as it stood before the merge."""
+    conn.execute(
+        """INSERT INTO entity_kind_assertions
+               (canonical_id, entity_kind, asserted_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(canonical_id) DO UPDATE SET
+               entity_kind = excluded.entity_kind,
+               asserted_at = excluded.asserted_at,
+               updated_at = excluded.updated_at""",
+        (canonical_id, entity_kind, asserted_at, now, now),
+    )
+
+
+def restore_name_variants(
+    conn: sqlite3.Connection, canonical_id: str, variants: list[dict[str, Any]]
+) -> None:
+    """Make a person's ``name_variants`` equal the snapshotted rows."""
+    keep = [str(v["variant"]) for v in variants]
+    marks = ",".join("?" * len(keep))
+    conn.execute(
+        f"DELETE FROM name_variants WHERE canonical_id = ? AND variant NOT IN ({marks})",
+        (canonical_id, *keep),
+    )
+    for variant in variants:
+        conn.execute(
+            """INSERT INTO name_variants
+                   (canonical_id, variant, source, observed_count, created_at, updated_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(canonical_id, variant) DO UPDATE SET
+                   source = excluded.source,
+                   observed_count = excluded.observed_count,
+                   created_at = excluded.created_at,
+                   updated_at = excluded.updated_at""",
+            (
+                canonical_id,
+                variant["variant"],
+                variant["source"],
+                variant["observed_count"],
+                variant["created_at"],
+                variant["updated_at"],
+            ),
+        )
+
+
+def subtract_name_variant(
+    conn: sqlite3.Connection, canonical_id: str, variant: str, delta: int
+) -> None:
+    """Take back the observations a merge carried onto the survivor; drop an emptied variant."""
+    conn.execute(
+        "UPDATE name_variants SET observed_count = observed_count - ? "
+        "WHERE canonical_id = ? AND variant = ?",
+        (delta, canonical_id, variant),
+    )
+    conn.execute(
+        "DELETE FROM name_variants WHERE canonical_id = ? AND variant = ? AND observed_count <= 0",
+        (canonical_id, variant),
+    )
+
+
+def name_variant_counts(
+    conn: sqlite3.Connection, canonical_id: str, variants: Collection[str]
+) -> list[tuple[str, int]]:
+    """Current ``(variant, observed_count)`` on a person for the named variants."""
+    wanted = set(variants)
+    return sorted(
+        (str(row["variant"]), int(row["observed_count"]))
+        for row in name_variant_rows(conn, canonical_id)
+        if row["variant"] in wanted
+    )
+
+
+def get_veto_pair(conn: sqlite3.Connection, a_id: str, b_id: str) -> dict[str, str] | None:
+    """The canonical-level veto row for a pair, if any."""
+    min_id, max_id = sorted((a_id, b_id))
+    row = conn.execute(
+        "SELECT reason, vetoed_at FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?",
+        (min_id, max_id),
+    ).fetchone()
+    return {"reason": str(row[0]), "vetoed_at": str(row[1])} if row is not None else None
+
+
+def delete_veto_pair(conn: sqlite3.Connection, a_id: str, b_id: str) -> None:
+    min_id, max_id = sorted((a_id, b_id))
+    conn.execute(
+        "DELETE FROM veto_pairs WHERE a_canonical_id = ? AND b_canonical_id = ?", (min_id, max_id)
+    )
