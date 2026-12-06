@@ -22,6 +22,7 @@ from universal_contacts.errors import (
     CandidateNotFoundError,
     IdentifierConflictError,
     IdentityProjectionVersionError,
+    InvalidCandidateStateError,
     InvalidSplitError,
     MergeError,
     NotForgottenError,
@@ -1699,6 +1700,28 @@ class PeopleEngine(BaseEngine):
         """Return all pending merge candidates ordered by score DESC."""
         conn = self._conn_or_raise()
         return storage.get_pending_candidates(conn)
+
+    def get_deferred_candidates(self) -> list[dict[str, Any]]:
+        """Open candidates the owner skipped (status ``asked``), in review order."""
+        return storage.get_pending_candidates(self._conn_or_raise(), status="asked")
+
+    def defer_candidate(self, candidate_id: str) -> None:
+        """Park an open candidate as ``asked``: still answerable, reviewed after pending ones.
+
+        Raises:
+            CandidateNotFoundError: candidate_id does not exist.
+            InvalidCandidateStateError: the candidate was already decided.
+
+        """
+        candidate = self.explain_match(candidate_id)
+        if candidate["status"] not in ("pending", "asked"):
+            raise InvalidCandidateStateError(
+                f"This suggestion was already decided (status: {candidate['status']}).",
+                details={"step": "defer_candidate", "user_action": "List the open suggestions."},
+            )
+        conn = self._conn_or_raise()
+        with conn:
+            storage.update_candidate_status(conn, candidate_id, "asked")
 
     def get_name_variants(self, canonical_id: str) -> list[dict[str, Any]]:
         """Return all observed name variants for a canonical, ordered by observed_count DESC.

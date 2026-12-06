@@ -2782,7 +2782,9 @@ def candidate_pair_exists(
     return row is not None
 
 
-def get_pending_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+def get_pending_candidates(
+    conn: sqlite3.Connection, status: str = "pending"
+) -> list[dict[str, Any]]:
     # Review order: "this looks like you" (the owner's own name at the owner's own mail domain)
     # first, then by score, then by id so equal scores list in a stable order.
     # Open questions only. Liveness is a TERMINAL-STATUS contract, not a read filter: every
@@ -2792,9 +2794,10 @@ def get_pending_candidates(conn: sqlite3.Connection) -> list[dict[str, Any]]:
     rows = conn.execute(
         """SELECT id, a_canonical_id, b_canonical_id, score, reasons, status, created_at
            FROM merge_candidates
-           WHERE status = 'pending'
+           WHERE status = ?
            ORDER BY COALESCE(json_extract(reasons, '$.looks_like_owner'), 0) DESC,
                     score DESC, id ASC""",
+        (status,),
     ).fetchall()
     return [
         {

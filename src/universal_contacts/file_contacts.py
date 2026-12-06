@@ -20,7 +20,7 @@ from universal_contacts.schemas.identity import (
     RawIdentifier,
 )
 from universal_contacts.schemas.phone import normalize_phone_e164
-from universal_contacts.schemas.protocols import IdentitySink
+from universal_contacts.schemas.protocols import IdentitySink, PersonResolver
 
 ContactFormat = Literal["json", "csv", "vcard"]
 _FIELDS = ("name", "emails", "phones")
@@ -48,18 +48,29 @@ def _vobject():
     return vobject
 
 
+_FILE_ACTION = (
+    "Check the file: JSON is an array of objects with name, emails and phones; CSV has a "
+    "header row with name and email(s) or phone(s) columns."
+)
+
+
+def _rejected(message: str, action: str, row: int | None = None) -> PeopleError:
+    """An import refusal that says which row and what to change. Never carries the value."""
+    return PeopleError(message, details={"step": "import", "row": row, "user_action": action})
+
+
 def _read_records(content: str, format: ContactFormat) -> list[ContactRecord]:
     if format == "json":
         data = json.loads(content)
         if not isinstance(data, list):
-            raise PeopleError("Expected a JSON array of contact objects.")
+            raise _rejected("Expected a JSON array of contact objects.", _FILE_ACTION)
         return [ContactRecord.model_validate(record) for record in data]
     if format == "csv":
         rows = csv.DictReader(io.StringIO(content), strict=True)
         if rows.fieldnames is None or not (
             {"email", "emails", "phone", "phones"} & set(rows.fieldnames)
         ):
-            raise PeopleError("CSV needs an email, emails, phone, or phones column.")
+            raise _rejected("CSV needs an email, emails, phone, or phones column.", _FILE_ACTION)
         return [
             ContactRecord(
                 name=row.get("name") or "",
@@ -80,7 +91,44 @@ def _read_records(content: str, format: ContactFormat) -> list[ContactRecord]:
             if card.name == "VCARD"
         ]
     except (vobject.base.ParseError, vobject.base.NativeError) as exc:
-        raise PeopleError("Could not parse the vCard data.") from exc
+        raise _rejected(
+            "Could not parse the vCard data.", "Export the contacts again as vCard 3.0 or 4.0."
+        ) from exc
+
+
+def _parse(content: str, format: ContactFormat) -> list[ContactRecord]:
+    try:
+        return _read_records(content, format)
+    except (ValueError, csv.Error, ValidationError) as exc:
+        raise _rejected("Could not parse the contact data.", _FILE_ACTION) from exc
+
+
+def preview_import(
+    resolver: PersonResolver,
+    content: str,
+    format: ContactFormat,
+    *,
+    now: datetime,
+    default_phone_region: str,
+) -> dict[str, object]:
+    """Validate a file exactly as an import would and report what it would do. Writes nothing.
+
+    A record counts as matching when one of its emails or phones already belongs to someone.
+    """
+    signals = _signals(
+        _parse(content, format), source="dry_run", now=now,
+        default_phone_region=default_phone_region,
+    )
+    matching = sum(
+        any(resolver.resolve(identifier) is not None for identifier in signal.identifiers)
+        for signal in signals
+    )
+    return {
+        "dry_run": True,
+        "records": len(signals),
+        "would_match_existing": matching,
+        "would_create": len(signals) - matching,
+    }
 
 
 def import_contacts(
@@ -93,12 +141,12 @@ def import_contacts(
     default_phone_region: str,
 ) -> dict[str, object]:
     """Validate the file before writing, then ingest one signal per contact."""
-    try:
-        records = _read_records(content, format)
-    except (ValueError, csv.Error, ValidationError) as exc:
-        raise PeopleError("Could not parse the contact data.") from exc
     return ingest_records(
-        sink, records, source=source, now=now, default_phone_region=default_phone_region
+        sink,
+        _parse(content, format),
+        source=source,
+        now=now,
+        default_phone_region=default_phone_region,
     )
 
 
@@ -115,9 +163,17 @@ def ingest_records(
     The single gate for contacts entering the store (file import and single adds alike): an
     invalid email, an unparseable phone, or a record with neither rejects the whole batch.
     """
+    signals = _signals(records, source=source, now=now, default_phone_region=default_phone_region)
+    resolved = sink.assert_identities(signals) if signals else []
+    return {"records_imported": len(resolved), "canonical_ids": [str(cid) for cid in resolved]}
+
+
+def _signals(
+    records: list[ContactRecord], *, source: str, now: datetime, default_phone_region: str
+) -> list[IdentitySignal]:
     source = source.strip()
     if not source:
-        raise PeopleError("Import source must be nonempty.")
+        raise _rejected("Import source must be nonempty.", "Name where these contacts came from.")
     signals = []
     for index, record in enumerate(records, start=1):
         values: list[tuple[IdentifierType, str]] = []
@@ -131,7 +187,11 @@ def ingest_records(
                 or "@" in domain
                 or any(c.isspace() for c in email)
             ):
-                raise PeopleError(f"Contact {index} has an invalid email.")
+                raise _rejected(
+                    f"Contact {index} has an invalid email.",
+                    f"Fix the address in record {index}: it should look like name@domain.",
+                    index,
+                )
             values.append((IdentifierType.email, email))
         for raw in record.phones:
             if not raw.strip():
@@ -140,10 +200,20 @@ def ingest_records(
                 raw.removeprefix("tel:"), default_region=default_phone_region
             )
             if phone is None:
-                raise PeopleError(f"Contact {index} has an unparseable phone number.")
+                raise _rejected(
+                    f"Contact {index} has an unparseable phone number.",
+                    f"Write the number in record {index} in international format (+ and the "
+                    "country code), or set the phone region for local numbers (now "
+                    f"{default_phone_region}; on the command line, --phone-region).",
+                    index,
+                )
             values.append((IdentifierType.phone_e164, phone))
         if not values:
-            raise PeopleError(f"Contact {index} needs at least one email or phone.")
+            raise _rejected(
+                f"Contact {index} needs at least one email or phone.",
+                f"Add an email or phone to record {index}, or remove it.",
+                index,
+            )
         signals.append(
             IdentitySignal(
                 identifiers=[
@@ -165,8 +235,7 @@ def ingest_records(
                 co_occurrence_context="Contact record",
             )
         )
-    resolved = sink.assert_identities(signals) if signals else []
-    return {"records_imported": len(resolved), "canonical_ids": [str(cid) for cid in resolved]}
+    return signals
 
 
 def _portable_record(person: PersonSummary) -> ContactRecord:
