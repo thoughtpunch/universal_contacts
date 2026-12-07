@@ -4,11 +4,11 @@
 
 ### Reused
 - **The engine as the system under test**: ingest, `identity_api` (`resolve`, `compare`,
-  `observe` from `agent-identity-api`), review tokens and `ucontacts decide`
-  (`agent-mcp-surface-v1`), merge events, and `connect_user_store` plus erasure
-  (`vault-security`).
+  `observe` from `agent-identity-api`), engine review calls, merge events, and
+  `connect_user_store` plus the forget cascade (`vault-security`). No dependency on
+  `agent-mcp-surface-v1`, which lands after this change.
 - **Bundled data**: `data/firstnames.json`, `data/surnames.json`, `nicknames`, and the
-  transliteration `agent-identity-api` selects.
+  `anyascii` transliteration `agent-identity-api` adopts.
 - **FEBRL 4** (synthetic person records) as shipped by J535D165/recordlinkage (1,067★,
   BSD-3-Clause, last push 2024-02), converted once and pinned by checksum; `recordlinkage`
   only in an optional `eval-febrl` extra.
@@ -47,22 +47,24 @@ hides a failing family.
 ## What Changes
 
 - **Synthetic world generator**: seeded and committed, with durable source-record keys as
-  truth and 17 families, including "Bob from Acme", mononyms, family-first and cross-script
-  names, bridges, recycled and shared values, vetoes and agent observations. Queries are
+  truth and 19 families, including "Bob from Acme", mononyms, family-first, compound-surname,
+  short CJK and cross-script names, bridges, recycled and shared values, vetoes and agent observations. Queries are
   answerable, retrieval or unanswerable. Named seeds plus the `synthetic-10k` fixture.
 - **Frozen FEBRL regression** against a committed metrics snapshot.
 - **Wrongful automatic merges counted at commit** against record truth, gated at zero
   overall and per risk family with minimum opportunities.
 - **Per-family metrics**: resolved-correct rate, resolved precision and abstention, each gated
   separately; pairwise and B-cubed; recall@20 and p95 latency on `synthetic-10k`; ECE (both
-  binnings), Brier and reliability for `resolve` and `compare` separately; underpowered
-  families fail.
+  binnings), Brier and reliability for `resolve` and `compare` separately; each metric applies
+  only to families that generate its unit, with its own minimum; underpowered fails. MCP
+  latency moves to the ROADMAP joint gate.
 - **Calibration** on synthetic and FEBRL data only (temperature or smoothed Platt). It
-  publishes a calibrated `probability` only for validated `(verb, stratum)` populations.
+  publishes `probability` only for validated `(verb, stratum)` populations (`null`
+  elsewhere).
   Queue eligibility stays on the raw posterior.
 - **Owner gold set**, encrypted and report-only: immutable record-pair labels with
   decision-time features, undo unlabelled, people sampled before pairs, aggregates and
-  candidate coverage only.
+  candidate coverage only; the label store's side of the forget purge.
 - **`ucontacts eval`** (`run`, `generate`, `labels build`, `audit sample`, `audit review`) with
   `--gate` and a report stamp (model, generator, seeds, fingerprints, commit, CPU).
 
@@ -72,7 +74,7 @@ hides a failing family.
 - `identity-evaluation`.
 
 ### Modified Capabilities
-- `identity-resolution`: probability published as calibrated only for validated populations.
+- `identity-resolution`: `probability` published only for validated populations.
 
 ## Impact
 
@@ -80,7 +82,8 @@ hides a failing family.
   `calibration.py`, `gold.py`, `report.py`); `cli.py` (`eval`); `identity_api.py` (apply the
   map per population); `data/calibration/<model_version>.json`;
   `tests/fixtures/eval/febrl4-expected.json`.
-- No runtime dependency added. Depends on `agent-identity-api` and `vault-security`.
+- No runtime dependency added. Depends on `agent-identity-api` and `vault-security`;
+  `agent-mcp-surface-v1` depends on this change.
 
 ## Out of scope
 
@@ -89,7 +92,7 @@ Fitting on owner labels, isotonic regression, active learning or m/u re-estimati
 
 ## Open questions
 
-1. Are recall@20 ≥ 0.99, p95 ≤ 100 ms (engine) and ≤ 250 ms (MCP) the right budgets?
+1. Are recall@20 ≥ 0.99 and p95 ≤ 100 ms per engine call the right budgets?
 2. Is a quarterly audit of about 30 people and 50 pairs an acceptable owner burden?
 3. Should FEBRL also be run with corrupted `soc_sec_id` as an account key to exercise key
    typos?

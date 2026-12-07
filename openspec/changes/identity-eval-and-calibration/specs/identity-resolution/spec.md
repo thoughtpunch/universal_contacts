@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Probability is published as calibrated only for validated populations
-The engine SHALL publish `probability` as a calibrated value only for a `(verb, stratum)` population that the shipped calibration map validated on synthetic and public data, SHALL otherwise publish the raw posterior with `calibrated: false`, and SHALL never fit a map on the owner's labels in 1.0.
+The engine SHALL publish `probability` as a calibrated value only for a `(verb, stratum)` population that the shipped calibration map validated on synthetic and public data, SHALL otherwise publish `probability: null` with `calibrated: false` and the raw posterior only as `raw_posterior`, and SHALL never fit a map on the owner's labels in 1.0.
 
 #### Scenario: Fit on synthetic and public data
 - **WHEN** the shipped map is built
@@ -13,7 +13,7 @@ The engine SHALL publish `probability` as a calibrated value only for a `(verb, 
 
 #### Scenario: Unvalidated population or version mismatch
 - **WHEN** a judgment falls outside every validated population, or the map's `model_version` differs from `matching.MODEL_VERSION`
-- **THEN** `probability` equals `raw_posterior` and `calibrated` is `false`
+- **THEN** `probability` is `null`, `raw_posterior` carries the scorer's value, and `calibrated` is `false`
 
 #### Scenario: Queue eligibility does not move
 - **WHEN** a map is shipped or changed
