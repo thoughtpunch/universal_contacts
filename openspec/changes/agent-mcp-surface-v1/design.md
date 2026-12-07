@@ -34,13 +34,15 @@ spec delta; this table is the index.
 | 8 | `contacts_guide` | read | T/F/T/F | skill text |
 | 9 | `contacts_observe` | observe | F/F/T/F | `observe` |
 | 10 | `contacts_update` | observe | F/F/T/F | `update_contact` |
-| 11 | `contacts_decide` | review | F/F/T/F; F/T/T/F when delegated | review accept/reject/defer, `not_same` |
-| 12 | `contacts_merge` | merge | F/F/T/F; F/T/T/F when delegated | merge, veto override |
-| 13 | `contacts_unmerge` | merge | F/F/T/F; F/T/T/F when delegated | undo, split |
-| 14 | `contacts_forget` | admin | F/F/T/F | forget (preview only) |
+| 11 | `contacts_decide` | review | T/F/T/F; F/T/T/F when delegated | review accept/reject/defer, `not_same` |
+| 12 | `contacts_merge` | merge | T/F/T/F; F/T/T/F when delegated | merge, veto override |
+| 13 | `contacts_unmerge` | merge | T/F/T/F; F/T/T/F when delegated | undo, split by `record_keys` with claim allocation |
+| 14 | `contacts_forget` | admin | T/F/T/F | forget (preview only) |
 
-Tools 11–14 write only a `pending_decisions` row unless delegated, hence `destructiveHint`
-false; `readOnlyHint` stays false because they do write that row. The longest Claude Code
+A preview-only tool changes no vault data (it mints a signed token and appends the audit row
+`vault-security` requires), so it is annotated read-only. The admin family has only
+`contacts_forget` over MCP: set owner, import, promote, unforget and address-book writeback
+have no MCP tool in 1.0, so their matrix cells are unreachable here. The longest Claude Code
 composite name, `mcp__plugin_universal-contacts_contacts__contacts_unmerge`, is 57 characters.
 
 ### D2. Old → new names (no aliases)
@@ -64,23 +66,17 @@ No aliases: they would double the catalogue and keep the agent-only commit path 
 
 ### D3. Owner decisions and delegation
 
-A privileged preview (tools 11–14) recomputes the engine's evidence-bound review token and
-stores a `pending_decisions` row: `decision_token` hash, action, canonical payload, principal
-(the `vault-security` token name or `local`), the engine review token, policy version,
-`created_at`, `expires_at` (24 hours). It returns the preview, `decision_token`, `expires_at`
-and `next_step: "Ask the owner to run: ucontacts decide <decision_token>"`.
+A privileged preview calls the engine preview, which issues the signed preview token defined by
+`agent-identity-api` (binding vault, principal, action, canonical payload, lineage revisions,
+evidence, policy version and expiry; TTL and check order owned by `vault-security`). The tool
+returns it as `decision_token` with `expires_at` and `next_step: "Ask the owner to run:
+ucontacts decide <decision_token>"`. `ucontacts decide` is owned by `agent-identity-api`; this
+change only hands off to it. No table is added here.
 
-`ucontacts decide <token> [--yes]` (owner, local CLI) loads the row, re-renders the preview,
-asks y/N unless `--yes`, re-checks the authorization matrix (expiry and revocation included)
-and, under `BEGIN IMMEDIATE`, the engine review token; then commits with `decided_by: owner`.
-`ucontacts decide --list` shows pending rows. Engine review tokens keep no time expiry
-(`agent-identity-api`); the 24-hour expiry belongs to the pending row only, so stale evidence
-is `stale_review` and an old row is `decision_expired`.
-
-Delegation: `--delegate-review` and `--delegate-merge` (each implies its `--allow-*`) let the
-same tool commit when called with `decision_token`, recorded `decided_by: agent_delegated`,
-audited, and undoable. There is no `--delegate-admin`: forget is never delegable. The matrix
-in `vault-security` is the authority; the flags are its inputs.
+Delegation: `--delegate-review` and `--delegate-merge` (with the `--allow-*` flag and token the
+matrix requires) let the same tool commit when called with `decision_token` and an
+`idempotency_key`, recorded `decided_by: agent_delegated`, audited, undoable. There is no
+`--delegate-admin`. Receipts are the `vault-security` receipt table.
 
 Elicitation and MRTR are not an approval path in 1.0 (see Review responses).
 
@@ -94,10 +90,9 @@ ledger's batch straight through: `changes[]` of `add|replace|retire|retract`,
 `idempotency_key`, `dry_run` (the preview). No decision token: these are attributable agent
 claims.
 
-Idempotency: receipts are stored by (vault, principal, operation, key) with a request digest
-(receipt store from `contact-facts-ledger`). A retry first re-checks authority, then returns a
-matching committed receipt before any freshness check; the same key with a different digest is
-`idempotency_key_reused`.
+Idempotency: the one `vault-security` receipt table, keyed by vault, principal, operation and
+key with a request digest; a retry is answered from it after the authority check and before any
+freshness check.
 
 ### D5. Identity-only by default, explicit fields, bounded pages
 
@@ -119,24 +114,34 @@ cursors, and never drops `status`, `best` identity or `next_step`. Default `tool
 
 ### D7. Cursors and the feed
 
-All cursors use the one codec owned by `stable-person-ids` (versioned, carrying the vault feed
-epoch, a scope tag and a filter digest; not secret, validated against the vault). A cursor used
-for another tool or filter is `invalid_cursor`. `contacts_changes` returns the engine's page
-unchanged: events including `dormant`, `reactivated` and `claim_changed.contact_revision`,
-`next_cursor`, `has_more`, and `complete_through` as the last delivered sequence. A consumer's
-baseline snapshot with its watermark comes from the CLI export (`stable-person-ids`), whose
-watermark is a valid `contacts_changes` cursor.
+All cursors use the signed codec owned by `stable-person-ids` (HMAC under `feed_meta.cursor_key`,
+versioned, epoch-bound, filter-bound). `contacts_changes` accepts `cursor` or `after` (the
+watermark from `ucontacts changes baseline`) and returns the engine page unchanged. To fit the
+budget it asks the engine for a smaller `limit`; it never drops events from a page, so
+`complete_through` and `next_cursor` always sit on the last delivered event.
 
 ### D8. Errors
 
 `isError: true`, one text block ≤4,000 characters:
 `{"error": {"code", "message", "details": {"user_action", "next_call"?, "candidates"?},
-"retryable", "operation_may_have_completed"}}`. Codes: `not_found` (also forgotten),
-`ambiguous` (≤5 candidates), `invalid_argument`, `invalid_query`, `invalid_cursor`,
-`stale_review`, `decision_expired`, `decision_unknown`, `revision_conflict`,
-`idempotency_key_reused`, `person_exists`, `vetoed`, `blocked`, `forbidden`, `storage_busy`,
-`internal`. Errors never quote contact text. One table maps engine codes; an unmapped code
-fails a test.
+"retryable", "operation_may_have_completed"}}`. Codes and messages come from the
+`vault-security` error mapping (fixed templates, no contact text); this change adds none. A test
+enumerates every engine and vault error reachable from an MCP path and fails on an unmapped one.
+
+### D8a. Review queue defaults
+
+`contacts_review` always includes held cases (contested keys, bridge holds) and
+`review_eligible` cases whatever their level; `min_level` filters only the rest, so a contested
+pair reading `different` or a calibrated case below `0.20` is never hidden from the owner.
+
+### D8b. Schemas imported from the engine
+
+Argument and result schemas are generated from the engine models (`resolve`, `compare`,
+`observe`, `update_contact`, `get_card`, `field_history`, `changes_since`, previews), so MCP
+cannot drop an engine field: abstention candidates and `needed_to_disambiguate`, handle
+`issuer`, observe `if_unmatched` with `held`/`not_found`, split `record_keys` with
+`move_claims`/`keep_claims`. MCP adds only `content_warning`, `next_step`, `truncated` and field
+cursors. Parity tests compare each MCP result with the engine call.
 
 ### D9. SDK v2
 
@@ -156,9 +161,8 @@ owner then runs `ucontacts decide <token>`). Errors print the same object with e
 
 - **Codex 3** (agent supplies both halves): fixed by D3; the token-only privileged success
   scenario is removed.
-- **Codex 12 / agy 13, 15** (tokens, expiry, idempotency): engine tokens stay evidence-bound
-  with no expiry; expiry lives on the pending row; receipts keyed per D4; authority re-checked
-  at commit through the `vault-security` matrix.
+- **Codex 12 / agy 13, 15** (tokens, expiry, idempotency): superseded by round 2; tokens,
+  TTL and receipts are owned by `agent-identity-api` and `vault-security`.
 - **Codex 13 / agy 1, 5** (dropped inputs and outcomes): the spec delta carries the typed
   attribute query, virtual compare, four resolve statuses, observe outcomes and `unapplied`,
   `as_of`/`known_at`/conflicts, `why`/`how`, calibration metadata, the full update batch, and
@@ -179,6 +183,21 @@ owner then runs `ucontacts decide <token>`). Errors print the same object with e
 - **Rejected for 1.0: elicitation/MRTR as approval.** The server cannot verify that a human,
   not the agent, answered; OpenClaw shows forms only in an opt-in host and Hermes declines in
   unattended sessions. Owner CLI commit is the one verified path.
+
+### Round 2 (verification review)
+
+- **Codex 11, PARTIAL 14**: D8b; abstention returns candidates; parity scenarios added.
+- **Codex 12**: D8a.
+- **Codex 13**: no requirement that calibration be on `main` beyond the ROADMAP order (#5 before
+  #6); the MCP stdio latency gate is the joint gate after #6 and #9.
+- **Codex 10**: TTL, check order, error mapping and receipts are `vault-security`'s; the
+  24-hour pending row and `pending_decisions` table are removed.
+- **Codex 16/19**: D7, signed codec, `after` watermark, no event dropped for budget.
+- **Codex 17**: writeback previews are CLI-only; no MCP tool.
+- **agy 6**: the catalogue limits `admin` to the forget preview; other admin previews are
+  unreachable over MCP.
+- **PARTIAL 21**: tasks 0.1 makes archiving `add-read-only-mcp` first explicit; the strict
+  validator's INFO about the missing `mcp-server` spec is expected until then.
 
 ## Risks / Trade-offs
 
