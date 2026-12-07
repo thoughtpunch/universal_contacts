@@ -28,7 +28,9 @@ one.
 | Identity searcher | `resolve` and `search` find the person behind any reference, ranked, with a match level, a probability and a reason | `agent-identity-api` |
 | Linker | `observe` links new evidence to a person; hard identifiers link, everything else is a reviewed candidate | `agent-identity-api` |
 | De-duper | Fellegi–Sunter review queue with evidence-bound review tokens, veto, undo, split | `agent-identity-api`, `name-folding-and-scorer-v3` (existing scorer) |
-| Source of truth | Stable person IDs that survive merge, undo, split and rebuild; a change feed downstream stores follow | `person-id-registry`, `staged-rebuild-and-feed` |
+| Source of truth | Stable person IDs that survive merge, undo, split and rebuild; one store connection and maintenance lock; a change feed downstream stores follow | `person-id-registry`, `staged-rebuild-and-feed` |
+| Gatekeeper | Agents look up and propose; the owner commits in the terminal with `ucontacts decide <token>`; receipts make retries safe; an audit log without personal data | `agent-permissions-and-receipts` |
+| Forgetter | Forget erases a person's values from every store we write and keeps them from coming back on re-import | `forget-erasure` |
 | Fact-rememberer | Contact facts stored as sourced claims with valid time and recorded time; survivorship decides the card | `contact-facts-core`, `linkable-keys-and-holder-rule` |
 | Librarian | Provenance for every value, `history` for every person, audits, and an evaluation set that proves accuracy | `identity-eval-and-calibration`, `owner-gold-set-audit` |
 | Exporter | vCard 4.0, JSContact, CSV, JSON files keyed by `person_id` | `trusted-sources-and-exports` |
@@ -92,8 +94,8 @@ we build that benchmark too.
    `linkedin.com/in`, an old `/pub/` URL, `info@`) is evidence at most, never a hard key.
 8. **Contact text is untrusted.** Names and notes can carry prompt injection. Tool output
    says so; the skill says so.
-9. **Local and private.** Encrypted at rest, no network unless a source needs it, aggregates
-   only in logs.
+9. **Local and private.** No network unless a source needs it, aggregates only in logs. The
+   store relies on FileVault; at-rest encryption is an owner option (row 6), not a default.
 10. **Earn complexity.** Each change states the agent question it serves. Anything that does
    not serve the three questions waits until after 1.0.
 
@@ -180,12 +182,13 @@ Tool output marks contact-supplied text with one wire field, `content_warning`.
 Order rule: **owner value first, on a safe foundation, with no change depending on a later one.**
 Each row is one OpenSpec change (one landing unit). Rows marked ∥ can run in parallel with the
 row above. Revised 2026-12-07 after Codex and agy reviewed the order (both found a 4→7→5→4
-cycle, contracts owned twice, and the owner's removals waiting behind work they don't need).
+cycle, contracts owned twice, and the owner's removals waiting behind work they don't need), and
+again the same day when the owner dropped the "vault" bundle (see [Why no vault](#why-no-vault)).
 
 ```
 Phase 0  Now          0a owner-name-fixes ∥ 0s writeback-feasibility-spike → 0b close-out
                       (incl. the stricter bridge rule) → 0c owner-bridge-review
-Phase 1  Foundation   1a person-id-registry → 2a vault-encryption-and-lock →
+Phase 1  Foundation   1a person-id-registry (incl. store connection + maintenance lock) →
                       2b agent-permissions-and-receipts
 Phase 2  First owner  W1 contacts-writeback-removals (the ~477 removals, if the spike proves safe)
          release      ∥ 2c forget-erasure → 1b staged-rebuild-and-feed
@@ -195,6 +198,7 @@ Phase 3  Full owner   3a contact-facts-core → 3b linkable-keys-and-holder-rule
 Phase 4  Agents       7a name-folding-and-scorer-v3 → 7b agent-identity-api →
                       4b agent-evidence-adapters ∥ 8a identity-eval-and-calibration →
                       8b owner-gold-set-audit ∥ 9a agent-mcp-surface-v1 → 9b cli-json-parity →
+                      6 store-encryption (optional, off by default) →
                       10 agent-packaging + joint 1.0 gates
 ```
 
@@ -204,13 +208,12 @@ Phase 4  Agents       7a name-folding-and-scorer-v3 → 7b agent-identity-api �
 | 0s | `writeback-feasibility-spike` | Synthetic Contacts on the target macOS and account types (iCloud, Google, On My Mac): can a foreign edit made just before a delete or multivalue update be recovered with full payload from change history? Decides whether automated deletes ship (W1) or the owner gets a removal preview plus an owner-operated workflow | — |
 | 0b | Close out baseline | Owner confirms `merge-provenance-undo` task 1.1; archive `probabilistic-matching` and `add-read-only-mcp` independently; rebase and land the stricter bridge rule (`fix/ingest-hardening-review3-full`), keeping undo tests for historical import merges | 0a |
 | 0c | `owner-bridge-review` | A card whose identifiers touch two existing people is held as **one item per card**: shows which fields point to each person; actions attach to A / attach to B / keep separate / defer; bound to the card revision; disputed values kept as evidence; a rejection is scoped to the card. Replaces the current "are A and B the same?" pair | 0b |
-| 1a | `person-id-registry` | Registry, `person_records` (incl. explicit-target rebind for a restored card), `contact_revision`, lifecycle, migration runner | 0b |
-| 2a | `vault-encryption-and-lock` | Keyed opener, maintenance lock, key file/keychain, `vault init/encrypt/backup/restore` | 1a |
-| 2b | `agent-permissions-and-receipts` | Policy matrix for the tools that exist (MCP rows updated in 9a) plus a separate CLI-only table (`push.*`), decision tokens + `pending_decisions` + `ucontacts decide <token>`, one error table, `operation_receipts`, audit log | 1a, 2a |
-| W1 | `contacts-writeback-removals` | Native-card inventory (incl. unactivated and unmapped cards, protected Me card, losses by account); `push remove/keep`; delete-only `plan/apply/undo` with encrypted archive, journal, receipts, reconcile, restore to the original person; per-account sync verification. Writes no field values, so it needs no claims | 0s, 1a, 2a, 2b |
-| 2c | `forget-erasure` | Tombstones, purger registry, generic `forget_jobs` protocol for external stores (fake store tested; eval labels plug in at 8b), transfer-key | 1a, 2a, 2b |
-| 1b | `staged-rebuild-and-feed` | Staged atomic rebuild on the keyed connection, change events, signed cursor, baseline snapshot | 1a, 2a, 2c |
-| 3a | `contact-facts-core` | `claims` (field set incl. `location`, `phone_location`), sole owner of `claim_allocations`, bitemporal survivorship, `update_contact`, CLI-only promotion, authority backfill + `ucontacts migrate origin`; emits `claim_changed` through 1b's feed | 1a, 1b, 2a, 2b, 2c |
+| 1a | `person-id-registry` | Registry, `person_records` (incl. explicit-target rebind for a restored card), `contact_revision`, lifecycle, migration runner; the one store connection `connect_store` (plain SQLite; SQLCipher only once row 6 is enabled), cross-process maintenance lock, `vault_meta`, `secure_delete` and FTS5 `secure-delete` | 0b |
+| 2b | `agent-permissions-and-receipts` | Policy matrix for the tools that exist (MCP rows updated in 9a) plus a separate CLI-only table (`push.*`), scoped agent tokens under a private-file rule, decision tokens + `pending_decisions` + `ucontacts decide <token>`, one error table, `operation_receipts`, audit log | 1a |
+| W1 | `contacts-writeback-removals` | Native-card inventory (incl. unactivated and unmapped cards, protected Me card, losses by account); `push remove/keep`; delete-only `plan/apply/undo` with archive (in the store), journal, receipts, reconcile, restore to the original person; per-account sync verification. Writes no field values, so it needs no claims | 0s, 1a, 2b |
+| 2c | `forget-erasure` | Tombstones, purger registry, generic `forget_jobs` protocol for external stores (fake store tested; eval labels plug in at 8b), transfer-key | 1a, 2b |
+| 1b | `staged-rebuild-and-feed` | Staged atomic rebuild on the store connection (encrypted or not), change events, signed cursor, baseline snapshot, `feed.reset_epoch` | 1a, 2c |
+| 3a | `contact-facts-core` | `claims` (field set incl. `location`, `phone_location`), sole owner of `claim_allocations`, bitemporal survivorship, `update_contact`, CLI-only promotion, authority backfill + `ucontacts migrate origin`; emits `claim_changed` through 1b's feed | 1a, 1b, 2b, 2c |
 | 3b | `linkable-keys-and-holder-rule` | Identifier validation, issuer-scoped `link_key`, `key_status`, tenure reconcile driving `identifiers` | 3a |
 | 4a | `trusted-sources-and-exports` | Apple mapping (incl. postal addresses and labels), file/vCard 4.0/JSContact, vdir snapshots, `person_id` exports | 1a, 2c, 3a, 3b |
 | 5 | `location-enrichment` | `location` from owner/source, `phone_location` derivation, `ucontacts enrich location`, engine read model only | 1a, 2c, 3a, 4a |
@@ -220,23 +223,26 @@ Phase 4  Agents       7a name-folding-and-scorer-v3 → 7b agent-identity-api �
 | 7b | `agent-identity-api` | Retrieval indexes (city from `location`; `phone_location` on opt-in), resolve/compare/observe/how/why, review tokens, shared schemas | 1a, 2b, 2c, 3b, 5, 7a |
 | 4b | `agent-evidence-adapters` | msgvault and JSONL evidence through `observe` | 4a, 7b |
 | 8a | `identity-eval-and-calibration` | Synthetic families + frozen FEBRL + calibration + `ucontacts eval run --gate`; wrong-attachment counting | 5, 7b |
-| 8b | `owner-gold-set-audit` | Encrypted owner labels wired to 2c's `forget_jobs`, report-only audit | 2a, 2c, 8a |
+| 8b | `owner-gold-set-audit` | Owner labels (encrypted iff the store is) wired to 2c's `forget_jobs`, report-only audit | 1a, 2c, 8a |
 | 9a | `agent-mcp-surface-v1` | The 14 tools, wire schemas from the engine, matrix rows, guide text, budget guard | 1b, 2b, 2c, 3a, 5, 7b, 8a |
 | 9b | `cli-json-parity` | `ucontacts <verb> --json` parity with every tool, `ucontacts schema --json` | 9a |
-| 10 | `agent-packaging` | Wheel + licence audit, skills, plugin, four-client acceptance, stdio p95 latency on synthetic-10k, upgrade test, ordered archive rehearsal | 2a, 2b, 7a, 8a, 9a, 9b |
+| 6 | `store-encryption` | **Optional, off by default.** SQLCipher at rest behind `connect_store`, turned on per home by `vault encrypt`; key file/keychain (refuses a raw key env var); `vault backup/restore` (restore calls `feed.reset_epoch`). No earlier row depends on it | 1a, 1b, 2b, 8b |
+| 10 | `agent-packaging` | Wheel + licence audit, skills, plugin, four-client acceptance (plain and encrypted homes), encryption documented as an option, stdio p95 latency on synthetic-10k, upgrade test, ordered archive rehearsal | 2b, 6, 7a, 8a, 9a, 9b |
 
 The MCP stdio latency gate and the client acceptance run are joint gates measured after 9a and 10
 both land, so no change depends on a later one.
 
 **Single owners for shared contracts:** row 1a (`person-id-registry`) owns the person_id
-registry and its `contact_revision`; row 2b (`agent-permissions-and-receipts`) owns the
+registry and its `contact_revision`, the one store connection `connect_store`, the maintenance
+lock and `vault_meta`; row 2b (`agent-permissions-and-receipts`) owns the
 authorization matrix, decision tokens, `pending_decisions` and `ucontacts decide <token>`, the
 one error table and `operation_receipts`; row 2c (`forget-erasure`) owns forget
 (tombstones, the purger registry, `forget_jobs`); row 3a (`contact-facts-core`) owns `claims` and
 `claim_allocations`; row 3b (`linkable-keys-and-holder-rule`) owns the identifier tenure, holder
 and issuer rule (contest, sharing, issuer scoping); row 7b (`agent-identity-api`) owns match
 levels, bands and `review_eligible`; row 9a (`agent-mcp-surface-v1`) owns the MCP catalogue and
-wire schemas, imported from the engine schemas.
+wire schemas, imported from the engine schemas; row 6 (`store-encryption`) owns the optional
+SQLCipher branch of `connect_store`, key custody and `vault encrypt/backup/restore`.
 
 **One requirement, four modifiers:** rows 0b (through the `probabilistic-matching` archive), 0c
 (`owner-bridge-review`), 3b (`linkable-keys-and-holder-rule`) and 7b (`agent-identity-api`) each
@@ -247,6 +253,16 @@ scenarios.
 
 An ordered archive rehearsal (archive every row in order on a scratch branch, `openspec
 validate --all --strict` after each) is part of the release gate.
+
+### Why no vault
+
+"Vault" bundled three things; the owner unbundled them on 2026-12-07 under principle 10.
+**Permissions** (2b) and **forget** (2c) are required as soon as agents connect: agents look up
+and propose, the owner commits, retries are safe, and a forgotten person stays forgotten.
+**At-rest encryption** is optional (row 6) because FileVault already covers a lost laptop; it
+matters mainly when the file leaves the Mac (backups, sync) or a shell-capable agent could read it
+directly. So nothing on the owner path depends on it, and it lands after the first owner release.
+The product's store keeps the names `vault_meta` and the `ucontacts vault …` command group.
 
 ### Cut from 1.0 on review (2026-12-07)
 
@@ -292,8 +308,9 @@ validate --all --strict` after each) is part of the release gate.
 - An immutable release candidate wheel installs with one command in Hermes, OpenClaw, Claude
   Code and Codex from a clean profile and answers the three questions in a scripted session;
   the same artifact is then promoted.
-- The store is encrypted at rest by default; a plaintext store is migrated by one command
-  under a maintenance lock.
+- If the owner enables encryption (row 6): a plaintext store is encrypted by one command under
+  the maintenance lock, backups stay encrypted, and the three-question session passes on the
+  encrypted store. A plain store (the default) passes everything else above.
 - Address-book write-back, **conditional on row 0s's verdict** (`writeback-feasibility-spike`
   design D5):
   - Removals (`contacts-writeback-removals`): for every container type whose `delete` verdict
