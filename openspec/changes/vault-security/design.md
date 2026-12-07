@@ -51,7 +51,9 @@ Lookup: `UNIVERSAL_CONTACTS_DB_KEY_FILE` (a regular file owned by the user with 
 other permission bits, containing 64 hex chars) if set; else keychain service
 `universal-contacts`, account `vault:<absolute home>`. Neither → `VaultKeyError` naming both.
 The key is never accepted as an argument or as an environment variable value, and is never
-logged; `health --json` reports `key_source: file | keychain`. Headless agents (uvx, CI) use
+logged. There is no raw-key variable: if `UNIVERSAL_CONTACTS_DB_KEY` (or
+`UNIVERSAL_CONTACTS_AGENT_TOKEN`) is set, startup fails with `VaultKeyError` (`AgentTokenError`)
+naming the `_FILE` variable, so a generated config can never rely on it silently; `health --json` reports `key_source: file | keychain`. Headless agents (uvx, CI) use
 the key file, which avoids keychain prompts for each new interpreter binary.
 `vault init` creates the key; `vault key show --yes` prints it to a TTY only. Losing the key
 loses the vault; each command that creates a key says so once.
@@ -87,55 +89,107 @@ under `LOCK_EX` (`vault encrypt`'s lock), followed by a new feed baseline for co
 
 ### D5. Authorization matrix
 
-Principals: `owner` (CLI and in-process API), a token name (MCP with a token),
-`mcp-anonymous` (MCP without a token). Families and their operations come from the roadmap;
-`agent-mcp-surface-v1` assigns each tool to one family.
+Principals: `owner` (CLI and in-process API), `token:<token_id>` (MCP with an agent token),
+`mcp-anonymous` (MCP without a token). The rows are exactly the families of the
+`agent-mcp-surface-v1` catalogue; operations with no MCP tool have no MCP row and are CLI-only.
 
-| Family | CLI | MCP, default | MCP, `--allow-<family>` and a token granting it | plus `--delegate-<family>` |
+| Family (MCP tools) | CLI | MCP, default | `--allow-<family>` + token granting it | plus `--delegate-<family>` |
 |---|---|---|---|---|
-| `read` | commit | commit | commit | — |
-| `observe` | commit | commit (agent claims only) | commit | — |
-| `review` | commit | none (hidden) | preview | commit, `decided_by: agent_delegated` |
-| `merge` (merge, split, undo, veto override) | commit | none | preview | commit, `agent_delegated` |
-| `admin` (forget, set owner, import, promote, unforget) | commit | none | preview, except `unforget` none | never |
+| `read` (`contacts_status`, `_resolve`, `_get`, `_compare`, `_history`, `_changes`, `_review`, `_guide`) | commit | commit | commit | — |
+| `observe` (`contacts_observe`, `contacts_update`) | commit | commit (agent claims) | commit | — |
+| `review` (`contacts_decide`) | commit | none | preview | commit, `agent_delegated` |
+| `merge` (`contacts_merge`, `contacts_unmerge`) | commit | none | preview | commit, `agent_delegated` |
+| `admin` (`contacts_forget`) | commit | none | preview | never |
+
+CLI-only owner operations, never registered over MCP: set owner, import, export, promote,
+unforget, `transfer-key`, rebuild and every `vault` command. A new MCP tool needs a family
+here first; a test fails if the catalogue and this table disagree.
 
 - `--allow-*` is the ceiling and a token must also grant the family; an `--allow-*` flag
-  without a token refuses to start (`AgentTokenRequiredError`). `--read-only` disables
-  `observe`. Tools of families that are `none` are not registered, so they are absent from
-  `tools/list` and fail as unknown tools.
-- A preview over MCP returns a token that the owner commits with `ucontacts decide <token>`
-  (verb owned by `agent-identity-api`). The token binds: vault ID, principal, operation,
-  canonical payload digest, the `contact_revision` of every person involved, the matrix
-  policy version, and an expiry (15 minutes). Any difference at commit is a stale or invalid
-  token and nothing is written.
-- Every MCP call re-reads its token row: revoked → `token_revoked`, expired →
-  `token_expired`, no effect; the server keeps serving `read`.
+  without a token refuses to start (`agent_token_required`). `--read-only` disables
+  `observe`. Tools of families that are `none` are not registered.
+- Every MCP call re-reads its token row: revoked or expired → `agent_token_revoked` /
+  `agent_token_expired`, no effect; the server keeps serving `read`.
 - An agent-delegated decision is recorded as `decided_by: agent_delegated` and stays
   undoable. Forget is never delegable and never committed over MCP.
+
+### D5a. Decision tokens: one TTL, requester and committer bound separately
+
+`vault.policy.DECISION_TTL = 24 hours` is the only expiry for a preview. `agent-mcp-surface-v1`'s
+`pending_decisions.expires_at` and `agent-identity-api`'s preview both take it from here; the
+engine's evidence-bound review token has no time expiry of its own (staleness is the revision
+check). 24 hours lets the owner answer the next day; the revision binding stops a stale commit.
+
+A decision token binds: vault ID, **`requested_by`** (the principal that previewed, e.g.
+`token:<id>`), operation, canonical payload digest, the registry `contact_revision` of every
+person involved, policy version and `expires_at`. The committer is a separate principal,
+**`decided_by`**: `owner` via `ucontacts decide <token>`, or the requesting token itself under
+delegation. Commit order:
+
+1. the committer's authority under the matrix;
+2. the requester's agent token is still valid (a revoked token's previews die with it);
+3. a matching receipt (D7) → replay;
+4. token signature, then known and unconsumed;
+5. expiry;
+6. payload digest, revisions and policy version.
+
+The audit row and the receipt record both `requested_by` and `decided_by`.
+
+### D5b. Error mapping (owned here; other changes import `vault.errors`)
+
+| Condition | `code` | Class |
+|---|---|---|
+| `--allow-*` without a token | `agent_token_required` | `AgentTokenRequiredError` |
+| token file fails permission check, unknown secret, raw-token variable set | `agent_token_invalid` | `AgentTokenError` |
+| token revoked / expired | `agent_token_revoked` / `agent_token_expired` | `AgentTokenError` |
+| `--delegate-admin` or any forget delegation | `never_delegable` | usage error |
+| a principal commits what the matrix lets it only preview | `owner_decision_required` | `AuthorizationError` |
+| decision token malformed or bad signature | `decision_invalid` | `DecisionTokenError` |
+| decision token unknown or already consumed | `decision_unknown` | `DecisionTokenError` |
+| decision token past `DECISION_TTL` | `decision_expired` | `DecisionTokenError` |
+| a bound revision, payload or policy version changed | `stale_review` | `StaleDecisionError` |
+| direct write with a stale `expected_revision` | `revision_conflict` | `RevisionConflictError` |
+| same principal, operation and key, other digest | `idempotency_key_reused` | `IdempotencyError` |
+
+No other code names these conditions; `review_token_invalid`/`review_token_expired` and
+`token_revoked`/`token_expired` are retired in favour of the rows above. Every error carries
+`user_action` and `fix_commands` from fixed templates (D10).
 
 ### D6. Agent tokens
 
 `agent_tokens(token_id PK, name UNIQUE, secret_sha256, families_json, created_at, expires_at,
-revoked_at, last_used_at, updated_at)`. `ucontacts vault token create --name N --family F…
+revoked_at, last_used_at, updated_at)`; the principal is `token:<token_id>`, so a revoked
+name reused later is a different principal. `ucontacts vault token create --name N --family F…
 [--expires 30d]` prints `uct_` + 43 base64url chars once. `mcp --token-file PATH` (or
 `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE`) reads it; the file passes the same permission check as
 the key file. An option value that starts with `uct_` is refused. SHA-256 without salt is
-enough for a 256-bit random secret; comparison uses `hmac.compare_digest`.
+enough for a 256-bit random secret; comparison uses `hmac.compare_digest`. Configuration that
+any tool generates (client configs, acceptance setups) references the key and the token only
+by file: `UNIVERSAL_CONTACTS_DB_KEY_FILE` and `--token-file` / `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE`.
 
 ### D7. Operation receipts
 
 ```
-operation_receipts(vault_id, principal, operation, idempotency_key, request_digest,
-                   receipt_json, committed_at, expires_at, created_at, updated_at,
+operation_receipts(vault_id, principal, requested_by, operation, idempotency_key,
+                   request_digest, receipt_json, committed_at, expires_at, created_at, updated_at,
                    PRIMARY KEY (vault_id, principal, operation, idempotency_key))
 ```
 
-On a write with an `idempotency_key`: (1) check authority (matrix, token re-check); (2) look
-up the receipt: same `request_digest` → return the stored receipt with `replayed: true`
-before any freshness or stale-token check; different digest → `idempotency_key_reused`, no
-write; (3) otherwise execute and store the receipt in the same transaction. Receipts expire
-after 30 days. Existing `correction_idempotency_keys` rows migrate with principal `owner` and
-operation = their endpoint; the old table is then read-only and dropped in 1.0.0.
+This is the **one** idempotency-receipt table in the store; `contact-facts-ledger`,
+`agent-identity-api` and `agent-mcp-surface-v1` write and read receipts only through
+`vault.receipts`. `principal` is the committing principal (`owner`, `token:<id>`); the receipt
+also records `requested_by`. There is no `cli` principal.
+
+On a write with an `idempotency_key`: (1) check authority (D5a steps 1–2); (2) look up the
+receipt: same `request_digest` → return the stored receipt with `replayed: true` before any
+freshness or stale-token check; different digest → `idempotency_key_reused`, no write;
+(3) otherwise execute and store the receipt in the same transaction. Receipts expire after 30
+days. **Migration:** every `correction_idempotency_keys` row was written by the in-process
+owner API (`PeopleEngine.put_correction_idempotency`; no MCP or HTTP path calls it), so each
+migrates with `principal = 'owner'`, `requested_by = 'owner'`, operation = its endpoint, and a
+`request_digest` of `NULL`. A `NULL` digest keeps the old key-only rule for that row: an
+owner retry with the same operation and key replays it, as before the upgrade, until it expires
+with the other receipts after 30 days. The old table is then read-only and dropped in 1.0.0.
 
 ### D8. Audit log
 
@@ -183,21 +237,43 @@ value during an overlapping interval. One record tombstone per lineage record.
 
 **Erase** in one transaction, through a registry `FORGET_PURGERS` that every store holding
 person-scoped rows must join (a test fails on a table with a person column that no purger
-covers):
+covers). This change lands second, before `contact-facts-ledger`; that change registers the
+purger for `claims` and uses `vault.receipts`, so the erase list below names its tables too:
 
 - delete the lineage's `identifiers` rows (never another holder's), `name_variants`,
   `name_candidates`, `persons_fts` rows, claims about the lineage, the relationship value of
   other people's claims that reference the lineage, findings and directory cards of lineage
   records with their projection state, review candidates, `soft_match_log` and
   `family_candidate_suggestions` naming the lineage, `phone_enrichment` and key-bound
-  `merge_veto` rows for exclusive values, operation receipts naming the lineage, and
-  evaluation labels naming the lineage or its records;
+  `merge_veto` rows for exclusive values, and operation receipts naming the lineage;
 - scrub: `persons.preferred_name = ''`, `birth_year = NULL`; `merge_log` snapshot columns
   `NULL` and `reason = 'scrubbed by forget'`; `corrections` values `NULL` and the same
   reason; `person_records.record_key` replaced by `fgt:<hmac>`;
 - keep: registry row (`forgotten`), row skeletons, `veto_pairs`, tombstones, audit and feed.
 
-Then `PRAGMA wal_checkpoint(TRUNCATE)`. With `secure_delete = ON` and FTS5 `secure-delete`,
+**Stores in other files** (today only `eval/labels.db`) cannot share that transaction:
+SQLite in WAL mode commits attached databases atomically only one file at a time. They are
+purged through a durable job:
+
+```
+forget_jobs(job_id PK, person_id, store, label_keys_json, created_at, updated_at)  -- people.db
+```
+
+1. Before the erase, read the labels store's salt and compute the HMACs of the lineage's
+   record keys as that store keys them (no plaintext leaves either store).
+2. In the erase transaction above, insert one `forget_jobs` row per external store with those
+   HMACs.
+3. In one labels-store transaction, delete every label with either key in the set, recompute
+   the `derived` transitive labels, and checkpoint.
+4. Delete the job row.
+
+A crash before step 2 leaves nothing forgotten; after step 2 the job is pending. Recovery:
+every opener of an external store and `ucontacts health` run pending jobs for that store
+(steps 3–4, idempotent) before the store serves anything; a job that fails leaves the store
+refusing reads with `ForgetPendingError` (`fix_commands: ["ucontacts vault forget-resume"]`).
+An external store joins `FORGET_PURGERS` with `kind = external` and must implement step 3.
+
+Then `PRAGMA wal_checkpoint(TRUNCATE)` on every touched file. With `secure_delete = ON` and FTS5 `secure-delete`,
 freed pages and index segments no longer hold the values. Forget reports the number of files
 in the backup directory; copies outside the vault are out of reach.
 
@@ -205,12 +281,33 @@ in the backup directory; copies outside the vault are out of reach.
 matches no tombstone and is ingested like any new record (names are not tombstoned because
 they collide between people). The forget preview and docs state this.
 
+**Privacy promise, scoped.** After forget, every lookup (`resolve_person_id`, identifier
+lookup, search, the MCP read tools) answers a forgotten value or ID exactly like an unknown one.
+The feed (`forgotten` event) and baseline (`status: forgotten`) still carry the opaque retired
+`person_id`, and the audit log keeps it; they hold no name, value or reason.
+
 **Unforget** (CLI only) deletes the lineage's tombstones; nothing is restored and the
 `person_id` stays retired.
 
 **Existing reversible tombstones** keep their current suppression until the owner runs
 `ucontacts vault forget-migrate --yes` (with `--dry-run` counts first), which applies this
 erasure to each; `health` reports how many are pending.
+
+### D9a. Table categories and reset behaviour
+
+Each new table has `created_at` and `updated_at` and a `PeopleDB.TABLE_CATEGORIES` entry.
+`reset_identity_projection()` and the staged rebuild touch none of them.
+
+| Table | Category | On reset / rebuild | Other removal |
+|---|---|---|---|
+| `agent_tokens` | `STATE_META` | kept | never deleted; revoke sets `revoked_at` |
+| `operation_receipts` | `STATE_META` | kept | pruned after 30 days; forget deletes the lineage's |
+| `audit_log` | `LOG_APPEND` | kept | never (triggers) |
+| `forget_tombstones` | `STATE_META` | kept | unforget deletes the lineage's |
+| `vault_meta` | `STATE_META` | kept | never |
+| `forget_jobs` | `STATE_META` | kept | deleted when the job completes |
+
+The labels store's own tables are categorized by `identity-eval-and-calibration`.
 
 ### D10. Error text
 
@@ -232,6 +329,12 @@ contact-supplied text is interpolated. The `content_warning` field on results is
 - **agy 16 (headless key, eval store).** Adopted: key file; the labels store is encrypted.
 - **agy 29(c) (`user_version` never set).** Correct; verification compares schema text.
 - **Codex 26 (`content_notice`).** Removed here; the field is `content_warning`, owned by MCP.
+- **Round 2 (verify review).** New 10: D5a sets the one TTL (24 hours) and binds requester and
+  committer separately; D5b is the one error mapping; D7 is the one receipt table with migrated
+  principal `owner`. 15: file references only, raw variables refused. PARTIAL 4: D9 purges the
+  labels store through `forget_jobs` with recovery. agy 8: D9 scopes the promise to lookup.
+  agy 6: D5 rows follow the MCP catalogue; set owner, import, promote and unforget have no MCP
+  row. agy 20: D9a.
 - **Rejected: agy 8's alternative of hiding or expiring `forgotten` events.** Downstream
   stores need the event to erase their own rows; it carries only an opaque ID (see
   `stable-person-ids` design, Review responses).

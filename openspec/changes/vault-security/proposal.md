@@ -46,19 +46,23 @@ Agents ask the vault the three questions all day, about real people. Today:
 - **Encryption at rest by default** through SQLCipher, for the store and every other SQLite
   file we write that holds person data. A plaintext store fails closed with the fix command.
 - **Key custody**: a random raw key from a permission-checked key file
-  (`UNIVERSAL_CONTACTS_DB_KEY_FILE`, for headless agents) or the OS keychain.
+  (`UNIVERSAL_CONTACTS_DB_KEY_FILE`, for headless agents) or the OS keychain; never an
+  environment value.
 - **`ucontacts vault encrypt`** migrates under a cross-process maintenance lock that every
   opener honours, with staged export, verification, durable rename and recovery.
   **`vault backup`** writes encrypted copies.
 - **One authorization matrix** (family × surface → `none` | `preview` | `commit`), with
-  per-family delegation, token re-check at every call, preview tokens bound to the exact
-  operation, and operation receipts keyed by vault, principal, operation and key
-  (`idempotency_key_reused` on mismatch).
+  per-family delegation, token re-check at every call, and preview tokens bound to the exact
+  operation, with the requester bound separately from the committing owner. This change owns
+  the one preview TTL (24 hours), the one error mapping and the one receipt table
+  (`operation_receipts`, keyed by vault, principal, operation and key).
 - **Scoped agent tokens**, hashed, shown once.
 - **Append-only audit log** of writes and previews-to-commit, with no personal data.
 - **Forget** erases the person's values from every store we write and blocks re-import,
   scoped by source record and tenure over lookup-equivalent key families, never touching a
-  current holder of a transferred or shared value. Never delegable.
+  current holder of a transferred or shared value; the labels store is purged through a
+  recoverable job. Lookup then answers like an unknown value; the feed keeps only the opaque
+  retired ID. Never delegable.
 - **No contact text in error messages.** (The `content_warning` field belongs to the MCP
   change.)
 
