@@ -412,6 +412,7 @@ class PeopleEngine(BaseEngine):
         # Stale-version rows re-resolve, but remember who the observation was projected to:
         # the resolver honours that only for a soft-only record its holder still carries.
         replays: dict[int, str] = {}
+        merges_before = storage.merge_log_high_water(conn)
         stale_count = 0
         quarantined_count = 0
         with conn:
@@ -537,6 +538,8 @@ class PeopleEngine(BaseEngine):
             resolved = [None if c is None else finals[c] for c in resolved]
             with conn:
                 self._generate_merge_candidates_or_raise(conn, emitted_at, deferred)
+                if storage.merge_log_high_water(conn) != merges_before:
+                    self._apply_inherited_owner_assertions(conn, emitted_at)
 
         # Demote-revive sweep (D12): any resolved canonical that was soft-retired by demote
         # revives on a genuine re-appearance from ANY source; forgotten rows never revive.
@@ -2061,16 +2064,22 @@ class PeopleEngine(BaseEngine):
         """
         conn = self._conn_or_raise()
         now_str = (now or self._get_now_dt()).isoformat()
-        assertions = storage.get_entity_kind_assertions(conn)
-        counts = {"scanned": 0, "owner_asserted": 0, "organization": 0, "service": 0}
+        counts = {
+            "scanned": 0, "owner_asserted": 0, "organization": 0, "service": 0,
+            "held_for_review": 0,
+        }
         with conn:
+            counts["held_for_review"] = self._apply_inherited_owner_assertions(conn, now_str)
+            # An assertion made on a person since merged away counts for the survivor.
+            assertions, _held = storage.effective_entity_kind_assertions(conn)
             for person in storage.list_persons_for_classification(conn):
                 counts["scanned"] += 1
                 person_id = str(person["id"])
-                asserted = assertions.get(person_id)
+                asserted, inherited = assertions.get(person_id, (None, False))
                 if asserted is not None:
-                    if person["entity_kind"] != asserted or person["entity_kind_source"] != "owner":
-                        storage.set_person_entity_kind(conn, person_id, asserted, "owner", now_str)
+                    stamp = "owner_lineage" if inherited else "owner"
+                    if person["entity_kind"] != asserted or person["entity_kind_source"] != stamp:
+                        storage.set_person_entity_kind(conn, person_id, asserted, stamp, now_str)
                     counts["owner_asserted"] += 1
                     continue
                 if person["entity_kind_source"] == "owner":
@@ -2089,6 +2098,82 @@ class PeopleEngine(BaseEngine):
                     )
         logger.info("entity_kinds_reclassified", extra=dict(counts))
         return counts
+
+    def _apply_inherited_owner_assertions(self, conn: sqlite3.Connection, now: str) -> int:
+        """Make the owner's assertions on absorbed people count for their survivor.
+
+        A preferred-name correction or entity-kind assertion stays attached to the id it was
+        made on. The survivor takes an unopposed one; a disagreement inside the lineage is
+        held (nothing is applied, and what an earlier pass applied is withdrawn); when the
+        lineage stops asserting — an undo — the survivor gets back exactly what it had.
+        Every change is an audit row, which is also the record of the value to restore.
+        Returns how many people have assertions held for review.
+        """
+        held_people: set[str] = set()
+        for person_id in storage.inherited_name_targets(conn):
+            name, inherited, held = storage.effective_owner_preferred_name(conn, person_id)
+            if held:
+                held_people.add(person_id)
+            if not storage.is_live_person(conn, person_id):
+                continue
+            current = str((storage.get_person(conn, person_id) or {})["preferred_name"])
+            standing = storage.standing_inherited(conn, person_id, "inherited_name")
+            if inherited and name is not None and name != current:
+                self._record_inherited(conn, person_id, "inherited_name", current, name, now)
+                storage.update_preferred_name(conn, person_id, name)
+            elif name is None and standing is not None and current == standing[1]:
+                self._record_inherited(
+                    conn, person_id, "inherited_name_withdrawn", current, standing[0], now
+                )
+                storage.update_preferred_name(conn, person_id, standing[0])
+            else:
+                continue
+            storage.refresh_fts_for_person(conn, person_id, self._fts_available)
+
+        applied, held_kinds = storage.effective_entity_kind_assertions(conn)
+        held_people |= held_kinds
+        for person_id, (kind, inherited) in applied.items():
+            stamp = storage.entity_kind_stamp(conn, person_id)
+            if (
+                inherited
+                and storage.is_live_person(conn, person_id)
+                and stamp != (kind, "owner_lineage")
+            ):
+                self._record_inherited(
+                    conn, person_id, "inherited_entity_kind", json.dumps(stamp), kind, now
+                )
+                storage.set_person_entity_kind(conn, person_id, kind, "owner_lineage", now)
+        for person_id in storage.persons_with_entity_kind_source(conn, "owner_lineage"):
+            if applied.get(person_id, ("", False))[1]:
+                continue
+            # The lineage no longer asserts it: the row gets back the stamp it had before.
+            stamp_now = storage.entity_kind_stamp(conn, person_id)
+            before = storage.standing_inherited(conn, person_id, "inherited_entity_kind")
+            kind_before, source_before = json.loads((before or ('["person", null]', ""))[0])
+            self._record_inherited(
+                conn, person_id, "inherited_entity_kind_withdrawn", stamp_now[0], kind_before, now
+            )
+            storage.restore_entity_kind_stamp(conn, person_id, kind_before, source_before)
+        if held_people:
+            logger.warning("owner_assertions_held_for_review", extra={"people": len(held_people)})
+        return len(held_people)
+
+    @staticmethod
+    def _record_inherited(
+        conn: sqlite3.Connection, person_id: str, kind: str, old: str, new: str, now: str
+    ) -> None:
+        storage.write_correction(
+            conn,
+            correction_type=kind,
+            entity_canonical_id=person_id,
+            reason="owner assertion read through merge lineage",
+            source="merge_lineage",
+            now=now,
+            field="entity_kind" if "entity_kind" in kind else "preferred_name",
+            old_value=old,
+            new_value=new,
+            corrected_by="system",
+        )
 
     def classification_watermark(self) -> str:
         """Entity-kind state watermark — changes whenever any reclassification lands."""
@@ -3299,6 +3384,8 @@ class PeopleEngine(BaseEngine):
                     new_value=event.event_id,
                 )
 
+        with conn:
+            self._apply_inherited_owner_assertions(conn, now)
         logger.info(
             "persons_merged",
             extra={
@@ -3389,6 +3476,7 @@ class PeopleEngine(BaseEngine):
                 now=self._get_now(),
                 fts_available=self._fts_available,
             )
+            self._apply_inherited_owner_assertions(conn, self._get_now())
         logger.info(
             "merge_undone",
             extra={

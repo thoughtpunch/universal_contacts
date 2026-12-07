@@ -3948,6 +3948,146 @@ def owner_asserted_preferred_name(conn: sqlite3.Connection, canonical_id: str) -
     return str(row[0])
 
 
+def lineage_members(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
+    """Everyone merged into this person, directly or through an earlier survivor."""
+    rows = conn.execute(
+        """WITH RECURSIVE gone(id) AS (
+               SELECT id FROM persons WHERE merged_into_canonical_id = ? AND is_active = 0
+               UNION
+               SELECT p.id FROM persons p JOIN gone g ON p.merged_into_canonical_id = g.id
+               WHERE p.is_active = 0)
+           SELECT id FROM gone ORDER BY id""",
+        (canonical_id,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _effective(own: str | None, inherited: set[str]) -> tuple[str | None, bool, bool]:
+    """One owner assertion read through a merge lineage: ``(value, inherited, held)``.
+
+    The person's own assertion always stands. Without one, the absorbed people's assertion
+    applies when they all agree. Any disagreement is held: nothing new is applied.
+    """
+    if own is not None:
+        return own, False, bool(inherited - {own})
+    if len(inherited) == 1:
+        return next(iter(inherited)), True, False
+    return None, False, bool(inherited)
+
+
+def effective_owner_preferred_name(
+    conn: sqlite3.Connection, canonical_id: str
+) -> tuple[str | None, bool, bool]:
+    """The owner's display-name correction for a person, read through their merge lineage.
+
+    Corrections stay attached to the id they were made on (so an undo separates them again);
+    the surviving person inherits an absorbed person's correction through this reader.
+    Returns ``(name, inherited, held)``; ``held`` means the lineage disagrees.
+    """
+    inherited = {
+        name
+        for member in lineage_members(conn, canonical_id)
+        if (name := owner_asserted_preferred_name(conn, member)) is not None
+    }
+    return _effective(owner_asserted_preferred_name(conn, canonical_id), inherited)
+
+
+def effective_entity_kind_assertions(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, tuple[str, bool]], set[str]]:
+    """Owner entity-kind assertions read through merge lineage.
+
+    Returns ``({person: (entity_kind, inherited)}, held)`` keyed by the person each assertion
+    counts for today; ``held`` names the people whose lineage disagrees.
+    """
+    own: dict[str, str] = {}
+    inherited: dict[str, set[str]] = {}
+    for asserted_on, kind in sorted(get_entity_kind_assertions(conn).items()):
+        target = live_canonical(conn, asserted_on)
+        if target == asserted_on:
+            own[target] = kind
+        else:
+            inherited.setdefault(target, set()).add(kind)
+    applied: dict[str, tuple[str, bool]] = {}
+    held: set[str] = set()
+    for target in sorted(own.keys() | inherited.keys()):
+        kind_value, was_inherited, is_held = _effective(
+            own.get(target), inherited.get(target, set())
+        )
+        if kind_value is not None:
+            applied[target] = (kind_value, was_inherited)
+        if is_held:
+            held.add(target)
+    return applied, held
+
+
+def inherited_name_targets(conn: sqlite3.Connection) -> list[str]:
+    """People whose display name may be owed to, or left over from, a merge lineage."""
+    absorbed = conn.execute(
+        """SELECT DISTINCT c.entity_canonical_id FROM corrections c
+           JOIN persons p ON p.id = c.entity_canonical_id
+           WHERE c.correction_type = 'identity' AND c.field = 'preferred_name'
+             AND p.is_active = 0 AND p.merged_into_canonical_id IS NOT NULL"""
+    ).fetchall()
+    marked = conn.execute(
+        "SELECT DISTINCT entity_canonical_id FROM corrections "
+        "WHERE correction_type = 'inherited_name'"
+    ).fetchall()
+    targets = {live_canonical(conn, str(row[0])) for row in absorbed}
+    targets.update(str(row[0]) for row in marked)
+    return sorted(targets)
+
+
+def standing_inherited(
+    conn: sqlite3.Connection, canonical_id: str, kind: str
+) -> tuple[str, str] | None:
+    """``(value_before, inherited_value)`` while an inherited assertion is in force.
+
+    ``kind`` is ``inherited_name`` or ``inherited_entity_kind``; its ``_withdrawn`` twin
+    closes it. The audit trail is the only record of what the person had before.
+    """
+    row = conn.execute(
+        "SELECT correction_type, old_value, new_value FROM corrections "
+        "WHERE entity_canonical_id = ? AND correction_type IN (?, ?) "
+        "ORDER BY rowid DESC LIMIT 1",
+        (canonical_id, kind, f"{kind}_withdrawn"),
+    ).fetchone()
+    if row is None or row[0] != kind:
+        return None
+    return str(row[1]), str(row[2])
+
+
+def entity_kind_stamp(conn: sqlite3.Connection, canonical_id: str) -> tuple[str, str | None]:
+    """``(entity_kind, entity_kind_source)`` as stamped on the person row."""
+    row = conn.execute(
+        "SELECT COALESCE(entity_kind, 'person'), entity_kind_source FROM persons WHERE id = ?",
+        (canonical_id,),
+    ).fetchone()
+    return (str(row[0]), row[1]) if row is not None else ("person", None)
+
+
+def restore_entity_kind_stamp(
+    conn: sqlite3.Connection, canonical_id: str, entity_kind: str, source: str | None
+) -> None:
+    """Put back the exact facet stamp a person had (no ``updated_at`` bump: it is a restore)."""
+    conn.execute(
+        "UPDATE persons SET entity_kind = ?, entity_kind_source = ? WHERE id = ?",
+        (entity_kind, source, canonical_id),
+    )
+
+
+def persons_with_entity_kind_source(conn: sqlite3.Connection, source: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT id FROM persons WHERE entity_kind_source = ? AND is_active = 1 ORDER BY id",
+        (source,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def merge_log_high_water(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM merge_log").fetchone()[0])
+
+
 def get_correction_idempotency(conn: sqlite3.Connection, key: str) -> str | None:
     """Return the cached response JSON for a correction idempotency key, or None on first use."""
     row = conn.execute(

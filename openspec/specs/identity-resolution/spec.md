@@ -121,6 +121,7 @@ The engine SHALL enforce that owner-asserted facts outrank inferred data and sur
 #### Scenario: Standing owner corrections survive re-ingest and rebuild
 - **WHEN** the owner calls `correct_person(field='preferred_name')`, `remove_identifier()`, `add_identifier()`, `record_identifier_release()`, `record_identifier_transfer()`, or `assert_entity_kind()`
 - **THEN** an append-only row is written to `corrections` (and `entity_kind_assertions` for entity kind), standing identifier removals block signal re-attachment until superseded by a later `identifier_add`, releases/transfers maintain half-open intervals re-applied during `project_identities()`, and `reclassify_entity_kinds()` never overwrites owner-asserted entity kinds
+- **AND** a preferred-name correction or entity-kind assertion made on a person later merged into another stays attached to its original canonical ID and is read through the merge lineage: an unopposed assertion applies to the survivor (entity kind stamped `owner_lineage`, each applied or withdrawn value recorded as a `system` audit row), conflicting assertions are held and none is newly applied, and undoing the merge restores the survivor's exact prior name and entity-kind stamp
 
 #### Scenario: Explicit owner confirmation and conflict holding
 - **WHEN** `confirm_owner()` is called with a `CanonicalID` or `OwnerCandidate`

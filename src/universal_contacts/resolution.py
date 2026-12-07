@@ -1584,7 +1584,10 @@ def _record_name_variant(
     # still recorded ABOVE (provenance the owner can inspect), but no promotion path may overwrite
     # the owner's chosen name — accretion, greeting corroboration, or opaque-stub upgrade alike.
     # Before this guard a source name seen three times silently replaced the correction.
-    if storage.owner_asserted_preferred_name(conn, canonical_id) is not None:
+    # The correction may have been made on a person since merged into this one: it is read
+    # through the merge lineage, and a disagreement inside the lineage blocks promotion too.
+    owner_name, _inherited, held = storage.effective_owner_preferred_name(conn, canonical_id)
+    if owner_name is not None or held:
         return
 
     if _is_greeting_name_candidate(signal):
