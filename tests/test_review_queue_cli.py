@@ -118,7 +118,7 @@ def test_merge_subcommand_json_output(tmp_path: Path) -> None:
     conn.commit()
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["merge", "--db", _db_flag(tmp_path), cand_id, "--json"])
+    result = runner.invoke(cli, ["merge", "--db", _db_flag(tmp_path), cand_id, "--yes", "--json"])
     assert result.exit_code == 0, result.output
     data = json.loads(result.output)
     assert data["status"] == "merged"
@@ -147,7 +147,7 @@ def test_merge_subcommand_updates_status(tmp_path: Path) -> None:
     conn.commit()
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["merge", "--db", _db_flag(tmp_path), cand_id])
+    result = runner.invoke(cli, ["merge", "--db", _db_flag(tmp_path), cand_id, "--yes"])
     assert result.exit_code == 0, result.output
     assert "Merged" in result.output or "merged" in result.output.lower()
 

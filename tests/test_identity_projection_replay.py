@@ -553,7 +553,7 @@ def test_cli_assert_replays_recent_findings_without_pii(tmp_path) -> None:
     engine._conn.close()
 
     runner = CliRunner()
-    result = runner.invoke(cli, ["assert", "--db", db_path, "--limit", "10", "--json"])
+    result = runner.invoke(cli, ["assert-replay", "--db", db_path, "--limit", "10", "--json"])
     assert result.exit_code == 0, result.output
     payload = json.loads(result.output)
     assert payload["reasserted"] == 2

@@ -55,9 +55,13 @@ Nerel Plumwick,nerel@example.com,
 uv run universal-contacts --db ./sample.db --phone-region CR import contacts.csv
 uv run universal-contacts --db ./sample.db list --json
 uv run universal-contacts --db ./sample.db search "Quillmere"
-uv run universal-contacts --db ./sample.db whois liora@example.com --json
+uv run universal-contacts --db ./sample.db show liora@example.com --json
+uv run universal-contacts --db ./sample.db review          # decide suggested duplicates
 uv run universal-contacts --db ./sample.db export --format json > portable-contacts.json
 ```
+
+`import --dry-run` checks a file and reports how many records would join someone already
+in the store, without writing.
 
 CSV accepts `name` and `email` / `phone`, or plural `emails` / `phones` with
 semicolon-delimited values. JSON accepts an array of objects with `name`, `emails`
@@ -100,29 +104,69 @@ is listed first as "this looks like you". Nothing in the queue merges until you 
 
 ## CLI
 
+`ucontacts --help` lists the everyday commands by task. `ucontacts maintenance` lists the
+upkeep and legacy commands, which all still run under their old names.
+
+A reference (`REF`) is a canonical ID (or its first 8 characters), an email, a phone, or an
+exact name or alias. A name shared by several people is refused with the candidates listed;
+nothing is guessed. An error prints what went wrong and a `Next step:` line.
+
 | Command | Purpose |
 |---|---|
-| `import PATH [--format json\|csv\|vcard] [--source LABEL]` | Read a contact file. The extension determines the default format. |
+| `import PATH [--format json\|csv\|vcard] [--source LABEL] [--dry-run]` | Read a contact file and print a summary. The extension determines the default format. |
 | `sync [--source apple_contacts]` | Sync Apple Contacts on macOS after `uv sync --extra macos`. |
-| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. `whois` accepts names, first names, name variants, nicknames, canonical IDs and identifiers. An ambiguous `whois` returns up to five candidates. |
-| `same-person REF REF [--yes] [--override-veto]` | Merge two people you know are one ("Dan and Daniel are the same person"). Shows what will move and asks first. `--override-veto` merges a pair you earlier marked as different or un-merged. |
-| `merges [--person REF] [--limit N] [--json]` | List recent merges: event ID, date, what did it, who was merged into whom, and whether it is active or undone. |
-| `undo-merge EVENT_ID [--reason TEXT] [--yes] [--json]` | Undo one merge exactly. Shows what returns and asks first. The merged-away person comes back with the identifiers that came from them, and the pair is marked as different people so an import does not merge them again. Refuses, with the reason, if the record has changed in a way that rules out an exact undo. |
-| `dupes [--fuzzy] [--json]` | List likely duplicates: shared email or phone, identical names, and with `--fuzzy` similar names. |
-| `candidates`, `review`, `merge CANDIDATE_ID`, `veto CANDIDATE_ID` | Review and accept or reject candidate pairs. |
-| `rescore-candidates [--apply] [--json]` | Re-score pending candidates with the current match model and retire the ones it would not queue. Dry run unless `--apply`. |
-| `history REF`, `split ID CONTACT_IDS...` | Inspect merge provenance (event IDs, source, `[undoable]`/`[undone]`) and split source contact IDs. `show` lists it too. |
-| `split --identifier-rows ID ROW_IDS...` | Split specific identifier rows. The MCP `list_identifiers` tool reports their IDs. |
-| `set-owner REF --confirm`, `whoami --json` | Confirm and inspect the owner. |
+| `list`, `show REF`, `whois REF`, `search QUERY` | Browse active people. `show` also lists merge provenance and the identifier row IDs `split` takes. `whois` is the looser lookup: it also accepts first names, name variants and nicknames, and an ambiguous `whois` returns up to five candidates. |
+| `review [--min-score N] [--owner-only]` | Go through suggested duplicates one decision at a time (see below). |
+| `candidates`, `explain CANDIDATE_ID [--verbose]` | List the suggestions, or show one: both records, the reasons in plain words, and a confidence. `--verbose` adds the scorer's own evidence lines. |
+| `merge CANDIDATE_ID [--yes] [--dry-run] [--name NAME]` | Merge one suggestion. Shows both records and asks first. |
+| `veto CANDIDATE_ID... [--below SCORE] [--dry-run]` | Mark suggestions as different people. `--below` lists the low-confidence tail and asks once. |
+| `same-person REF REF [--yes] [--dry-run] [--name NAME] [--override-veto]` | Merge two people you know are one. Shows what will move and asks first. `--override-veto` merges a pair you earlier marked as different or un-merged. |
+| `dupes [--fuzzy]` | List likely duplicates outside the queue: shared email or phone, identical names, and with `--fuzzy` similar names. |
+| `merges [--person REF] [--limit N]` | List recent merges: event ID, date, what did it, who was merged into whom, and whether it is active or undone. |
+| `undo-merge EVENT_ID [--reason TEXT] [--yes] [--dry-run]` | Undo one merge exactly. Shows what returns and asks first. The merged-away person comes back with the identifiers that came from them, and the pair is marked as different people. Refuses, with the reason, if an exact undo is no longer possible. |
+| `split REF IDS... [--identifier-rows] [--yes] [--dry-run]` | Move source contact IDs, or with `--identifier-rows` identifier rows, to a new person, and keep the two apart. |
+| `history REF` | Merge provenance: event IDs, source, `[undoable]`/`[undone]`. |
+| `add-identifier REF TYPE VALUE` | Attach an identifier to a person. |
 | `assert alias REF --value NAME` | Record a searchable alias. |
-| `assert relationship REF --value LABEL [--other REF]` | Record a relationship with another person. The second person defaults to the confirmed owner. |
-| `assert not_same REF --other REF` | Record an explicit distinct-person fact and a durable merge veto. |
+| `assert relationship REF --value LABEL [--other REF]` | Record a relationship. The second person defaults to the confirmed owner. |
+| `assert not_same REF --other REF` | Record that two people are different, as a durable merge veto. |
+| `set-owner REF [--yes]`, `whoami` | Say which person is you, and check it. |
 | `export --format json\|csv\|vcard` | Send portable records to standard output. |
-| `health --json`, `reindex --json` | Check the store and repair missing, stale, duplicate, or orphaned search rows. |
+| `health`, `maintenance` | Check the store; list the upkeep commands (`reindex`, `rescore-candidates`, `rebuild`, ...). |
 
-`resolve`, `accept`, `reject`, `review-queue`, and existing maintenance commands
-remain available. `assert-replay` reports projection replay diagnostics.
-`reindex` replaces the derived FTS table's contents in a single transaction.
+Conventions that hold on every command:
+
+- `--json` gives machine-readable output, and an error as
+  `{"error", "code", "message", "details"}` with exit code 1. A command that changes data
+  never waits at a prompt under `--json`: pass `--yes` to apply or `--dry-run` to preview.
+- A command that changes or removes existing data asks first; `--yes` skips the question
+  and `--dry-run` shows what would happen. The earlier `--confirm` and `--apply` flags still
+  work.
+- `--db PATH` works before or after the command name.
+- `rebuild`, the repair commands and `import --dry-run` print a snapshot command
+  (`sqlite3 people.db ".backup people.db.bak"`) before anything is written.
+
+### Reviewing duplicates
+
+`ucontacts review` shows one suggestion at a time: both records side by side with their
+identifiers and sources, why they might be one person, and how confident the match is
+(a percentage and *very likely*, *likely*, or *unsure*). One key decides:
+
+| Key | Decision |
+|---|---|
+| `m` | Same person: merge. |
+| `n` | Merge, and use the other record's name. |
+| `d` | Not the same: never suggest this pair again. |
+| `s` | Skip: it comes back after everything you have not seen. |
+| `p` | For three or more records: decide pair by pair. |
+| `u` | Undo the merge you just made. |
+| `?` | Show the scorer's evidence. |
+| `q` | Stop. Decisions made so far stay. |
+
+Records that chain together (three or more of one person) are one decision. "This looks
+like you" comes first, then the most confident. Every merge goes through the same confirmed
+merge as `same-person`, prints its `undo-merge` command, and shows up in `merges`.
+`review --json` and `candidates --json` list the same queue for scripts.
 
 ## MCP
 
@@ -140,30 +184,51 @@ configure the client with the installed executable's absolute path.
 }
 ```
 
-- `--read-only` exposes `search_people`, `get_person`, `whois`, `list_identifiers`,
-  `list_candidates` and `explain_match`. `whois` matches case- and accent-insensitively
-  and returns name variants, nicknames and typed, normalized identifiers, including
-  E.164 phone numbers. Ambiguous lookups return a list of candidates.
-- The full server also registers `find_duplicates`, `propose_merge`, `list_merges`,
-  `preview_undo` and `export`. `get_person` includes `merge_provenance` with each merge the
-  person was party to, with its event ID and whether it can be undone.
-- Write tools: `add_contact`, `add_identifier`, `remove_identifier`, `rename_person`,
-  `merge_people`, `merge` (a review candidate), `undo_merge`, `split`, `veto`,
-  `assert_fact`, `set_owner`, `import`. `import` accepts file contents and a format.
-  `split` accepts row IDs returned by `list_identifiers`.
-- Undoing a merge is two calls as well: `preview_undo(event_id)` returns what would be
-  restored and a `confirmation_token`, or `blocked` and `conflicts` when an exact undo
-  is not possible; then `undo_merge(event_id, token)`. An undone pair is not merged
-  again unless the person asks for `propose_merge(a, b, override_veto=true)`.
-- A person reference is a canonical ID, email, phone, or exact name or alias.
-- "These two are the same person" is two calls, so a person confirms it:
-  `propose_merge(a, b)` returns a summary and a `confirmation_token` and writes nothing;
-  show the summary, then `merge_people(a, b, token)` after the person agrees. The merge
-  is refused if either record changed since the preview, or if the pair was marked
-  as different people.
-- Tool annotations identify read-only tools and writes that can change existing
-  identity decisions. Both front ends run without an LLM. An embedding app can
-  optionally inject an `LLMProvider` into `PeopleEngine`.
+The loop an agent follows, with the person deciding every merge:
+
+1. `get_status` — how many people, how many suggestions wait, who the owner is.
+2. `list_candidates(limit, offset, min_score, owner_only)` — a page of suggestions. Each
+   carries its `candidate_id`, both people (ID, name, emails, phones, sources), a
+   confidence (`confidence_percent`, `confidence_label`), and a one-line `headline`.
+3. `explain_match(candidate_id)` — `owner_explanation` (reasons for and against in plain
+   words), the scorer's structured `reasons` beside it, and a `merge_preview` with a
+   `confirmation_token`. Show this to the person.
+4. `accept_candidate(candidate_id, confirmation_token)` after they agree, or
+   `reject_candidate(candidate_id)`. The receipt carries the `merge_event_id`.
+5. `preview_undo(merge_event_id)` then `undo_merge(merge_event_id, confirmation_token)` if
+   they change their mind.
+
+For two people the person names directly ("these two are the same"):
+`propose_merge(reference_a, reference_b)` returns a summary and a `confirmation_token` and
+writes nothing; show the summary, then `merge_people(reference_a, reference_b, token)`.
+`can_proceed` is false and `blocked`, `veto_reasons` and `user_action` say why when the
+pair was marked as different people; `override_veto=true` on both calls merges them anyway,
+only when the person asks.
+
+- `mcp --read-only` exposes only `get_status`, `search_people`, `get_person`, `whois`,
+  `list_identifiers`, `list_candidates` and `explain_match`. `whois` matches case- and
+  accent-insensitively and returns name variants, nicknames and typed, normalized
+  identifiers, including E.164 phone numbers. Ambiguous lookups return a list of candidates.
+- The full server adds the read tools `find_duplicates`, `propose_merge`, `list_merges`,
+  `preview_undo` and `export` (`limit`, `offset`). `get_person` includes `merge_provenance`:
+  each merge the person was party to, with its event ID and whether it can be undone.
+- Tools that add without changing an earlier decision: `add_contact`, `add_identifier`,
+  `rename_person`, `assert_fact`, `reject_candidate`.
+- Tools annotated destructive, so a client asks first: `accept_candidate`, `merge_people`,
+  `undo_merge`, `split`, `remove_identifier`, `set_owner`, `import` (`dry_run=true`
+  validates and reports without writing).
+- Every person argument is named `reference`: a canonical ID, email, phone, or exact name
+  or alias. `list_identifiers` returns the `row_id` values that `split(reference,
+  identifier_row_ids)` and `remove_identifier(reference, identifier_row_id)` take.
+- Errors are JSON: `{"error", "code", "message", "details"}`. `code` is stable,
+  `details.user_action` names the next tool call, and an ambiguous name carries its
+  candidates.
+- Renamed: `merge` is now `accept_candidate` and `veto` is `reject_candidate`; the old
+  names still work. Arguments `person`, `person_a`/`person_b`,
+  `identifier_id` and `identifier_ids` became `reference`, `reference_a`/`reference_b`,
+  `identifier_row_id` and `identifier_row_ids`.
+- Both front ends run without an LLM. An embedding app can optionally inject an
+  `LLMProvider` into `PeopleEngine`.
 
 ## Merge feed for downstream stores
 
@@ -194,7 +259,7 @@ first, and their `undo` events arrive in that order.
 | Setting | Purpose |
 |---|---|
 | `UNIVERSAL_CONTACTS_HOME` | Data root. Defaults to `~/.universal_contacts` with `db/people.db` and `logs/`. |
-| `--db PATH` | Use a specific SQLite store. Put the option before a subcommand to apply it to that command. |
+| `--db PATH` | Use a specific SQLite store. Works before or after the command name. |
 | `UNIVERSAL_CONTACTS_PHONE_REGION`, `--phone-region CR` | Region for unqualified numbers on import, Apple Contacts sync, and identifier lookup. The flag overrides the environment variable. The default is `US`. International numbers keep their country code. |
 | `UNIVERSAL_CONTACTS_SCAN_MACOS_IDENTITY`, `--scan-macos-identity` | Opt in to using local macOS identity signals and the Contacts Me card to discover owner candidates. Use `--no-scan-macos-identity` to override the environment. |
 | `UNIVERSAL_CONTACTS_ATTRIBUTED_BUNDLE` | Optional macOS bundle ID supplied by an embedding app for permission diagnostics. |
