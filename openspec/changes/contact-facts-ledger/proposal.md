@@ -1,119 +1,111 @@
 # Proposal: Contact facts ledger (`contact-facts-ledger`)
 
+## Prior Art
+
+**Reused from this repository:**
+- The time-sliced `identifiers` table stays the one linking index; its tenure triggers are
+  unchanged.
+- `normalization.is_usable_key`, `normalize_email`, `normalize_phone_e164` and
+  `schemas.name_utils.is_role_address`.
+- `correction_idempotency_keys`, re-keyed for this change.
+- `corrections` as the audit log.
+- `merge_candidates` and `matching.py` for review.
+- The `person_id_registry` and merge lineage from `stable-person-ids`.
+
+**Reused as ideas** (see [entity resolution](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §3, [agent memory](../../../docs/research/2026-12-07-agent-memory-systems.md) §1, [msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2–1.3):
+- Graphiti's bitemporal facts, where a fact is invalidated rather than deleted.
+- Informatica and Reltio per-field survivorship by trust rank.
+- vCard `PID`/`CLIENTPIDMAP` and JSContact 2.0 (RFC 9553, updated by RFC 9982).
+- msgvault's `etag`/`revision`, idempotency keys and `operation_may_have_completed`.
+
+**Built here, and why:**
+- The `claims` table and its survivorship rules. XTDB is overkill, and no library encodes
+  "owner > source > agent > inferred".
+- A small vCard 4.0 serializer. vobject targets vCard 3.0 (RFC 2426) and cannot emit
+  `PID`/`CLIENTPIDMAP`, `ANNIVERSARY` or `SOCIALPROFILE`; it stays only as the 3.0 parser.
+- A JSContact converter. No maintained Python library exists.
+
+**Why a new table, not `identifiers` or `corrections`:**
+- `identifiers` allows one open holder per value, which is correct for linking. But colleagues
+  share an employer and families share an address. Today the second colleague's `org` is
+  dropped (`resolution.py`: "a soft key held by someone else cannot be stored on the new
+  person").
+- `corrections` is an action log. It has no valid time and no state per value.
+
 ## Why
 
-The roadmap's third agent question is **"Update what we know about this person's contact
-data."** Today there is no safe way to answer it:
+This change answers roadmap question 3, **"Update what we know about this person's contact
+data,"** and fills the **fact-rememberer** role. Today:
+- `correct_person` overwrites the name;
+- addresses, birthdays and nicknames are not stored at all;
+- nothing records who said a value, when it was true, or whether an agent guessed it.
 
-- `correct_person` overwrites `persons.preferred_name`; the old value survives only as text in
-  `corrections`.
-- `add_identifier` refuses a value another person holds, but there is no record of who said it,
-  when it was true, or how sure we are.
-- Organisation, title and department live in `identifiers`, which allows **one open holder per
-  value**. Two colleagues at one employer cannot both hold an `org` row, so the second
-  colleague's employer is dropped (`resolution.py`: "a soft key held by someone else cannot be
-  stored on the new person").
-- Addresses, birthdays, anniversaries and nicknames from a source are not stored at all.
-
-This change makes Universal Contacts the **fact-rememberer** role in the roadmap. Every contact
-fact becomes a sourced **Claim** with valid time and recorded time. A survivorship policy turns
-the claims into the person card. An agent can add, replace, retire or retract values without
-overriding the owner and without merging anyone.
-
-It is not a CRM. It stores who a person is and how to reach them, and nothing else.
+This is not a CRM.
 
 ## What Changes
 
-- **New `claims` table**: an append-only ledger of Claims, `{claim_id, person_id, field, value,
-  value_normalized, params, source, source_record_id, asserted_by, valid_from, valid_to,
-  recorded_at, retracted_at, supersedes}`. Fields are a closed set: `name`, `nickname`, `email`,
-  `phone`, `handle`, `url`, `organization`, `title`, `department`, `address`, `birthday`,
-  `anniversary` and `relationship`.
-- **Survivorship**: the card is a deterministic projection of active claims. The order is owner >
-  source (by trust rank) > agent > inferred, then recency. Multi-valued fields are a union with
-  one preferred value. Conflicts are listed for review and never dropped.
-- **`update_contact`**: one agent verb with `add | replace | retire | retract` ops, `source_note`,
-  `expected_revision` (ETag, compare-and-swap), `idempotency_key`, `dry_run`, and
-  `operation_may_have_completed` on ambiguous failure.
-- **Hard identifiers never merge from a claim.** Adding an email, phone or hard handle that
-  another person holds returns a conflict and queues a scored review candidate.
-- **Agent claims stay agent claims.** They use `asserted_by=agent` until the owner promotes them
-  with `promote_claim`. Agent and inferred hard identifiers do not enter the `identifiers`
-  linking index.
-- **Point-in-time reads**: `get_card(as_of=…, known_at=…)` and `field_history`.
-- **Forget** purges the person's claims. No claim is written for a forgotten person.
-- **Export**: vCard 4.0 (`UID:urn:uuid:<person_id>`, `PREF`, `PID`/`CLIENTPIDMAP`, `X-UC-*`
-  parameters) and JSContact 2.0 Cards built from the card.
-- **Migration**: existing identifiers, owner name corrections, alias facts and relationship facts
-  become claims. `correct_person`, `add_identifier` and `assert_fact` (alias, relationship) are
-  re-expressed as claim writes.
-- **Change feed**: every committed write emits `claim_changed`, with field names and revision but
-  no values. The feed itself comes from `stable-person-ids`.
+- **Claims.** A `claims` ledger of Claims (roadmap vocabulary) keyed to
+  `person_id_registry(person_id)`, so a rebuild cannot delete or break them. Fields form a
+  closed set. A Claim's `kind` is `assert` or `deny`.
+- **Authority comes from the ingestion boundary**, as the roadmap's Authority rule defines it:
+  - `owner` is the owner;
+  - `source` is a trusted, owner-configured address book;
+  - `agent` covers `observe`, agent JSONL, msgvault and MCP `update`;
+  - `inferred` comes from rules.
+  Only owner Claims and source Claims on a *linkable* key hold tenures in `identifiers`. Agent
+  Claims never do until the owner promotes them with the CLI `promote` command (`admin`
+  family).
+- **Linkable-key validation lives at this boundary.** Placeholder or truncated values are
+  stored as evidence only and never become hard keys. Examples are a bare `linkedin.com/in`,
+  `/groups`, `/company`, `/profile/view`, old `/pub/` URLs, and role mailboxes.
+- **Bitemporal reads in a fixed order:**
+  1. visibility at `known_at`;
+  2. lineage at `known_at`;
+  3. applicability at `as_of`;
+  4. rank, where an explicit denial or retirement masks lower tiers from its effective date.
+  Then `get_card(as_of, known_at)` and `field_history` read from that.
+- **One entitlement rule.** Every Claim transition recomputes the value's tenure in the same
+  transaction. The card, exact lookup and replay therefore agree.
+- **`update_contact`** takes `add|replace|retire|retract` batches with atomic apply,
+  `expected_revision` (ETag), `dry_run` and `operation_may_have_completed`. Idempotency is keyed
+  by `(operation, principal, key)` with a request digest.
+- **A conflicting hard identifier never merges.** It returns a conflict and queues a review
+  candidate.
+- **Forget.** The ledger contributes its stores to the single forget cascade in
+  `vault-security`: claims, inbound relationship claims, receipts and revisions.
+- **Export.** vCard 4.0 and JSContact files with `uid` = `urn:uuid:<person_id>`. Card reads
+  carry `content_warning`.
 
 ## Capabilities
 
 ### New Capabilities
-- `contact-facts`: claim semantics, field registry, survivorship, conflicts, `update_contact`,
-  promotion, point-in-time reads. None of the existing capabilities covers fact semantics.
+- `contact-facts`: Claim semantics, survivorship, `update_contact`, reads. No existing
+  capability covers facts.
 
 ### Modified Capabilities
-- `universal-schema`: the `claims` table, `persons.contact_revision`, `directory_cards.fields_json`.
-- `identity-resolution`: claims never merge; owner retirement closes tenure; forget purges claims.
-- `export`: claim-backed vCard 4.0 and JSContact export.
+- `universal-schema`: `claims`, `contact_revisions`, re-keyed idempotency, `fields_json`.
+- `identity-resolution`: linkable keys, the entitlement rule, never-merge.
+- `export`: vCard 4.0 and JSContact.
 
 ## Impact
 
-- `storage.py`: additive DDL and a one-time backfill. `engine.py`: claim writes, card
-  projection, `update_contact`. New `claims.py` (field registry, normalizers, survivorship;
-  pure functions). New `jscontact.py`. `file_contacts.py`: richer export. MCP `update_contact`,
-  `get_card`, `field_history`; CLI `claims`, `card`, `promote`.
-- Depends on `stable-person-ids` (stable `person_id`, merge lineage, the `claim_changed` feed).
-  `source-adapters-v1` and `agent-identity-api` build on this change.
-- No new runtime dependency. vobject stays in the optional `vcard` extra.
-
-## Prior Art
-
-**Reused from this repository:** the time-sliced `identifiers` table and its tenure triggers stay
-the exclusive linking index. `record_identifier_release` closes a tenure.
-`correction_idempotency_keys` holds idempotency keys. `corrections` stays the owner-action audit
-log. The `read_owner_facts` merge-lineage CTE reads claims across merges. `same_person.py`
-provides state-bound tokens. `normalization.normalize` and `normalize_phone_e164` normalize
-values. `merge_candidates` and `matching.py` handle review.
-
-**Reused as ideas** (see [entity resolution and standards](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §3.1–3.3, [agent memory](../../../docs/research/2026-12-07-agent-memory-systems.md) §1, [msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2–1.3):
-- Graphiti's bitemporal edges: invalidate, never delete.
-- Informatica and Reltio per-field survivorship with a trust rank and a stored winning rule.
-- Google People `FieldMetadata {primary, source}`.
-- vCard `PID`/`CLIENTPIDMAP` (RFC 6350) and JSContact 2.0 (RFC 9553, RFC 9982).
-- msgvault `etag`/`revision`, idempotency keys, `operation_may_have_completed`, conflicts that
-  stay reviewable, and creation that refuses a known contact point.
-
-**Built here, and why:**
-- The bitemporal claims table. XTDB is overkill; the research recommends copying the model in
-  two SQLite tables.
-- The survivorship projection. It must encode "owner > source > agent > inferred", which no
-  library does.
-- The JSContact converter. No maintained Python library was found.
-
-**Why a new table rather than generalising `identifiers` or `corrections`:**
-- `identifiers` enforces one open holder per value. That is right for linking and wrong for
-  facts: colleagues share an employer, and families share a landline and an address.
-- `corrections` is an action log. It has no valid time and no per-value state.
-- Generalising either table would break the invariant it exists to keep.
-- The new table holds facts. `identifiers` keeps linking. `corrections` keeps auditing.
+- New `claims.py` (pure), `vcard4.py` and `jscontact.py`.
+- `storage.py`, `engine.py` and `normalization.py`.
+- CLI `card`, `claims`, `update`, `promote` (all with `--json`, and `--yes` for writes).
+- The MCP mapping belongs to `agent-mcp-surface-v1` (`contacts_update`, `contacts_history`).
+- Depends on `stable-person-ids`. `agent-identity-api` and `source-adapters-v1` build on this
+  change.
+- No new runtime dependency.
 
 ## Out of scope
 
-Notes, interactions, tasks, deals, cadence, scores, photos and custom fields. Changes to the
-matching scorer: whether it should read organisation from claims is `agent-identity-api`'s call.
-Writing claims back to external books (`source-adapters-v1`). Per-source mapping of new fields
-(`source-adapters-v1`).
+Notes, interactions, tasks, deals, cadence, scores, photos and custom fields. Changes to scorer
+weights. Write-back to external books. Frequency-based demotion of shared values, which
+`agent-identity-api` D7 owns. Bridge holds on ingest, which the roadmap's Authority rule
+covers; the paths that implement it are owned by `agent-identity-api` and `stable-person-ids`.
 
 ## Open questions
 
-1. Should MCP writes confirmed by the client count as `owner`? This proposal says `agent`,
-   following the roadmap's proposed answer to open owner decision 2.
-2. The JSContact vendor-extension prefix must be a domain the project controls. Which one?
-3. Should `note_person` be retired? It stores free text, which this vault excludes.
-4. Default source trust ranks are set per adapter manifest. Does the owner want to override them
-   per field or only per source?
+1. Which domain does the project control for the JSContact vendor-extension prefix?
+2. Should `note_person` be retired?
+3. How long should idempotency receipts be retained? Proposed: 30 days, and purged by forget.

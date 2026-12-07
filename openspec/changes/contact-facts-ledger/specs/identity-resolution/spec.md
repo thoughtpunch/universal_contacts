@@ -1,30 +1,53 @@
 ## ADDED Requirements
 
-### Requirement: A Claim never merges people
-Writing a Claim on a hard field (`email`, `phone`, or a `handle` that is `hard` in `MERGE_TIER`) SHALL NEVER merge two people. A value held by another live person SHALL return `conflict: identifier_held` and queue a scored review candidate with producer `contact_claim`. A value held by a forgotten person SHALL return `conflict: identifier_unavailable`, name no one, and queue nothing.
+### Requirement: Only linkable keys can be hard identifiers
+`normalization.is_linkable_key(identifier_type, normalized)` SHALL be the single ingest-boundary predicate for opening a tenure or locating a person by a hard key. Role mailboxes, placeholders, and truncated profile URLs SHALL NOT be linkable; such values MAY be stored as Claims with `params.linkable = false` and SHALL be evidence only.
+
+#### Scenario: Truncated or non-person LinkedIn URLs
+- **WHEN** a source carries `linkedin.com/in`, `linkedin.com/in/`, a `/pub/` URL, a `/groups/` URL, or `/profile/view?id=` as a `linkedin_url`
+- **THEN** none opens a tenure, locates a person, or merges anyone
+
+#### Scenario: Role mailbox
+- **WHEN** two cards both carry `info@example.com`
+- **THEN** the address is shown on both cards and does not link them
+
+#### Scenario: Existing non-linkable rows are migrated
+- **WHEN** the backfill meets an `identifiers` row whose key is not linkable
+- **THEN** its Claim is stored with `linkable = false` and its tenure is closed
+
+### Requirement: One entitlement rule drives the linking index
+A person SHALL hold a linkable hard value at instant t exactly when the value's governing statement at t is an owner or source `assert` for that person. `reconcile_tenure` SHALL recompute `identifiers` from this rule in the same transaction as every Claim transition, merge, undo, split, and forget, and replay SHALL reconcile before attachment.
+
+#### Scenario: Card, lookup, and replay agree
+- **WHEN** a number is corrected, transferred to another person, split off, and the store is replayed
+- **THEN** at every instant `get_card`, `lookup_identifier`, and the replayed store name the same holder
+
+#### Scenario: Stale re-import of a denied value
+- **WHEN** the owner denied a number and a re-import asserts it
+- **THEN** no tenure opens and no signal attaches by it
+
+#### Scenario: Future-dated Claim
+- **WHEN** the owner asserts a number valid from next month
+- **THEN** `lookup_identifier` finds the person only for instants from that date
+
+#### Scenario: Overlapping holders are contested
+- **WHEN** source Claims for two live people would hold the same number over overlapping instants
+- **THEN** neither holds it for the overlap and the pair is queued for owner review
+
+### Requirement: Agent Claims never link or merge
+Agent and inferred Claims on hard fields SHALL NOT hold tenures until promoted. Agent paths MAY use an existing tenure to locate a person. A Claim whose value another live person holds SHALL return `conflict: identifier_held` and queue a scored review candidate; a value tombstoned by forget SHALL return `conflict: identifier_unavailable`, name no one, and queue nothing.
 
 #### Scenario: Agent adds an email another person holds
 - **WHEN** an agent adds `bob@example.org` to person A and person B holds it
-- **THEN** the request returns `conflict: identifier_held` with B's `person_id`, no Claim is written on A, A and B stay separate, and a review candidate for (A, B) is pending
-
-#### Scenario: Review candidate survives an atomic refusal
-- **WHEN** that conflict makes the whole request refuse
-- **THEN** the review candidate is still committed, and a dry run reports `would_queue_review` instead of writing it
-
-### Requirement: Only owner and source Claims enter the linking index
-Owner and source Claims on hard fields SHALL open a tenure in `identifiers` through `insert_identifier` when the value is free. Agent and inferred Claims on hard fields SHALL be stored only in `claims` and MUST NOT enter `identifiers` until the owner promotes them.
+- **THEN** the request returns `identifier_held` with B's `person_id`, A and B stay separate, and a review candidate is pending even though the request applied nothing
 
 #### Scenario: An agent's guess cannot cause a later auto-merge
-- **WHEN** an agent adds `+15550100123` to person A and a later Apple Contacts card for a different person carries that number
-- **THEN** the card is not attached to A by hard-identifier match, because the number never entered `identifiers`
+- **WHEN** an agent adds `+15550100123` to A and a later Apple Contacts card for a different person carries that number
+- **THEN** the card does not attach to A
 
-#### Scenario: Owner retirement closes tenure
-- **WHEN** the owner retires a phone number with `valid_to = 2025-03-01`
-- **THEN** `record_identifier_release` closes the `identifiers` interval at that instant, so the number can later belong to someone else
+### Requirement: Ledger stores join the forget cascade
+The `vault-security` forget cascade SHALL delete the forgotten lineage's Claims, inbound `relationship` Claims that resolve into it, and its idempotency receipts, and SHALL tombstone the lineage's own Claim keys scoped by Claim interval. Claim writes SHALL refuse a forgotten lineage.
 
-### Requirement: Forget purges Claims
-`forget_person` SHALL delete every Claim of the forgotten person's lineage in the same transaction as the tombstone, every Claim write SHALL refuse a forgotten lineage, and `unforget_person` SHALL NOT restore purged Claims.
-
-#### Scenario: Forget then re-import
-- **WHEN** a person is forgotten and the next sync re-reads their card
-- **THEN** no Claim exists for them, no new Claim is written, and their identifiers stay bound to the tombstone
+#### Scenario: Forgetting a previous holder of a transferred number
+- **WHEN** a number moved from F to G in 2024 and F is forgotten
+- **THEN** F's Claims are gone, G's Claims and tenure for the number are untouched, and G's card still shows it

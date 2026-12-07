@@ -1,28 +1,34 @@
 ## ADDED Requirements
 
-### Requirement: Append-only claims table
-The store SHALL keep contact facts in an append-only `claims` table created by an additive migration. It SHALL NOT replace `identifiers` (the exclusive linking index), `corrections` (the action audit log), or `directory_cards` (raw source cards).
+### Requirement: Claims and contact revisions reference the durable ID registry
+The store SHALL keep Claims in an append-only `claims` table and per-person revisions in `contact_revisions`, both referencing `person_id_registry(person_id)`, never `persons`. Neither table SHALL be touched by `reset_identity_projection()`.
 
-#### Scenario: Claims table schema
+#### Scenario: Claims schema
 - **WHEN** the migration runs
-- **THEN** `claims` has `claim_id` (TEXT PK, UUID v7), `person_id` (FK `persons(id)`), `field` (CHECK in the closed field set), `value`, `value_normalized`, `params` (JSON, default `'{}'`), `source`, `source_record_id` (nullable), `asserted_by` (CHECK in `owner`, `source`, `agent`, `inferred`), `valid_from` and `valid_to` (nullable, CHECK `valid_to > valid_from`), `recorded_at`, `retracted_at` (nullable, CHECK `>= recorded_at`), `supersedes` (nullable FK, partial UNIQUE), `created_at`, `updated_at`
-- **AND** it is indexed on `(person_id, field, value_normalized)` and `(field, value_normalized)`
+- **THEN** `claims` has `claim_id` (PK), `person_id` (FK registry), `field` (closed set), `kind` (`assert`/`deny`), `value`, `value_normalized`, `params`, `source`, `source_record_id`, `asserted_by` (CHECK in the four tiers), `valid_from`, `valid_to` (CHECK `valid_to >= valid_from`), `recorded_at`, `retracted_at`, `supersedes`, `created_at`, `updated_at`, and is registered as `LOG_APPEND`
+
+#### Scenario: Rebuild with foreign keys on
+- **WHEN** `reset_identity_projection()` deletes every `persons` row with `PRAGMA foreign_keys = ON`
+- **THEN** it succeeds, and every Claim and `contact_revision` is unchanged afterwards
 
 #### Scenario: Only retraction may update a Claim
-- **WHEN** any statement updates a `claims` column other than setting `retracted_at` from `NULL`
+- **WHEN** a statement updates any `claims` column other than setting `retracted_at` from `NULL`
 - **THEN** a trigger aborts it
 
-#### Scenario: Projection reset keeps Claims
-- **WHEN** `reset_identity_projection()` runs
-- **THEN** no row of `claims` is deleted
+#### Scenario: Backfill
+- **WHEN** the migration runs over existing `identifiers` rows and owner name, alias, and relationship corrections
+- **THEN** each becomes a Claim with `params.migrated_from`, owner-originated rows become `owner` Claims, and a rerun adds nothing
 
-#### Scenario: Backfill from existing tables
-- **WHEN** the migration runs on a store with `identifiers` rows, `identity` corrections on `preferred_name`, and `owner_fact` alias and relationship corrections
-- **THEN** each becomes a Claim with `params.migrated_from` naming its origin, owner-originated rows become `asserted_by = owner`, the epoch `valid_from` maps to `NULL`, and rerunning the migration adds nothing
+### Requirement: Idempotency receipts scoped by endpoint and principal
+`correction_idempotency_keys` SHALL be rebuilt with `PRIMARY KEY (endpoint, principal, idempotency_key)` and a `request_digest` column, existing rows migrated with `principal = 'cli'`, and rows older than 30 days pruned.
 
-### Requirement: Contact revision and directory card fields columns
-The store SHALL add `persons.contact_revision INTEGER NOT NULL DEFAULT 0`, incremented in the same transaction as any Claim write or any merge, undo, or split that changes the person's lineage, and `directory_cards.fields_json TEXT NOT NULL DEFAULT '{}'` holding the card's `ContactFields`.
+#### Scenario: Migration keeps existing receipts
+- **WHEN** the rebuild runs on a store with receipts
+- **THEN** each receipt is still replayable under `principal = 'cli'`
 
-#### Scenario: Revision bumps on merge
-- **WHEN** two people are merged
-- **THEN** the survivor's `contact_revision` increases, so a stale `expected_revision` from before the merge is refused
+### Requirement: Directory card fields column
+`directory_cards` SHALL gain `fields_json TEXT NOT NULL DEFAULT '{}'` holding the card's `ContactFields`.
+
+#### Scenario: Dormant card keeps its fields
+- **WHEN** a dormant card later activates
+- **THEN** its stored fields become source Claims without re-reading the source
