@@ -31,11 +31,15 @@ The engine SHALL store every contact fact as a Claim with a `kind` (`assert` or 
 - **THEN** an owner Claim with the same value is appended and the agent Claim remains in `field_history`
 
 ### Requirement: Point-in-time survivorship
-The card at `(as_of, known_at)` SHALL be computed in this order: statements visible at `known_at`; the merge lineage as of `known_at`; statements whose interval contains `as_of`; then per value the best tier, then trust rank, then latest record. A governing `deny` SHALL make the value not current. The result SHALL be deterministic.
+The card at `(as_of, known_at)` SHALL be computed in this order: statements visible at `known_at`; the merge lineage and split allocations as of `known_at`; statements whose interval contains `as_of`; supersession among those applicable statements only; then per value the best tier, then trust rank, then latest record. A governing `deny` SHALL make the value not current. The result SHALL be deterministic.
 
 #### Scenario: Disjoint tenures of one value
 - **WHEN** a number is asserted for 2015–2018 and, recorded later, again from 2023
 - **THEN** `get_card(as_of=2016-06-01)` shows the number and `get_card(as_of=2020-06-01)` does not
+
+#### Scenario: A superseding statement with a disjoint interval hides nothing
+- **WHEN** a 2015–2018 assertion of a number is superseded by a later statement valid only from 2023
+- **THEN** `get_card(as_of=2016-06-01)` still shows the 2015–2018 assertion, and `get_card(as_of=2024-01-01)` shows only the superseding one
 
 #### Scenario: What did we believe last week
 - **WHEN** a Claim was recorded yesterday, or a merge happened yesterday
@@ -69,7 +73,7 @@ A `deny` Claim SHALL state that a value is not true over its interval and SHALL 
 - **THEN** the op returns `outranked` and nothing changes
 
 ### Requirement: update_contact batch with CAS, idempotency, and dry run
-The engine SHALL expose `update_contact(reference, changes, source_note, expected_revision, idempotency_key, dry_run)` with ops `add`, `replace`, `retire`, `retract`, applied atomically, returning per-op results (`applied`, `no_op`, `outranked`, `conflict`), `contact_revision`, and the ETag `"<person_id>:<contact_revision>"`.
+The engine SHALL expose `update_contact(reference, changes, source_note, expected_revision, idempotency_key, dry_run)` with ops `add`, `replace`, `retire`, `retract`, applied atomically, returning per-op results, the registry's `contact_revision`, and the ETag `"<person_id>:<contact_revision>"`. Receipts SHALL be stored only in `vault-security`'s `operation_receipts` with `operation = "update_contact"`.
 
 #### Scenario: Compare-and-swap
 - **WHEN** a request with `replace`, `retire`, or `retract` carries a stale or missing `expected_revision`
@@ -81,7 +85,7 @@ The engine SHALL expose `update_contact(reference, changes, source_note, expecte
 
 #### Scenario: Keys are scoped by principal
 - **WHEN** two principals use the same `idempotency_key`
-- **THEN** their requests do not collide
+- **THEN** their requests do not collide, and both receipts are rows of `operation_receipts`, with no ledger-owned receipt table
 
 #### Scenario: Dry run writes nothing
 - **WHEN** `dry_run` is true
