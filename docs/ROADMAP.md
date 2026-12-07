@@ -178,25 +178,34 @@ Tool output marks contact-supplied text with one wire field, `content_warning`.
 ## Changes and order
 
 ```
-0 close-out ── stable-person-ids ──┬── contact-facts-ledger ──┬── agent-identity-api ──┬── agent-mcp-surface-v1 ── agent-packaging
-                                   │                          │                        └── identity-eval-and-calibration
-                                   ├── vault-security ────────┼── (MCP and eval depend on it)
-                                   │                          ├── source-adapters-v1
-                                   │                          └── contacts-writeback (also needs vault-security)
+0 close-out → 1 stable-person-ids → 2 vault-security (maintenance lock, authorization matrix,
+receipts) → 3 contact-facts-ledger (backfill runs under the lock) → 4 agent-identity-api →
+5 identity-eval-and-calibration → 6 agent-mcp-surface-v1 → 7 source-adapters-v1 →
+8 contacts-writeback → 9 agent-packaging; joint MCP latency and acceptance gate after 6 and 9
 ```
 
 | # | Change | Answers | Depends on |
 |---|---|---|---|
 | 0 | Close out current work: archive and sync `probabilistic-matching`, `add-read-only-mcp` and `merge-provenance-undo` (after the owner confirms its task 1.1) before any 1.0 change archives, so later deltas modify specs that exist; land the stricter bridge rule from `fix/ingest-hardening-review3-full` | — | — |
 | 1 | `stable-person-ids` | Source of truth | 0 |
-| 2 | `contact-facts-ledger` | Q3, fact-rememberer | 1 |
-| 3 | `agent-identity-api` | Q1, Q2, linker | 1, 2 |
-| 4 | `vault-security` | Vault, authorization matrix | 1 |
-| 5 | `agent-mcp-surface-v1` | All three, for agents | 3, 4 |
-| 6 | `identity-eval-and-calibration` | How confident, proven | 3, 4 |
-| 7 | `source-adapters-v1` | More evidence, export | 2 |
-| 8 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 5 |
-| 9 | `contacts-writeback` | Cleaner: push reviewed deletes, merges and enrichments back to the address book | 1, 2, 4 (shares the Apple field mapping with 7) |
+| 2 | `vault-security` | Vault, authorization matrix, the one receipt table, preview TTL | 1 |
+| 3 | `contact-facts-ledger` | Q3, fact-rememberer | 1, 2 |
+| 4 | `agent-identity-api` | Q1, Q2, linker | 1, 3 |
+| 5 | `identity-eval-and-calibration` | How confident, proven (calibration exists before any surface publishes a probability) | 4 |
+| 6 | `agent-mcp-surface-v1` | All three, for agents | 2, 4, 5 |
+| 7 | `source-adapters-v1` | More evidence, export; owns the Apple field mapping | 3 |
+| 8 | `contacts-writeback` | Cleaner: push reviewed deletes, merges and enrichments back to the address book | 1, 2, 3, 7 |
+| 9 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 6 |
+
+The MCP stdio latency gate and the client acceptance run are joint gates measured after 6 and 9
+both land, so no change depends on a later one.
+
+**Single owners for shared contracts:** the person_id registry and its `contact_revision`
+belong to `stable-person-ids`; the authorization matrix, preview/decision token TTL, error
+mapping and the one idempotency-receipt table belong to `vault-security`; the identifier
+tenure and holder rule (contest, sharing, issuer scoping) belongs to `contact-facts-ledger`;
+match levels, bands and `review_eligible` belong to `agent-identity-api`; the MCP catalogue
+and wire schemas belong to `agent-mcp-surface-v1`, imported from the engine schemas.
 
 An ordered archive rehearsal (archive 0–9 in sequence on a scratch branch, `openspec
 validate --all --strict` after each) is part of the release gate.
