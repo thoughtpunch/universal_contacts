@@ -28,7 +28,7 @@ the parity verb for `contacts_decide`, colliding with row 2b's owner commit comm
   `observe`, `update`, `review decide`, `preview merge`, `preview unmerge`, `preview forget`.
 - **No collisions**: `decide` (row 2b), `forget` (row 2c), promotion and `migrate origin`
   (row 3a), `changes baseline` (row 1b), `enrich location` (row 5), `push` (rows W1–W3),
-  `vault` (row 2a) and `eval` (rows 8a, 8b) keep their owners; `review` becomes a group whose
+  `vault` (rows 2b, 2c) and `eval` (rows 8a, 8b) keep their owners; `review` becomes a group whose
   bare form is today's interactive review.
 - **Agent principal**: parity verbs act as an agent, like the MCP server; `update` and
   `observe` write `agent` claims, and the privileged verbs only preview. The owner still

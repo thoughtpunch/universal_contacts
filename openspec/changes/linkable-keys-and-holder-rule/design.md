@@ -78,7 +78,7 @@ a stale re-import of a denied value adds no claimant.
 stale value is matchable mid-replay. **`reset_identity_projection`** deletes `identifiers` as
 before; the rebuild re-derives every row from Claims.
 
-**Cutover.** On landing, under row 2a's maintenance lock, `reconcile_tenure` runs for every key
+**Cutover.** On landing, under row 1a's maintenance lock, `reconcile_tenure` runs for every key
 present in Claims or `identifiers`. Rows with non-linkable keys, agent-only backing or
 contested claimants close; the run reports counts per outcome, never values.
 

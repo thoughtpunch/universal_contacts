@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Owner gold set is report-only and leaks nothing
-The evaluation SHALL keep owner labels in an encrypted store under `UNIVERSAL_CONTACTS_HOME/eval/`, opened through the keyed opener of `vault-encryption-and-lock`, as immutable labels between hashed durable record or observation keys with frozen decision-time features, and SHALL only report on them.
+The evaluation SHALL keep owner labels in a store under `UNIVERSAL_CONTACTS_HOME/eval/`, opened through the `connect_store` of `person-id-registry` so that it is encrypted exactly when the main store is, as immutable labels between hashed durable record or observation keys with frozen decision-time features, and SHALL only report on them.
 
 #### Scenario: Labels from decisions
 - **WHEN** `ucontacts eval labels build` runs

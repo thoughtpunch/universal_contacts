@@ -1,10 +1,10 @@
 # Tasks
 
 ## 0. Preconditions
-- [ ] 0.1 `vault-encryption-and-lock`, `forget-erasure` and `identity-eval-and-calibration` archived
+- [ ] 0.1 `person-id-registry`, `forget-erasure` and `identity-eval-and-calibration` archived
 
 ## 1. Label store
-- [ ] 1.1 `evaluation/gold.py`: `labels.db` through the keyed opener; schema with hashed record keys and frozen features; label fingerprint
+- [ ] 1.1 `evaluation/gold.py`: `labels.db` through `connect_store`; schema with hashed record keys and frozen features; label fingerprint
 - [ ] 1.2 Harvest (undo unlabelled unless `different`); transitive derivation and contradiction exclusion; idempotent re-run
 
 ## 2. Audit and report

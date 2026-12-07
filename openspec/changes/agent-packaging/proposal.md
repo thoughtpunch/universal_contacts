@@ -1,7 +1,7 @@
 # Proposal: agent-packaging
 
-Roadmap row **10**, which also runs the joint 1.0 gates. Depends on `vault-encryption-and-lock`
-(2a), `agent-permissions-and-receipts` (2b), `name-folding-and-scorer-v3` (7a),
+Roadmap row **10**, which also runs the joint 1.0 gates. Depends on `agent-permissions-and-receipts`
+(2b), `store-encryption` (6, only to document and test encryption as an option), `name-folding-and-scorer-v3` (7a),
 `identity-eval-and-calibration` (8a), `agent-mcp-surface-v1` (9a) and `cli-json-parity` (9b).
 
 ## Prior Art
@@ -40,8 +40,11 @@ rule or that contact text is untrusted.
   against that exact wheel; promotion publishes the same bytes. Public PyPI is **not normative**
   while the licence is Proprietary (ROADMAP owner decision 2). Every client path installs that
   hash-pinned wheel (`uvx --from "universal-contacts @ <wheel URL>#sha256=<hash>" ucontacts mcp`);
-  no path builds from source. Generated configs reference the vault key file
-  (`UNIVERSAL_CONTACTS_DB_KEY_FILE`) and, for elevated families, `--token-file`; never a raw key.
+  no path builds from source. Generated configs reference the key file
+  (`UNIVERSAL_CONTACTS_DB_KEY_FILE`) only when the owner has turned on the optional encryption, and,
+  for elevated families, `--token-file`; never a raw key. Encryption is documented as an option
+  (worth it when the store is backed up or synced off the Mac, or a shell-capable agent shares the
+  account); the default install is a plain store protected by FileVault.
 - **Licence audit** of runtime dependencies before any distribution: `unidecode` (GPL-2.0+) must
   be absent (`name-folding-and-scorer-v3` replaced it with `anyascii`), and `nameparser`
   (LGPL-2.1+, imported unmodified) needs a recorded owner exception; a failing audit blocks
@@ -49,8 +52,8 @@ rule or that contact text is untrusted.
 - **One bundle tree** `plugin/`, rendered from templates in the wheel and committed: Agent
   Plugins v1 `plugin.json` + `mcp.json` (with `$schema`), Claude `.claude-plugin/plugin.json` +
   `.mcp.json`, and `skills/universal-contacts/SKILL.md`. Server name `contacts`; no `env`, no
-  `cwd`; the vault stays at `UNIVERSAL_CONTACTS_HOME` and its key in `vault-encryption-and-lock`
-  custody.
+  `cwd`; the store stays at `UNIVERSAL_CONTACTS_HOME`, and its key (if encryption is on) in
+  `store-encryption` custody.
 - **SKILL.md** embedding `agent-mcp-surface-v1`'s canonical guide sections verbatim (three
   questions, `content_warning`, the owner-commit rule with row 2b's `ucontacts decide <token>`,
   `location` vs `phone_location`) plus worked MCP and `cli-json-parity` examples and

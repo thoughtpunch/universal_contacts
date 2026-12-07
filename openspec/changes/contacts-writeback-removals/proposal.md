@@ -1,8 +1,8 @@
 # Proposal: Reviewed removals pushed to the address book (`contacts-writeback-removals`)
 
 Roadmap row **W1** (Phase 2, first owner release). Depends on `writeback-feasibility-spike` (0s),
-`person-id-registry` (1a), `vault-encryption-and-lock` (2a) and `agent-permissions-and-receipts`
-(2b). Runs in parallel with `forget-erasure` (2c). Re-homed from the former
+`person-id-registry` (1a) and `agent-permissions-and-receipts` (2b); it does not need the
+optional `store-encryption` (row 6). Runs in parallel with `forget-erasure` (2c). Re-homed from the former
 `contacts-writeback` change, which is split into W1 (this), `contacts-writeback-updates-and-merges`
 (W2) and `contacts-writeback-forget` (W3).
 
@@ -20,7 +20,7 @@ Repositories checked with `gh api` on 2026-12-07.
   for an optional per-account snapshot used only to verify that deletes reached iCloud or Google.
 - **From this repository and sibling rows:** `AppleContactsProvider` (fail-closed per-container
   read), `directory_cards`; from 1a the `person_id` registry, `person_records` and its
-  explicit-target rebind; from 2a the keyed opener and maintenance lock; from 2b the CLI-only
+  explicit-target rebind, `connect_store` and the maintenance lock; from 2b the CLI-only
   `push.*` policy table, `operation_receipts` and the audit log; from 0s the feasibility verdict.
 
 **Reused as ideas:** msgvault's `operation_may_have_completed`; Reltio/MDM "never reuse a retired ID".
@@ -51,7 +51,7 @@ ship first, on their own, behind a proven-safe delete path.
   the owner can never be marked.
 - **Delete-only plan, apply, undo.** `push plan` turns current `remove` marks into delete items bound
   to card digest, policy revision, person revision and forget epoch. `push apply <plan> --commit
-  --approve <digest>` deletes, per item: archive (encrypted vCard + full snapshot) → journal intent
+  --approve <digest>` deletes, per item: archive (vCard + full snapshot, in the store, so encrypted iff the store is) → journal intent
   → tagged save → verify and history proof → outcome. Receipts (`operation_receipts`), reconcile of
   in-doubt intents before every push and sync, and batch limits make it crash-safe and resumable.
   `push undo` re-creates deleted cards verbatim from the archive and rebinds each to its original
@@ -85,7 +85,7 @@ ship first, on their own, behind a proven-safe delete path.
 - New `writeback/` package (`inventory.py`, `planner.py` pure, `journal.py`, `apply.py`,
   `reconcile.py`, `proof.py`, `archive.py`, `feasibility.py`, `tally.py`),
   `providers/contact_store.py`, `testing/fake_contact_store.py`.
-- Additive categorized tables in the encrypted store; CLI `push …`. No MCP surface.
+- Additive categorized tables in the store; CLI `push …`. No MCP surface.
 - No new dependency (vdirsyncer is an owner-run tool, not imported).
 - **Permission:** the process running the CLI needs Contacts access, in practice the terminal app
   that launched it.

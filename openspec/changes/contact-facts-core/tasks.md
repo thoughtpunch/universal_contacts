@@ -2,7 +2,7 @@
 
 ## 1. Decide
 - [ ] 1.1 Owner answers the open question (`note_person`)
-- [ ] 1.2 Confirm rows 1a, 1b, 2a, 2b, 2c are archived first; confirm their interfaces (registry `contact_revision`, lineage as of a time, the split primitive's hook point, the change-event writer, `operation_receipts`, maintenance lock, `FORGET_PURGERS`, tombstone step)
+- [ ] 1.2 Confirm rows 1a, 1b, 2b, 2c are archived first; confirm their interfaces (registry `contact_revision`, lineage as of a time, the split primitive's hook point, the change-event writer, `operation_receipts`, maintenance lock, `FORGET_PURGERS`, tombstone step)
 
 ## 2. Schema
 - [ ] 2.1 `claims` (FK registry, field CHECK incl. `location`/`phone_location`, `kind`, empty-interval-legal CHECK, retraction-only trigger); `TABLE_CATEGORIES`; migration idempotency test

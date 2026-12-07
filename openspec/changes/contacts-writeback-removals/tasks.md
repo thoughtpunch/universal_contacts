@@ -1,8 +1,8 @@
 # Tasks: Reviewed removals pushed to the address book
 
 ## 1. Decide and verify
-- [ ] 1.1 Confirm `writeback-feasibility-spike`, `person-id-registry`, `vault-encryption-and-lock` and `agent-permissions-and-receipts` are archived; record which container types the 0s verdict makes `automated`
-- [ ] 1.2 Confirm consumed contracts: 1a explicit-target rebind of a record key to a `person_id`; 2b CLI-only `push.*` policy row, `operation_receipts` for `push.apply` and `push.undo`, audit log; 2a maintenance lock and keyed opener
+- [ ] 1.1 Confirm `writeback-feasibility-spike`, `person-id-registry` and `agent-permissions-and-receipts` are archived; record which container types the 0s verdict makes `automated`
+- [ ] 1.2 Confirm consumed contracts: 1a explicit-target rebind of a record key to a `person_id`; 2b CLI-only `push.*` policy row, `operation_receipts` for `push.apply` and `push.undo`, audit log; 1a maintenance lock and `connect_store`
 - [ ] 1.3 Owner confirms defaults: 50% / 25-card account note, 25 deletes per apply (hard cap 500), 7-day plan expiry, 30-second lock wait
 
 ## 2. Store, lock, schema

@@ -1,6 +1,6 @@
 # Proposal: Owner gold set and audit (`owner-gold-set-audit`)
 
-Roadmap row **8b**. Depends on `vault-encryption-and-lock` (2a), `forget-erasure` (2c)
+Roadmap row **8b**. Depends on `person-id-registry` (1a), `forget-erasure` (2c)
 and `identity-eval-and-calibration` (8a). Can run in parallel with `agent-mcp-surface-v1`.
 
 ## Prior Art
@@ -8,7 +8,8 @@ and `identity-eval-and-calibration` (8a). Can run in parallel with `agent-mcp-su
 ### Reused
 - **`identity-eval-and-calibration`**: metrics, applicability rules, report stamp and
   `ucontacts eval run`; this change adds the owner benchmark to them.
-- **`vault-encryption-and-lock`**: the keyed opener, so `labels.db` is encrypted like the vault.
+- **`person-id-registry`**: `connect_store`, so `labels.db` is encrypted exactly when the store
+  is (the optional `store-encryption`, row 6, converts it with the rest of the home).
 - **`forget-erasure`**: record tombstones (`fgt:<hmac>` record-key HMAC) and the generic
   `forget_jobs` protocol for stores in other files, with its `ForgetPendingError`; labels plug
   in as one consumer.

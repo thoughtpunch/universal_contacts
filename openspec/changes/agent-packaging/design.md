@@ -4,9 +4,9 @@
 
 `agent-mcp-surface-v1` (9a) fixes the fourteen `contacts_*` tools, the hand-off to the owner
 and the canonical `contacts_guide` sections; `cli-json-parity` (9b) provides
-`ucontacts <verb> --json` and `ucontacts schema --json`. `vault-encryption-and-lock` (2a) owns
-key custody (`UNIVERSAL_CONTACTS_DB_KEY_FILE` or the OS keychain; the key itself is never an
-argument or environment value); `agent-permissions-and-receipts` (2b) owns agent token files,
+`ucontacts <verb> --json` and `ucontacts schema --json`. `store-encryption` (6) owns the
+optional encryption and its key custody (`UNIVERSAL_CONTACTS_DB_KEY_FILE` or the OS keychain; the
+key itself is never an argument or environment value); nothing here requires encryption to be on; `agent-permissions-and-receipts` (2b) owns agent token files,
 the policy matrix and `ucontacts decide <token>`. `identity-eval-and-calibration` (8a) provides
 `synthetic-10k` and the report stamp. This change makes
 the surface installable and teachable in Hermes, OpenClaw, Claude Code and Codex. Client facts
@@ -42,8 +42,9 @@ no client builds from source or picks a different artifact. A verification task 
 rejects a hash mismatch; if it does not, setup switches every path to `uv tool install
 --require-hashes` from a generated requirements file and `command: ucontacts`.
 
-Key: generated configs set `UNIVERSAL_CONTACTS_DB_KEY_FILE=<path>` (a path, not a secret) when
-the owner chose a key file, or nothing when the keychain is used (`vault-encryption-and-lock`); they
+Key: only in an encrypted home (`store-encryption`), generated configs set
+`UNIVERSAL_CONTACTS_DB_KEY_FILE=<path>` (a path, not a secret) when the owner chose a key file, or
+nothing when the keychain is used; a plain home emits nothing. They
 never emit `UNIVERSAL_CONTACTS_DB_KEY` or any key value. Headless clients use the key file,
 which also avoids keychain prompts for `uvx`'s changing interpreter path.
 
@@ -162,9 +163,9 @@ Script `tests/acceptance/three_questions.yaml` on the synthetic vault: Q1 by pho
 
 | Layer | How |
 |---|---|
-| Automated, every RC | run the generated `uvx` command against the staged wheel URL and hash in a clean environment with `UNIVERSAL_CONTACTS_DB_KEY_FILE` pointing at a 0600 test key file and an empty home, and once more with a test token file and `--allow-review`; replay the script over stdio; check `--print` golden files and `--check` against fixture configs |
+| Automated, every RC | run the generated `uvx` command against the staged wheel URL and hash in a clean environment with an empty home (plain store), once more with `UNIVERSAL_CONTACTS_DB_KEY_FILE` pointing at a 0600 test key file in an encrypted home, and once more with a test token file and `--allow-review`; replay the script over stdio; check `--print` golden files and `--check` against fixture configs |
 | Opt-in `--real-agents` | drive installed clients headless where they offer it; asserts tool calls; costs money |
-| Manual, every RC | clean profile per client, its one command, key provisioned explicitly (env or keychain, recorded), the three prompts; record client version, pass/fail and tool calls (aggregates, synthetic vault) |
+| Manual, every RC | clean profile per client, its one command, plain store, or key provisioned explicitly when encryption is on (env or keychain, recorded), the three prompts; record client version, pass/fail and tool calls (aggregates, synthetic vault) |
 
 Promotion requires the automated layer green on the RC hash and passing manual records for all
 four clients.
@@ -175,7 +176,8 @@ Measured on the release candidate's staged wheel, after `agent-mcp-surface-v1` a
 have both landed, so no row depends on a later one:
 
 - **MCP stdio latency** (`tests/perf/test_stdio_latency.py`): the staged wheel serves
-  `synthetic-10k` (8a's `FIXTURE_10K_SEED`, encrypted vault, test key file) over stdio. After
+  `synthetic-10k` (8a's `FIXTURE_10K_SEED`) over stdio, measured on a plain store and again on an
+  encrypted one with a test key file; both must meet the budget. After
   one warm-up call per tool, at least 1,000 calls each of `contacts_resolve` (generated
   answerable, retrieval and unanswerable queries), `contacts_compare` and `contacts_get`
   (default arguments) are timed from request write to response read. Budget: **p95 ≤ 250 ms
@@ -183,9 +185,10 @@ have both landed, so no row depends on a later one:
   **≤ 3 s**. The report carries 8a's stamp plus CPU model and client-side timer; a miss blocks
   promotion.
 - **Upgrade test** (`tests/acceptance/test_upgrade.py`): a committed synthetic pre-1.0 store
-  (plaintext, pre-registry schema) is upgraded by the staged wheel through the one-command
-  migration of `vault-encryption-and-lock` under the maintenance lock; afterwards every
-  pre-1.0 person resolves to the same `person_id` and the three-question script passes.
+  (plaintext, pre-registry schema) is upgraded by the staged wheel through row 1a's migration
+  runner under the maintenance lock; afterwards every pre-1.0 person resolves to the same
+  `person_id` and the three-question script passes; the same holds after `ucontacts vault encrypt`
+  (`store-encryption`) on the upgraded store.
 - **Ordered archive rehearsal**: on a scratch branch, archive every roadmap row in order and
   run `openspec validate --all --strict` after each; any failure blocks the release.
 - **Real-client acceptance** (D8 manual layer) and immutable-wheel promotion (D1).
@@ -201,7 +204,9 @@ have both landed, so no row depends on a later one:
 - **agy 12a**: licence audit added; `unidecode` replaced in `name-folding-and-scorer-v3`;
   `nameparser` exception recorded here.
 - **agy 16a**: keychain prompts for `uvx` interpreters handled by D2 guidance and the
-  `key_reachable` check; key custody stays in `vault-encryption-and-lock`.
+  `key_reachable` check; key custody stays in `store-encryption`.
+- **Owner decision 2026-12-07 (no vault)**: encryption is optional (row 6); configs, tests and the
+  README treat a plain store as the default and encryption as an owner choice.
 - **agy 19**: `$schema` added to `mcp.json`; `skills-ref` scoped to the shared variant.
 - **agy 28**: `ucontacts` is the primary CLI name throughout; `ucontacts decide` takes `--yes`.
 
