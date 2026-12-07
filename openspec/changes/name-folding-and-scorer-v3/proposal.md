@@ -83,8 +83,8 @@ Retrieval indexes, match levels, `LIKELY_SAME_THRESHOLD` and the resolve verbs
 ## Review history (condensed)
 
 Split out of `agent-identity-api` on 2026-12-07 after the Codex and agy order review (agy:
-"#7 mixes the GPL `unidecode`→`anyascii` swap, scorer v3, derived indexes and five new API
-verbs"; agy: "#7 ADDS 'no module imports unidecode' without MODIFYING the baseline
+"the identity API change mixes the GPL `unidecode`→`anyascii` swap, scorer v3, derived indexes and five new API
+verbs"; agy: "it ADDS 'no module imports unidecode' without MODIFYING the baseline
 normalization requirement"). Earlier rounds on `agent-identity-api` (Codex 15, agy 12) chose
 the transform by measurement and added compound surnames, reversed order and short non-Latin
 names; those decisions move here unchanged.

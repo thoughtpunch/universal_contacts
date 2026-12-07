@@ -69,8 +69,8 @@ and `forget_jobs` protocol themselves (`vault-forget-erasure`).
 ## Review history (condensed)
 
 Split out of `identity-eval-and-calibration` on 2026-12-07 after the Codex and agy order
-review (agy: "#8 mixes gating calibration with report-only encrypted `labels.db`"; "align #8b
-on #2c's `forget_jobs`/`ForgetPendingError`"; Codex: "one recovery protocol for evaluation
+review (agy: "the evaluation change mixes gating calibration with report-only encrypted `labels.db`"; "align the gold set
+on `vault-forget-erasure`'s `forget_jobs`/`ForgetPendingError`"; Codex: "one recovery protocol for evaluation
 labels"). Earlier rounds carried over: Codex 18 (immutable record-pair labels, undo
 unlabelled, person split first), agy 16 (encrypted labels), verify Codex 4 (labels purge).
 The label-specific `LabelPurgePendingError` and `label_purges` receipt are replaced by row 2c's

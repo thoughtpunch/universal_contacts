@@ -197,7 +197,7 @@ have both landed, so no row depends on a later one:
 - **Codex 24 / agy 23**: Honcho, OpenClaw Knowledge and msgvault maps removed (ROADMAP cut);
   Homebrew tap removed; YAML via an optional PyYAML extra rather than a custom parser.
 - **Codex 26**: the skill uses `content_warning` and teaches `person_id`; export `uid` is
-  `urn:uuid:<person_id>` (CLI export, `stable-person-ids`).
+  `urn:uuid:<person_id>` (CLI export, `person-id-registry`).
 - **agy 12a**: licence audit added; `unidecode` replaced in `name-folding-and-scorer-v3`;
   `nameparser` exception recorded here.
 - **agy 16a**: keychain prompts for `uvx` interpreters handled by D2 guidance and the
