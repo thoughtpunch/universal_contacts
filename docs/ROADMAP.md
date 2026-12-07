@@ -31,7 +31,7 @@ one.
 | Source of truth | Stable person IDs that survive merge, undo, split and rebuild; a change feed downstream stores follow | `stable-person-ids` |
 | Fact-rememberer | Contact facts stored as sourced claims with valid time and recorded time; survivorship decides the card | `contact-facts-ledger` |
 | Librarian | Provenance for every value, `history` for every person, audits, and an evaluation set that proves accuracy | `identity-eval-and-calibration` |
-| Exporter | vCard 4.0, JSContact, CSV, JSON; CardDAV write-back; ID maps for Honcho, OpenClaw Knowledge, msgvault | `source-adapters-v1`, `agent-packaging` |
+| Exporter | vCard 4.0, JSContact, CSV, JSON files keyed by `person_id`; direct write-back to address books comes after 1.0 | `source-adapters-v1` |
 
 ## Prior art: what we reuse and what we build
 
@@ -86,35 +86,46 @@ we build that benchmark too.
    after a rebuild it is the same ID.
 6. **Small surface.** About fifteen tools, responses under 12,000 characters, cursors for the
    rest.
-7. **Contact text is untrusted.** Names and notes can carry prompt injection. Tool output
+7. **Identifiers are validated before they link.** A placeholder or truncated value (a bare
+   `linkedin.com/in`, an old `/pub/` URL, `info@`) is evidence at most, never a hard key.
+8. **Contact text is untrusted.** Names and notes can carry prompt injection. Tool output
    says so; the skill says so.
-8. **Local and private.** Encrypted at rest, no network unless a source needs it, aggregates
+9. **Local and private.** Encrypted at rest, no network unless a source needs it, aggregates
    only in logs.
-9. **Earn complexity.** Each change states the agent question it serves. Anything that does
+10. **Earn complexity.** Each change states the agent question it serves. Anything that does
    not serve the three questions waits until after 1.0.
 
 ## Shared vocabulary (every 1.0 change uses these exact terms)
 
 ### Person ID
-`person_id`: an opaque, stable string (UUID v7 form), also used as the vCard and JSContact
-`uid`. A merged-away `person_id` resolves to its survivor with `redirected_from`. A forgotten
-`person_id` resolves exactly like an unknown one.
+`person_id`: an opaque, stable string (UUID v7 form for new people; existing canonical IDs are
+kept as they are). Exports carry it as `uid` = `urn:uuid:<person_id>`; everywhere else it is
+the bare string. A merged-away `person_id` resolves to its survivor with `redirected_from`. A
+forgotten `person_id` resolves exactly like an unknown one. IDs live in a durable registry that
+no rebuild deletes; claims, vetoes and decisions reference the registry, not the projection.
 
 ### Match level
 A closed set, returned by `resolve`, `compare` and the review queue:
 
 | Level | Meaning | Basis |
 |---|---|---|
-| `same` | Already one person, or the owner said so | `identifier`, `owner` |
+| `same` | Already one person, or the owner bound this exact reference to them | `identifier`, `owner` |
 | `likely_same` | Probability ≥ 0.95, not yet merged | `scored` |
-| `possibly_same` | 0.20 ≤ probability < 0.95 | `scored` |
+| `possibly_same` | 0.20 ≤ probability < 0.95, or the scorer's exact-full-name exception | `scored` |
 | `unlikely_same` | Probability < 0.20 with some shared evidence | `scored` |
-| `different` | The owner vetoed the pair, or a hard identifier conflicts | `owner`, `conflict` |
+| `different` | The owner vetoed the pair, or established negative evidence (a contested or conflicting hard identifier) | `owner`, `conflict` |
 | `insufficient_evidence` | Nothing beyond a common name or a first name | `insufficient` |
 
-The numeric thresholds are the scorer's existing review bands and are tuned only through
-`identity-eval-and-calibration`. `probability` is the calibrated posterior and is `null`
-when the basis is not `scored`.
+Precedence, first match wins: a standing veto or contested identifier (`different`) beats
+hard agreement; then `same`; then the scored bands; then `insufficient_evidence`. An owner
+alias is retrieval evidence, not a binding, unless the owner bound that exact reference and no
+competing evidence exists.
+
+`0.20` is the scorer's existing review threshold. `0.95` is a **new** agent decision
+threshold introduced by `agent-identity-api` and validated by
+`identity-eval-and-calibration`. `probability` is the scorer posterior, published as a
+calibrated number only for populations the evaluation has validated, and `null` when the basis
+is not `scored`.
 
 ### Explanation
 Every answer about identity carries `match_key` (Senzing-style, e.g. `+EMAIL+NAME-PHONE`),
@@ -127,53 +138,107 @@ valid_to, recorded_at, retracted_at, supersedes}`. `asserted_by` is one of `owne
 survivorship policy.
 
 ### Change event
-One feed for downstream stores: `merged`, `unmerged`, `split`, `forgotten`, `claim_changed`,
-`person_created`. Opaque cursor, `has_more`, `complete_through`; `invalid_cursor` means
-restart from zero.
+One feed for downstream stores: `merged`, `unmerged`, `split`, `forgotten`, `claim_changed`
+(with `contact_revision`), `person_created`, `dormant`, `reactivated`. A consumer starts from
+an atomic baseline snapshot that carries a sequence watermark, then walks the feed. One cursor
+codec for engine, CLI and MCP; each walk captures an upper sequence; `complete_through` is the
+last **delivered** sequence, never a timestamp; `invalid_cursor` means restart from the
+baseline.
+
+### Authority (who may make an identifier link)
+Only **trusted sources** gain linking authority: the owner, and address-book sources the owner
+configured (Apple Contacts, file imports, a vdir snapshot). **Agent evidence** — `observe`,
+agent JSONL pushes, msgvault participants, MCP `update` — may use an existing linkable key to
+*locate* a person, but every new value it brings is stored as an `agent` claim with no linking
+authority until the owner promotes it. Authority is stamped at the ingestion boundary and kept
+through replay and migration. Every ingest path (sync, import, activation, replay, observe)
+holds a record that would bridge two distinct live people for owner review instead of merging.
+
+### Owner decisions over MCP
+A tool argument or a confirmation token is not human approval. Merge, split, undo, veto
+override and review accept/reject are **previewed** over MCP and committed by the owner through
+the CLI (`ucontacts decide <token>`), unless the owner started the server with an explicit
+per-family delegation flag, in which case the decision is recorded as `decided_by:
+agent_delegated` and stays undoable. Forget is never delegable. Ordinary contact updates are
+attributable `agent` claims and need no owner step.
 
 ### Write families and scopes
-`read` (always), `observe` (add evidence and agent claims), `review` (accept/reject queue
-items), `merge` (merge, split, undo), `admin` (forget, set owner, import). Families other
-than `read` and `observe` are off by default on MCP and hidden from `tools/list` until
+`read` (always), `observe` (agent evidence and agent claims), `review` (queue decisions),
+`merge` (merge, split, undo), `admin` (forget, set owner, import, promote). One authorization
+matrix in `vault-security` decides, per family and per surface, whether a call may preview,
+commit, or neither; scoped tokens are re-checked for expiry and revocation at commit, not only
+at launch. Families other than `read` and `observe` are hidden from `tools/list` until
 enabled.
+
+### Untrusted content
+Tool output marks contact-supplied text with one wire field, `content_warning`.
 
 ## Changes and order
 
 ```
-stable-person-ids ──┬── agent-identity-api ──┬── agent-mcp-surface-v1 ── agent-packaging
-                    │                        │
-contact-facts-ledger┘                        └── identity-eval-and-calibration
-vault-security (independent)          source-adapters-v1 (after contact-facts-ledger)
+0 close-out ── stable-person-ids ──┬── contact-facts-ledger ──┬── agent-identity-api ──┬── agent-mcp-surface-v1 ── agent-packaging
+                                   │                          │                        └── identity-eval-and-calibration
+                                   ├── vault-security ────────┼── (MCP and eval depend on it)
+                                   │                          └── source-adapters-v1
 ```
 
 | # | Change | Answers | Depends on |
 |---|---|---|---|
-| 0 | Close out current work: archive `probabilistic-matching` and `add-read-only-mcp`; owner decision on `merge-provenance-undo` 1.1; replace `add-universal-source-adapters` with `source-adapters-v1` | — | — |
-| 1 | `stable-person-ids` | Source of truth | — |
+| 0 | Close out current work: archive and sync `probabilistic-matching`, `add-read-only-mcp` and `merge-provenance-undo` (after the owner confirms its task 1.1) before any 1.0 change archives, so later deltas modify specs that exist; land the stricter bridge rule from `fix/ingest-hardening-review3-full` | — | — |
+| 1 | `stable-person-ids` | Source of truth | 0 |
 | 2 | `contact-facts-ledger` | Q3, fact-rememberer | 1 |
 | 3 | `agent-identity-api` | Q1, Q2, linker | 1, 2 |
-| 4 | `agent-mcp-surface-v1` | All three, for agents | 3 |
-| 5 | `identity-eval-and-calibration` | How confident, proven | 3 |
-| 6 | `vault-security` | Vault | — |
-| 7 | `source-adapters-v1` | Exporter, more evidence | 2 |
-| 8 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 4 |
+| 4 | `vault-security` | Vault, authorization matrix | 1 |
+| 5 | `agent-mcp-surface-v1` | All three, for agents | 3, 4 |
+| 6 | `identity-eval-and-calibration` | How confident, proven | 3, 4 |
+| 7 | `source-adapters-v1` | More evidence, export | 2 |
+| 8 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 5 |
+
+An ordered archive rehearsal (archive 0–8 in sequence on a scratch branch, `openspec
+validate --all --strict` after each) is part of the release gate.
+
+### Cut from 1.0 on review (2026-12-07)
+
+- **Direct CardDAV/Google write-back** and its OAuth lifecycle and receipt reconciliation: a
+  second commit boundary we cannot make safe cheaply. 1.0 ingests address books from an
+  owner-managed, read-only vdir snapshot (vdirsyncer, BSD-3, ~1.9k★) through the existing file
+  importer, and exports files.
+- **Downstream-specific mappers** (Honcho, OpenClaw Knowledge, msgvault maps): consumers key
+  on `person_id` and read the feed; the maps come after 1.0.
+- **Fitting a calibration map on the owner's labels**: 1.0 reports calibration on the owner
+  sample and fits only on synthetic and public data.
+- **Bulk MCP export and resource templates**: export stays a local CLI command.
 
 ## 1.0 release gate
 
 1.0 ships when all of these hold, measured at a named commit:
 
-- The eight changes above are archived and their specs synced.
-- On the synthetic benchmark: automatic merges have pairwise precision ≥ 0.999; `resolve`
-  returns the right person first for ≥ 0.98 of answerable queries and abstains on ≥ 0.95 of
-  unanswerable ones; expected calibration error of `probability` ≤ 0.05.
+- The changes above are archived in order and their specs synced.
+- **Zero wrongful automatic merges**, counted at the moment each merge commits against
+  source-record truth (not after later undo), with explicit zero-false-merge scenarios for
+  bridges, recycled identifiers, shared values and vetoes, and a minimum sample per family.
+- On the synthetic benchmark and a frozen public FEBRL regression, reported **per family**:
+  `resolve` returns a correct `resolved` answer for ≥ 0.98 of answerable queries with resolved
+  precision ≥ 0.995, abstains on ≥ 0.95 of unanswerable ones (these three are gated
+  separately), and expected calibration error of published probabilities ≤ 0.05.
+- Retrieval: "Bob from Acme"-style name-plus-organization queries, mononyms, family-first and
+  cross-script names are release scenarios; blocking recall@20 and p95 end-to-end latency are
+  gated on a named 10,000-person fixture.
 - On the owner's own audited sample (kept outside the repo): the same metrics are reported,
-  aggregates only.
-- A person ID survives merge, undo, split and rebuild in an end-to-end test.
-- Every default MCP response is under 12,000 characters; the default `tools/list` is under
-  20 KB.
-- `hermes`, `openclaw` and `claude` each install the package with one command and answer
-  the three questions in a scripted session.
-- The store is encrypted at rest by default; a plaintext store is migrated by one command.
+  aggregates only, never gating.
+- A person ID survives merge, undo, split and rebuild end to end; the historical card, the
+  current card and the linking index agree after a correction, a number transfer, a split and
+  a replay.
+- Forget erases the person's values from every store we write (claims, anchors history,
+  relationships, replay records, receipts, FTS, WAL, evaluation labels) without touching a
+  current holder of a transferred or shared value.
+- Every default MCP response (serialized, and as the model sees it) is under 12,000
+  characters; the default `tools/list` is under 20 KB.
+- An immutable release candidate wheel installs with one command in Hermes, OpenClaw, Claude
+  Code and Codex from a clean profile and answers the three questions in a scripted session;
+  the same artifact is then promoted.
+- The store is encrypted at rest by default; a plaintext store is migrated by one command
+  under a maintenance lock.
 - 100% line and branch coverage; `openspec validate --all --strict` passes.
 
 ## After 1.0 (not now)
@@ -187,12 +252,15 @@ optional LLM adjudicator that proposes but never decides.
 
 1. Product name for 1.0 (keep "Universal Contacts", or "contacts vault"), CLI name, and MCP
    server name (`contacts` proposed).
-2. Whether agent writes through MCP with client confirmation count as `owner` or `agent`
-   claims (proposed: `agent`, promoted to `owner` only by an explicit owner action).
+2. Licence and distribution: the package is "Proprietary" today, which rules out public PyPI.
+   Until decided, the release candidate is installed from a private index or a git URL.
 3. `merge-provenance-undo` task 1.1: keep all merge events through a projection reset
    (implemented) — confirm.
-4. The parked stricter rule on branch `fix/ingest-hardening-review3-full` (never auto-merge a
-   record that bridges two people through different keys).
+4. Per-family delegation of owner decisions to an agent (see "Owner decisions over MCP"):
+   which families, if any, the owner wants to delegate by default (proposed: none).
+
+Decided on review: agent writes are `agent` claims; the stricter bridge rule is adopted for
+every ingest path in 1.0.
 
 ## Research notes
 
