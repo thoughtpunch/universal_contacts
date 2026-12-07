@@ -7,10 +7,11 @@
   unchanged.
 - `normalization.is_usable_key`, `normalize_email`, `normalize_phone_e164` and
   `schemas.name_utils.is_role_address`.
-- `correction_idempotency_keys`, re-keyed for this change.
+- `vault-security`'s single `operation_receipts` table for idempotency.
 - `corrections` as the audit log.
 - `merge_candidates` and `matching.py` for review.
-- The `person_id_registry` and merge lineage from `stable-person-ids`.
+- The `person_id_registry`, its `contact_revision`, merge lineage and split allocation from
+  `stable-person-ids`.
 
 **Reused as ideas** (see [entity resolution](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §3, [agent memory](../../../docs/research/2026-12-07-agent-memory-systems.md) §1, [msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2–1.3):
 - Graphiti's bitemporal facts, where a fact is invalidated rather than deleted.
@@ -21,8 +22,9 @@
 **Built here, and why:**
 - The `claims` table and its survivorship rules. XTDB is overkill, and no library encodes
   "owner > source > agent > inferred".
-- A small vCard 4.0 serializer. vobject targets vCard 3.0 (RFC 2426) and cannot emit
-  `PID`/`CLIENTPIDMAP`, `ANNIVERSARY` or `SOCIALPROFILE`; it stays only as the 3.0 parser.
+- A small vCard 4.0 reader and writer. vobject targets vCard 3.0 (RFC 2426) and cannot emit
+  `PID`/`CLIENTPIDMAP`, `ANNIVERSARY` or `SOCIALPROFILE`, and its 4.0 parsing has no
+  provenance round-trip guarantee; it stays only as the 3.0 parser.
 - A JSContact converter. No maintained Python library exists.
 
 **Why a new table, not `identifiers` or `corrections`:**
@@ -60,19 +62,26 @@ This is not a CRM.
   `/groups`, `/company`, `/profile/view`, old `/pub/` URLs, and role mailboxes.
 - **Bitemporal reads in a fixed order:**
   1. visibility at `known_at`;
-  2. lineage at `known_at`;
+  2. lineage and split allocations at `known_at`;
   3. applicability at `as_of`;
-  4. rank, where an explicit denial or retirement masks lower tiers from its effective date.
+  4. supersession among applicable statements only;
+  5. rank, where an explicit denial or retirement masks lower tiers from its effective date.
   Then `get_card(as_of, known_at)` and `field_history` read from that.
-- **One entitlement rule.** Every Claim transition recomputes the value's tenure in the same
-  transaction. The card, exact lookup and replay therefore agree.
+- **One holder rule (owned here per the ROADMAP).** `key_status` counts claimants for an
+  issuer-qualified link key before any tenure exists: `shared` (three or more, or owner-marked),
+  `held`, `contested` (two), or `unheld`. `identifiers` stores only `held` runs, recomputed in
+  the same transaction as every transition, so the card, lookup, scoring and replay agree. A
+  tenant-scoped handle without an issuer fails closed.
 - **`update_contact`** takes `add|replace|retire|retract` batches with atomic apply,
-  `expected_revision` (ETag), `dry_run` and `operation_may_have_completed`. Idempotency is keyed
-  by `(operation, principal, key)` with a request digest.
+  `expected_revision` (ETag), `dry_run` and `operation_may_have_completed`. Receipts go to
+  `vault-security`'s `operation_receipts`; the ETag uses the registry's `contact_revision`.
 - **A conflicting hard identifier never merges.** It returns a conflict and queues a review
   candidate.
 - **Forget.** The ledger contributes its stores to the single forget cascade in
-  `vault-security`: claims, inbound relationship claims, receipts and revisions.
+  `vault-security`: claims, allocations and inbound relationship claims.
+- **Backfill never raises authority.** Each legacy row's tier comes from its recovered
+  principal; legacy MCP writes become `agent`; unknown-origin rows become non-linking evidence
+  until the owner decides them through the CLI.
 - **Export.** vCard 4.0 and JSContact files with `uid` = `urn:uuid:<person_id>`. Card reads
   carry `content_warning`.
 
@@ -83,9 +92,9 @@ This is not a CRM.
   capability covers facts.
 
 ### Modified Capabilities
-- `universal-schema`: `claims`, `contact_revisions`, re-keyed idempotency, `fields_json`.
-- `identity-resolution`: linkable keys, the entitlement rule, never-merge.
-- `export`: vCard 4.0 and JSContact.
+- `universal-schema`: `claims`, `claim_allocations`, the backfill, `fields_json`.
+- `identity-resolution`: linkable and issuer-qualified keys, the holder rule, never-merge.
+- `export`: vCard 4.0 (with a provenance round-trip proof) and JSContact.
 
 ## Impact
 
@@ -93,19 +102,21 @@ This is not a CRM.
 - `storage.py`, `engine.py` and `normalization.py`.
 - CLI `card`, `claims`, `update`, `promote` (all with `--json`, and `--yes` for writes).
 - The MCP mapping belongs to `agent-mcp-surface-v1` (`contacts_update`, `contacts_history`).
-- Depends on `stable-person-ids`. `agent-identity-api` and `source-adapters-v1` build on this
+- Depends on `stable-person-ids` and `vault-security` (maintenance lock, receipts), per the
+  ROADMAP order. `agent-identity-api` and `source-adapters-v1` build on this
   change.
 - No new runtime dependency.
 
 ## Out of scope
 
 Notes, interactions, tasks, deals, cadence, scores, photos and custom fields. Changes to scorer
-weights. Write-back to external books. Frequency-based demotion of shared values, which
-`agent-identity-api` D7 owns. Bridge holds on ingest, which the roadmap's Authority rule
+weights. Write-back to external books. Match levels and score weights, which `agent-identity-api`
+owns (it imports `key_status`). Bridge holds on ingest, which the roadmap's Authority rule
 covers; the paths that implement it are owned by `agent-identity-api` and `stable-person-ids`.
 
 ## Open questions
 
 1. Which domain does the project control for the JSContact vendor-extension prefix?
 2. Should `note_person` be retired?
-3. How long should idempotency receipts be retained? Proposed: 30 days, and purged by forget.
+3. Which identifier types beyond `slack_uid` are `issuer_scoped` in 1.0? Proposed: every
+   workspace or tenant account ID; public handles stay global.

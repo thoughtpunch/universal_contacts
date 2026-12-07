@@ -47,11 +47,13 @@ The **Linker** needs more evidence for question 1, and the **Exporter** needs fi
   `AdapterManifest` carries `source_name`, `authority` (`source` or `agent`), `trust_rank`,
   `required_credentials` and `extra_dependency`. The cursor lives in `sync_state.watermark`.
   There is no writable adapter in 1.0.
-- **Apple Contacts** is trusted. It maps every Claim field.
+- **Apple Contacts** is trusted. It maps every Claim field through `apple_mapping.py`, the one
+  bidirectional Apple field mapping, which this change owns and `contacts-writeback` reuses.
 - **Files and vdir snapshots** are trusted.
   - `ucontacts import vdir PATH --source vdir:<name>` reads one card per file. The card's
     identity is the file name, which is the vdir item ID.
-  - vCard 3.0 and 4.0 are supported, including Apple `itemN.X-ABLabel`. CSV and JSON gain
+  - vCard 3.0 (vobject) and 4.0 (the ledger's provenance-preserving reader) are supported,
+    including Apple `itemN.X-ABLabel`. CSV and JSON gain
     optional columns.
   - Absent cards are retired only with **complete-snapshot evidence**: every file parsed, no
     partial or temporary files, and a directory that did not change during the read. An empty

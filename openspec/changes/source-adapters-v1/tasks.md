@@ -7,8 +7,8 @@
 
 ## 2. Contract and trusted sources
 - [ ] 2.1 `AdapterManifest` (with `authority`), `SourceAdapter`, `SyncResult`; lazy registry; tests that authority cannot be overridden per record
-- [ ] 2.2 Apple Contacts: full `ContactFields` mapping, with fixture tests over mocked `CNContact` objects
-- [ ] 2.3 File importer: vCard 3.0/4.0 with Apple label groups; typed refusal of vCard 2.1; optional CSV and JSON columns; synthetic fixtures
+- [ ] 2.2 Apple Contacts: `apple_mapping.py`, the one bidirectional mapping (keys-to-fetch, labels, services, modelled flag) that `contacts-writeback` imports; read/write round-trip fixture tests over mocked `CNMutableContact` objects
+- [ ] 2.3 File importer: vCard 3.0 via vobject, 4.0 via the ledger's `vcard4.parse` (provenance in `params`, import tier kept) with Apple label groups; typed refusal of vCard 2.1; optional CSV and JSON columns; synthetic fixtures
 - [ ] 2.4 `ucontacts import vdir`: directory mode keyed by file name, all five complete-snapshot checks, `--confirm-empty`, `--confirm-deletions`, `incomplete_snapshot`; tests for each check, including a file changed mid-read
 
 ## 3. Agent-authority sources
