@@ -69,7 +69,8 @@ The **Linker** needs more evidence for question 1, and the **Exporter** needs fi
     after 1.0.
 - **Post-1.0 list:** CardDAV and Google write-back, OAuth, the Google People API, CRMs,
   Microsoft Graph, Gmail and calendar headers, Slack, Signal, Telegram, LinkedIn exports,
-  WhatsApp and iMessage readers, Apple Contacts write-back, and downstream ID maps.
+  WhatsApp and iMessage readers, and downstream ID maps. Apple Contacts write-back is its own
+  1.0 change, `contacts-writeback`.
 
 ## Capabilities
 
