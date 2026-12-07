@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Whole-source deletion truth and sync watermarks
-Complete-read providers SHALL retract absent source records through `SourceRecordRetractor` and `DirectoryCardSink`, and the engine SHALL persist per-source sync watermarks in `sync_state`. Apple Contacts sync SHALL reconcile the push journal first and SHALL hold, neither ingesting nor retracting, a card with an unresolved push intent.
+Complete-read providers SHALL retract absent source records through `SourceRecordRetractor` and `DirectoryCardSink`, and the engine SHALL persist per-source sync watermarks in `sync_state`. Apple Contacts sync SHALL hold the address-book writer lock, reconcile the push journal first, and apply push holds and write-ledger tags per native card before unification.
 
 #### Scenario: Retracting deleted source records without owner-removal side effects
 - **WHEN** a complete-read provider passes its full `seen_values` set to `retract_absent_source_records(identifier_type, seen_values, now)`
@@ -14,4 +14,4 @@ Complete-read providers SHALL retract absent source records through `SourceRecor
 
 #### Scenario: Sync after an interrupted push
 - **WHEN** an Apple Contacts sync starts while a push intent has no outcome
-- **THEN** reconcile runs first, a card it cannot resolve is held (not ingested and not retracted), and the sync reports the held count
+- **THEN** reconcile runs first, a native card it cannot resolve is dropped before unification (not ingested and not retracted), and the sync reports the held count
