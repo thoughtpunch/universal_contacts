@@ -8,6 +8,9 @@
 - [ ] 2.3 Add the tables, `record_key(finding)` and the seed migration (step 2) with idempotency, double-projected-key and populated-store tests
 - [ ] 2.4 `registry.bump_revision` as the only revision writer; `ids.mint_person_id` (RFC 9562 v7, §6.2 counter, collision retry); route every minting site through it
 
+- [ ] 2.5 `schemas.db.connect_store` (replacing `connect_user_store`): shared lock, journal check, pragmas, FTS5 `secure-delete` check (`StoreBuildError`, remove the `LIKE` fallback), migrations under `LOCK_EX | LOCK_NB` (`StoreBusyError`), `read_only`; AST test against other `sqlite3.connect` calls; route staging and backup paths through it
+- [ ] 2.6 Maintenance lock tests across processes (`StoreBusyError`, `StoreMaintenanceError`); `vault_meta` with `vault_id`, category and reset test
+
 ## 3. Lifecycle
 - [ ] 3.1 `execute_merge` writes the redirect and moves records; `undo_merge` restores the ID and moves records back
 - [ ] 3.2 `preview_split` / split commit by records, `UseUndoError`, revision bumps

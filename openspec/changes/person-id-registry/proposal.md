@@ -53,20 +53,28 @@ Every answer to the three agent questions hands an agent an ID that it stores. T
   answered like an unknown ID.
 - **`resolve_person_id(id)`** returns the current `person_id`, `status` and `redirected_from`.
 - **Ordered migrations.** One runner over `PRAGMA user_version`; every later row appends steps.
+- **One store connection and a maintenance lock.** `schemas.db.connect_store` (replacing
+  `connect_user_store`) is the only opener of a store file that holds person data: shared
+  cross-process lock, `secure_delete`, FTS5 `secure-delete` required (no `LIKE` fallback),
+  migrations under the exclusive lock. Plain SQLite today; the optional `store-encryption` (row 6)
+  adds SQLCipher behind the same call. `vault_meta` holds the store's `vault_id`.
 
 ## Capabilities
 
-- **Modified `universal-schema`**: registry, membership, migration runner, seed migration.
+- **Modified `universal-schema`**: registry, membership, migration runner, seed migration,
+  connection seam, maintenance lock, `vault_meta`, FTS5 `secure-delete` required.
 - **Modified `identity-resolution`**: ID survival, explicit binding, `resolve_person_id`.
+- **Modified `export`**: `search()` has no `LIKE` fallback.
 
 ## Impact
 
 `storage.py`, `resolution.py`, `merge.py`, `merge_undo.py`, `engine.py`, new `ids.py`,
-`registry.py`, `migrations.py`. No new dependency; no change to scoring. Platform: POSIX (macOS
-and Linux), like the rest of the foundation.
+`registry.py`, `migrations.py`, `schemas/db.py` (`connect_store`, lock). No new dependency; no
+change to scoring. Platform: POSIX (macOS and Linux) only: the lock uses `fcntl.flock`.
 
 ## Out of scope
 
+- At-rest encryption, key custody, backup and restore (`store-encryption`, row 6, optional).
 - The change feed, baseline and staged atomic rebuild (`staged-rebuild-and-feed`, 1b).
 - `claim_allocations`, `claims.source_record_id` and claim allocation at split
   (`contact-facts-core`, 3a, which extends `preview_split`).
