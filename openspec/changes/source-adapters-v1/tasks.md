@@ -1,32 +1,25 @@
 # Tasks: Source adapters for 1.0
 
 ## 1. Decide and pin
-- [ ] 1.1 Owner answers the open questions in proposal.md (Google OAuth token handling, msgvault listing route, default trust ranks)
-- [ ] 1.2 Pin the msgvault API: the minimum `api_schema_version` and the participant listing route, against msgvault v0.26 docs; record them in design.md §6
-- [ ] 1.3 Confirm that `contact-facts-ledger` is archived (Claims, `ContactFields`, survivorship) before task 4 starts
+- [ ] 1.1 Owner answers the open questions (msgvault listing route, trust ranks, large-drop threshold)
+- [ ] 1.2 Pin msgvault's minimum `api_schema_version` and its participant listing route against v0.26; record them in design.md §4
+- [ ] 1.3 Confirm `contact-facts-ledger` and `agent-identity-api` (`observe`, ingest bridge hold) are archived first
 
-## 2. Contract
-- [ ] 2.1 `AdapterManifest`, `AdapterSyncContext`, `SyncResult`, `SourceAdapter`, `WritableSourceAdapter`, `WriteBackPlan`, `WriteBackResult` in `schemas/providers.py` and `providers/base.py`
-- [ ] 2.2 Lazy registry with `ProviderUnavailableError` naming the extra; `sync_state` JSON watermark helpers
-- [ ] 2.3 Conform `AppleContactsProvider` to the contract (read-only) and map the full `ContactFields` (design.md §8); fixture tests with mocked `CNContact` objects
+## 2. Contract and trusted sources
+- [ ] 2.1 `AdapterManifest` (with `authority`), `SourceAdapter`, `SyncResult`; lazy registry; tests that authority cannot be overridden per record
+- [ ] 2.2 Apple Contacts: full `ContactFields` mapping, with fixture tests over mocked `CNContact` objects
+- [ ] 2.3 File importer: vCard 3.0/4.0 with Apple label groups; typed refusal of vCard 2.1; optional CSV and JSON columns; synthetic fixtures
+- [ ] 2.4 `ucontacts import vdir`: directory mode keyed by file name, all five complete-snapshot checks, `--confirm-empty`, `--confirm-deletions`, `incomplete_snapshot`; tests for each check, including a file changed mid-read
 
-## 3. Sources
-- [ ] 3.1 Files: vCard 2.1/3.0/4.0 including Apple `itemN.X-ABLabel` and `X-ABRELATEDNAMES`; optional CSV and JSON columns; synthetic fixtures only
-- [ ] 3.2 CardDAV client: discovery, `sync-collection`, `getetag` + `addressbook-multiget` fallback, token expiry reset, 404 deletions, empty-read guard, per-card parse isolation, `Retry-After`, basic and bearer auth from `SecretStore`
-- [ ] 3.3 CardDAV tests: recorded synthetic iCloud, Fastmail, Nextcloud and Google response fixtures with `httpx.MockTransport`; an opt-in `--real-api` integration test against a local Radicale process; an XML entity-expansion refusal test
-- [ ] 3.4 msgvault adapter: version gate, profiles → directory cards, participants → signals with candidate names, API key from `SecretStore`; tests with `httpx.MockTransport`; a test that two participants sharing only a name do not combine
-- [ ] 3.5 `signals_jsonl.py`: the format, per-line validation with line numbers and no values, preview/`--apply`, held `is_self` lines and `--trust-self`, an idempotent re-push test; the format documented in `docs/signals-jsonl.md`
+## 3. Agent-authority sources
+- [ ] 3.1 msgvault adapter: version gate, profiles and participants routed through `observe`, API key from `SecretStore`; `httpx.MockTransport` tests, including name-only participants and a new phone stored as an agent Claim
+- [ ] 3.2 `signals_jsonl.py`: validation, preview / `--yes`, `observe` routing, bridge hold, idempotent re-push; `docs/signals-jsonl.md` with a JSON Schema
 
-## 4. Write-back and export
-- [ ] 4.1 `write_back_receipts` additive DDL plus migration idempotency test; forget keeps only `_card` markers; reset keeps receipts
-- [ ] 4.2 Planner: linked-card diff, `create` only with `--create`, `delete` only for UC-created cards of forgotten people, agent/inferred exclusion with per-target opt-in, unmodelled properties preserved, plan digest token
-- [ ] 4.3 Apply: `If-Match`, `If-None-Match: *`, Google `POST` create, 412 → `conflict_remote_changed`, receipts appended, stale token refused
-- [ ] 4.4 Sync honours receipts (no laundering); round-trip test where an agent value is written and read back
-- [ ] 4.5 msgvault export target (file or CardDAV collection, `UID:urn:uuid:<person_id>`) and the `by-uid` verification step
-- [ ] 4.6 CLI: `sources`, `sync carddav`, `writeback plan|apply`, `import --format signals-jsonl`, `export --target msgvault`; all with `--json`
+## 4. Export
+- [ ] 4.1 `person_id` first in CSV and JSON exports; vCard and JSContact through the ledger; redirect test after a merge
 
 ## 5. Prove and document
-- [ ] 5.1 A test for every scenario in the three spec deltas
-- [ ] 5.2 100% line and branch coverage for the new modules and changed paths (`pytest --cov --cov-branch`); hermetic, with no network outside `--real-api`
-- [ ] 5.3 README: supported sources, the post-1.0 list, CardDAV setup per provider (app-specific passwords, Google bearer token), msgvault in both directions, the push format; AGENTS.md: write-back rules and the receipt invariant
-- [ ] 5.4 `openspec validate --all --strict`; `uv run ruff check` on touched files; quote the commit measured at
+- [ ] 5.1 A test for every scenario in both deltas
+- [ ] 5.2 100% line and branch coverage of new and changed code; hermetic, with no network
+- [ ] 5.3 README: supported sources; the vdirsyncer setup recipe for iCloud, Fastmail, Nextcloud and Google; msgvault as evidence; the push format; the post-1.0 list. AGENTS.md: agent-authority sources never link
+- [ ] 5.4 `openspec validate --all --strict`; ruff on touched files; quote the commit measured at
