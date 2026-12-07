@@ -3798,8 +3798,13 @@ def write_correction(
     old_value: str | None = None,
     new_value: str | None = None,
     entity_b_canonical_id: str | None = None,
+    corrected_by: str = "owner",
 ) -> str:
-    """Insert one correction audit row. Returns the generated correction_id (UUID4)."""
+    """Insert one correction audit row. Returns the generated correction_id (UUID4).
+
+    ``corrected_by`` is ``owner`` for everything the owner asserted; an audit row the
+    resolver writes for its own act (an identifier quarantine) says ``system``.
+    """
     correction_id = str(uuid.uuid4())
     conn.execute(
         """INSERT INTO corrections
@@ -3807,9 +3812,10 @@ def write_correction(
             entity_canonical_id, entity_b_canonical_id,
             field, old_value, new_value, reason, source, applied_at,
             created_at, updated_at)
-           VALUES (?, 'owner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             correction_id,
+            corrected_by,
             correction_type,
             entity_canonical_id,
             entity_b_canonical_id,

@@ -1017,15 +1017,20 @@ def _quarantine_disputed_identifiers(
     claimants: list[str],
     now: str,
     fts_available: bool,
+    source: str,
 ) -> str | None:
     """Move a multi-claimed identifier to a neutral cardless holder (the address entity).
 
     A value claimed by two incompatible Contacts cards (a household address, a reassigned
-    corporate address, a shared line) is proof of NEITHER person. The disputed identifier
-    rows are repointed to a neutral stub person named by the value, and canonical-level veto
-    pairs pin the stub against each claimant so a later bare re-observation can never fold it
-    back into an arbitrary claimant. Returns the stub id, or ``None`` when the signal shares
-    nothing with the claimants.
+    corporate address, a shared line) is proof of NEITHER person. Its CURRENT tenure (the
+    open rows) is repointed to a neutral stub person named by the value, and canonical-level
+    veto pairs pin the stub against each claimant so a later bare re-observation can never
+    fold it back into an arbitrary claimant. Returns the stub id, or ``None`` when the signal
+    shares nothing with the claimants.
+
+    History is never rewritten: a closed tenure is someone's recorded past ownership and
+    stays exactly as it is. Each open row moves on its own (rowcount-verified) and leaves an
+    ``identifier_quarantine`` audit row naming who held it and where it went.
     """
     claimant_values: dict[str, set[str]] = {
         cid: {
@@ -1054,20 +1059,29 @@ def _quarantine_disputed_identifiers(
         else:
             types = (ident.identifier_type.value,)
         placeholders = ",".join("?" for _ in types)
-        holders = [
-            str(r[0])
-            for r in conn.execute(
-                "SELECT DISTINCT canonical_id FROM identifiers "
-                f"WHERE normalized_value = ? AND identifier_type IN ({placeholders})",
-                (norm, *types),
-            ).fetchall()
-        ]
-        conn.execute(
-            "UPDATE identifiers SET canonical_id = ? "
-            f"WHERE normalized_value = ? AND identifier_type IN ({placeholders})",
-            (stub_id, norm, *types),
-        )
-        touched.update(holders)
+        open_rows = conn.execute(
+            "SELECT seq, canonical_id, identifier_type FROM identifiers "
+            f"WHERE normalized_value = ? AND identifier_type IN ({placeholders}) "
+            "AND valid_until IS NULL ORDER BY seq",
+            (norm, *types),
+        ).fetchall()
+        for seq, holder, identifier_type in open_rows:
+            storage.move_identifier_row(
+                conn, int(seq), str(holder), stub_id, now, step="quarantine_disputed_identifier"
+            )
+            storage.write_correction(
+                conn,
+                correction_type="identifier_quarantine",
+                entity_canonical_id=str(holder),
+                entity_b_canonical_id=stub_id,
+                reason="disputed shared identifier",
+                source=source,
+                now=now,
+                field=str(identifier_type),
+                old_value=norm,
+                corrected_by="system",
+            )
+            touched.add(str(holder))
     for cid in set(claimants) | touched:
         if cid != stub_id:
             storage.veto_pair(conn, stub_id, cid, "disputed shared identifier", now)
@@ -1148,7 +1162,7 @@ def _resolve_blocked_hard(
     quarantine_stub: str | None = None
     if ambiguous_claimants and new_contact_ids:
         quarantine_stub = _quarantine_disputed_identifiers(
-            conn, normalized_pairs, ambiguous_claimants, now, fts_available
+            conn, normalized_pairs, ambiguous_claimants, now, fts_available, signal.source
         )
 
     exact = next(
