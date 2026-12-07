@@ -101,6 +101,6 @@ This change writes `vault_id` (random UUID at init). Row 2b adds `decision_key`;
 - **agy 16 (headless key).** D3 key file; agent-token file rules are 2b's.
 - **agy 29(c) (`user_version` never set).** Verification compares schema text; row 1a now owns
   `user_version` through its runner, and D2 runs it under the exclusive lock.
-- **Order review (agy 3, 12; Codex P1-6).** Split out of `vault-security` as the first
+- **Order review (agy 3, 12; Codex P1-6).** Split out of the former `vault-security` change as the first
   foundation slice, with no dependency on the MCP catalogue, `decide` or the labels store; added
   `vault restore` (agy 12: a manual copy under the lock was unsafe for an owner).
