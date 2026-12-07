@@ -37,8 +37,8 @@ A split SHALL keep the original `person_id` on the part that stays, SHALL give t
 
 #### Scenario: Committing a split
 - **WHEN** the split is committed naming every ambiguous claim in `move_claims` or `keep_claims`
-- **THEN** a new `person_id` N is minted, the moving records and allocated claims move to N, one `merge_log` row with `merge_type = 'split'` records the allocation, both persons' `contact_revision` increase, and `person_created {N}` then `split {person_id: P, related_ids: [N]}` are appended
-- **AND** a commit that leaves any ambiguous claim unallocated raises `SplitAllocationRequiredError` listing the claim IDs and changes nothing
+- **THEN** a new `person_id` N is minted, the moving records are released from the person with `split` and bound to N, one timestamped `claim_allocations` row is appended per moved claim, one `merge_log` row with `merge_type = 'split'` names the records and allocation IDs, both persons' registry `contact_revision` increase, and `person_created` then `split` events are appended
+- **AND** no `claims` row is updated, and `claim_holder(claim, T)` returns the original person for T before the split and N after it
 
 #### Scenario: An exact reversal is an undo
 - **WHEN** the moving records are exactly the records a standing merge `X → P` moved, according to its snapshot
@@ -84,12 +84,16 @@ A `person_id` SHALL become `dormant` only when every one of its records is delet
 - **THEN** it is resolved like any new record; D stays `dormant`
 
 ### Requirement: Forgotten person IDs are retired
-A forgotten `person_id` SHALL resolve exactly like an ID that was never issued and SHALL never be reattached, reactivated or reissued.
+Every lookup surface (`resolve_person_id`, person-reference arguments, the CLI and the MCP read tools) SHALL answer a forgotten `person_id` exactly like an ID that was never issued, and the ID SHALL never be reattached, reactivated or reissued. The feed and the baseline MAY carry the opaque retired ID and nothing else about the person.
 
 #### Scenario: Forgetting a person
 - **WHEN** the owner forgets person F
 - **THEN** F's registry row becomes `forgotten`, F's records are released with `forget`, a `forgotten {person_id: F}` event is appended, and IDs redirecting to F resolve as unknown
 - **AND** `resolve_person_id(F)` raises the same `PersonNotFoundError` code, message and details as for a never-issued UUID
+
+#### Scenario: The feed and baseline carry only the opaque ID
+- **WHEN** a consumer reads the feed or takes a baseline after F was forgotten
+- **THEN** the feed has the `forgotten {person_id: F}` event and the baseline has F with `status: "forgotten"`, and neither carries a name, identifier value, revision history or reason for F
 
 ### Requirement: Resolve a person ID
 The engine SHALL provide `resolve_person_id(person_id)`, and every API that accepts a person reference SHALL accept a merged-away `person_id` and act on its current person.

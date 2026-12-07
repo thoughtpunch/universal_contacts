@@ -46,6 +46,11 @@ The vault key SHALL be 32 random bytes per data home, used as a raw SQLCipher ke
 - **WHEN** the key file is not a regular file owned by the user, has any group or other permission bit, or does not hold 64 hex characters
 - **THEN** `VaultKeyError` is raised and no store is opened
 
+#### Scenario: References by file only
+- **WHEN** `UNIVERSAL_CONTACTS_DB_KEY` or `UNIVERSAL_CONTACTS_AGENT_TOKEN` is set in the environment
+- **THEN** startup fails with `VaultKeyError` or `AgentTokenError` naming `UNIVERSAL_CONTACTS_DB_KEY_FILE` or `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE`, and no store is opened
+- **AND** every configuration the tool generates references the key and the agent token only through those file variables or `--token-file`
+
 #### Scenario: Reporting and showing
 - **WHEN** the owner runs `health --json`, or `vault key show --yes`
 - **THEN** `health` reports `key_source` as `file` or `keychain` with no key material, and `key show` prints the key only when stdout is a terminal
@@ -93,7 +98,7 @@ Every vault opener SHALL hold a shared cross-process lock on `<home>/db/.vault.l
 - **THEN** the hint names `ucontacts vault backup`, never `sqlite3 … .backup`
 
 ### Requirement: Authorization matrix
-One policy SHALL decide, for each family (`read`, `observe`, `review`, `merge`, `admin`) and surface (CLI, MCP), whether a principal may commit, only preview, or neither, and every write path SHALL consult it.
+One policy SHALL decide, for each family (`read`, `observe`, `review`, `merge`, `admin`) and surface (CLI, MCP), whether a principal may commit, only preview, or neither, and every write path SHALL consult it. Its MCP rows SHALL be exactly the families of the `agent-mcp-surface-v1` catalogue, and an operation with no MCP tool SHALL have no MCP row.
 
 #### Scenario: Default MCP server
 - **WHEN** `ucontacts mcp` starts with no flags and no token
@@ -109,13 +114,30 @@ One policy SHALL decide, for each family (`read`, `observe`, `review`, `merge`, 
 - **THEN** a `merge` call commits directly, the decision is recorded with `decided_by = "agent_delegated"`, and it remains undoable
 - **AND** no delegation flag exists for `admin`; forget and unforget are never committed over MCP, and unforget is never even previewed there
 
+#### Scenario: Matrix follows the catalogue
+- **WHEN** the test suite compares the matrix with the MCP tool catalogue
+- **THEN** every catalogue tool maps to one matrix family, `admin` over MCP covers only `contacts_forget`, and set owner, import, export, promote and unforget have no MCP row and no tool
+
 #### Scenario: Preview tokens bind the operation
-- **WHEN** a preview token is committed after any involved person's `contact_revision` changed, after expiry (15 minutes), by another principal, with another payload, or under another policy version
-- **THEN** the commit is refused as stale or invalid and nothing is written
+- **WHEN** a decision token is committed after any involved person's registry `contact_revision` changed, after `DECISION_TTL` (24 hours), with another payload, or under another policy version
+- **THEN** the commit is refused with `stale_review` or `decision_expired` and nothing is written
+
+#### Scenario: One TTL
+- **WHEN** any surface mints a preview or a pending decision
+- **THEN** its expiry is `vault.policy.DECISION_TTL` (24 hours) and no other constant sets a preview expiry
+
+#### Scenario: Requester and committer are bound separately
+- **WHEN** an agent with token T previews a merge and the owner commits it with `ucontacts decide <token>`
+- **THEN** the token binds `requested_by = "token:<T id>"`, the commit runs as `decided_by = "owner"`, the audit row and the receipt record both, and the commit order is committer authority, requester token validity, receipt replay, token signature and state, expiry, then payload and revisions
+- **AND** if T was revoked before the owner commits, the commit fails with `agent_token_revoked` and writes nothing
+
+#### Scenario: One error mapping
+- **WHEN** any change raises an authorization, agent-token, decision-token, revision or idempotency error
+- **THEN** its `code` is one of `agent_token_required`, `agent_token_invalid`, `agent_token_revoked`, `agent_token_expired`, `never_delegable`, `owner_decision_required`, `decision_invalid`, `decision_unknown`, `decision_expired`, `stale_review`, `revision_conflict` or `idempotency_key_reused`, taken from `vault.errors`
 
 #### Scenario: Token re-checked on every call
 - **WHEN** a token is revoked or expires while its server is running
-- **THEN** the next preview or commit it authorizes fails with `token_revoked` or `token_expired` and writes nothing, and `read` tools keep working
+- **THEN** the next preview or commit it authorizes fails with `agent_token_revoked` or `agent_token_expired` and writes nothing, and `read` tools keep working
 
 ### Requirement: Scoped agent tokens
 Agent tokens SHALL be created by the owner with a name, families and an optional expiry, shown once, stored only as SHA-256, and presented to MCP only through a permission-checked file.
@@ -130,7 +152,7 @@ Agent tokens SHALL be created by the owner with a name, families and an optional
 - **AND** any CLI option value starting with `uct_` is refused with a message to use a file
 
 ### Requirement: Operation receipts
-Writes that carry an `idempotency_key` SHALL store a receipt keyed by vault, principal, operation and key, and a retry SHALL be answered from it after the authority check and before any freshness check.
+Writes that carry an `idempotency_key` SHALL store a receipt in the store's one receipt table, `operation_receipts`, keyed by vault, committing principal, operation and key, recording `requested_by`, and a retry SHALL be answered from it after the authority check and before any freshness check.
 
 #### Scenario: Matching retry
 - **WHEN** the same principal repeats an operation with the same key and the same request digest after the first commit
@@ -143,6 +165,14 @@ Writes that carry an `idempotency_key` SHALL store a receipt keyed by vault, pri
 #### Scenario: Keys are scoped
 - **WHEN** two principals, or two operations, use the same key string
 - **THEN** each gets its own receipt and neither sees the other's
+
+#### Scenario: Retention and migration
+- **WHEN** a receipt is older than 30 days, or the store is upgraded
+- **THEN** expired receipts are deleted, and each existing `correction_idempotency_keys` row is copied with `principal = "owner"`, `requested_by = "owner"`, operation = its endpoint and a `NULL` digest that replays on key match only for the owner and that operation
+
+#### Scenario: One receipt table
+- **WHEN** any change stores or looks up an idempotency receipt
+- **THEN** it goes through `vault.receipts` into `operation_receipts`, and no other table in the store holds receipts once the old table is dropped
 
 #### Scenario: Retention and migration
 - **WHEN** a receipt is older than 30 days, or the store is upgraded
@@ -177,6 +207,28 @@ Forget tombstones SHALL hold only HMAC-SHA256 values under a per-vault `forget_s
 #### Scenario: Survives rebuild
 - **WHEN** a person is forgotten, the store is rebuilt, and the same source is imported again
 - **THEN** no person holds any forgotten value and `is_forgotten_identifier()` is true for each
+
+### Requirement: Forget reaches stores in other files
+Forget SHALL purge person data held in vault stores outside `people.db`, currently `eval/labels.db`, through a durable `forget_jobs` row written in the forget transaction, and SHALL complete a pending job before that store serves anything.
+
+#### Scenario: Labels purged with the forget
+- **WHEN** the owner forgets a person whose records appear in owner gold labels
+- **THEN** the forget transaction records a `forget_jobs` row holding only the labels store's HMACs of the lineage's record keys, one labels-store transaction deletes every label with either key in the set and recomputes derived labels, and the job row is deleted
+
+#### Scenario: Crash between the two stores
+- **WHEN** the process dies after the forget transaction commits and before the labels purge commits
+- **THEN** the next opener of the labels store, or `ucontacts health`, runs the pending job before any read, and if the job fails the labels store refuses reads with `ForgetPendingError` whose `fix_commands` name `ucontacts vault forget-resume`
+
+#### Scenario: Crash before the forget commits
+- **WHEN** the process dies before the forget transaction commits
+- **THEN** neither store has changed
+
+### Requirement: Vault tables are categorized
+Every table this change adds SHALL have `created_at` and `updated_at`, a `PeopleDB.TABLE_CATEGORIES` entry, and a stated reset behaviour.
+
+#### Scenario: Categories and reset
+- **WHEN** `assert_table_categories` runs and then `reset_identity_projection()` runs
+- **THEN** `agent_tokens`, `operation_receipts`, `forget_tombstones`, `vault_meta` and `forget_jobs` are `STATE_META`, `audit_log` is `LOG_APPEND`, and reset leaves every row of all six unchanged
 
 ### Requirement: Error text carries no contact data
 Domain errors on every surface SHALL build `message` and `user_action` from fixed templates and IDs only.

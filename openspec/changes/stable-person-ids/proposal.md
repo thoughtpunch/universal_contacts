@@ -44,7 +44,7 @@ OpenClaw Knowledge, Honcho peers and msgvault links key their rows on it. That i
 ## What Changes
 
 - **Durable registry.** `person_id_registry` holds every `person_id` ever issued, its status
-  (`live`, `merged`, `dormant`, `forgotten`), redirect and `contact_revision`. Claims, vetoes
+  (`live`, `merged`, `dormant`, `forgotten`), redirect and the one canonical `contact_revision` (the ledger reads it). Claims, vetoes
   and decisions reference it, never `persons`. Existing canonical IDs are kept; new ones are
   UUID v7. Exports carry `uid = urn:uuid:<person_id>`.
 - **Membership by source record.** `person_records` binds each durable source record (card ID,
@@ -52,7 +52,8 @@ OpenClaw Knowledge, Honcho peers and msgvault links key their rows on it. That i
   `person_id`. Email and phone values are not anchors; a recycled address can never revive an
   old ID.
 - **Survival rules.** Merge: the loser redirects. Undo: the old ID returns. Split: the
-  carved-off part gets a new ID, with an explicit allocation of ambiguous claims; an exact
+  carved-off part gets a new ID, with an explicit allocation of ambiguous claims appended as
+  timestamped allocation rows (claims stay immutable); an exact
   reversal of a recorded merge is an undo and gets its old ID back. Rebuild: membership is
   kept; new joins and splits the replay proposes are held for review, never applied. Forget:
   the ID resolves like an unknown one and is retired.
@@ -60,11 +61,13 @@ OpenClaw Knowledge, Honcho peers and msgvault links key their rows on it. That i
   tables, validates, and publishes in one transaction. Readers keep the old snapshot until
   then; a failure changes nothing.
 - **`resolve_person_id(id)`** returns the current `person_id`, `status` and `redirected_from`.
-- **One feed.** `baseline_snapshot()` gives the registry with a sequence watermark;
+- **One feed.** `baseline_snapshot()` gives the registry, a watermark and a signed cursor;
   `changes_since(cursor)` walks `person_created`, `merged`, `unmerged`, `split`, `forgotten`,
   `claim_changed` (with `contact_revision`), `dormant`, `reactivated`. One cursor codec for
-  engine, CLI and MCP; each walk captures an upper sequence; `complete_through` is the last
-  delivered sequence. No `rebuild` event.
+  engine, CLI and MCP; each walk captures an upper sequence; `has_more` counts only events the
+  filter admits; `complete_through` is the delivered boundary the cursor signs. No `rebuild`
+  event. Lookup answers a forgotten ID like an unknown one; the feed and baseline carry only
+  the opaque retired ID.
 - **`merges_since` deprecated** with a warning, removed in 1.0.0.
 
 Downstream stores keep our `person_id` and follow the feed.

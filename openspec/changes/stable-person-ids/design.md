@@ -26,7 +26,10 @@ rejects a `persons` row with no registry row. New tables of other changes (`clai
 decisions, owner bindings) declare `REFERENCES person_id_registry(person_id)`. `veto_pairs`
 and `corrections` keep their columns; their values are registry IDs and stay valid because
 rebuild no longer changes IDs. `contact_revision` lives here, not on `persons`, so a rebuild
-never resets it (`contact-facts-ledger` bumps it).
+never resets it. This column is the **only** `contact_revision`: `registry.bump_revision(conn,
+person_id)` is the one writer, called in the same transaction as any claim write, merge, undo or
+split, and `contact-facts-ledger`, the feed, ETags and decision tokens read it. No other table
+holds a revision.
 
 `ids.mint_person_id(now, rand)` is the only minting function: RFC 9562 v7 with the 48-bit
 millisecond from the injected clock and a 12-bit counter in `rand_a` (§6.2 method 1) that
@@ -76,8 +79,22 @@ records (`claims.source_record_id`) that move with them, and the **ambiguous** c
 agent claims with no source record whose value also appears on a moving record, or that were
 recorded after the merge that brought any moving record. The commit must name every ambiguous
 claim in `move_claims` or `keep_claims`; otherwise `SplitAllocationRequiredError` lists them.
-The split appends one `merge_log` row (`merge_type = 'split'`) holding the allocation, bumps
-both `contact_revision`s, and emits `person_created` then `split`.
+
+Claims are immutable, so a split never rewrites `claims.person_id`. It appends, in one
+transaction:
+
+```
+claim_allocations(allocation_id PK, claim_id, from_person_id, to_person_id, split_event_id,
+                  allocated_at, created_at, updated_at)        -- LOG_APPEND, never reset
+```
+
+one row per moved claim (tied or allocated), stamped with the split's `allocated_at`; one
+`merge_log` row (`merge_type = 'split'`) naming the moved records and the allocation IDs; the
+record moves in `person_records` (release `split`, new open binding to N); two revision bumps;
+and `person_created` then `split`. A claim's holder at time T is the `to_person_id` of its
+newest allocation with `allocated_at ≤ T`, else `claims.person_id`; `registry.claim_holder`
+is the one reader, used by the card, history and replay. Before `contact-facts-ledger` lands
+there are no claims, so the ambiguous set is empty and only records move.
 
 If the moving records are exactly the records a standing merge `X → P` moved (its snapshot)
 and nothing has been allocated to X's records since, the split is refused with
@@ -126,24 +143,34 @@ feed_meta(id INTEGER PK CHECK (id = 1), epoch, cursor_key, created_at, updated_a
 
 Events are appended in the mutation's transaction (single writer: commit order = `seq`).
 
-**Baseline.** `baseline_snapshot()` reads, inside one read transaction, every registry row
-(`person_id`, `status`, `redirect_to`, `contact_revision`) and `watermark` = max `seq`.
-`ucontacts changes baseline --out FILE` writes it as JSONL with the watermark on the first
-line.
+**Baseline.** `baseline_snapshot(kinds=None)` reads, inside one read transaction, every registry
+row (`person_id`, `status`, `redirect_to`, `contact_revision`), `watermark` = max `seq`, and a
+signed `cursor` minted by the codec at `s = watermark` for that filter. `ucontacts changes
+baseline --out FILE [--kinds …]` writes JSONL with the watermark and cursor on the first line.
+There is no unsigned entry point: a consumer resumes only from a codec-minted cursor.
 
 **Cursor codec** (`feed_cursor.encode/decode`, one module, used by engine, CLI and MCP):
 base64url of `{"v":1,"e":epoch,"s":seq,"u":upper,"f":filter_hash}` plus an HMAC-SHA256 tag
 under `feed_meta.cursor_key`. `changes_since(cursor=None, limit=100, kinds=None)`:
 
-- no cursor → `s = 0`; a baseline's watermark is passed as `changes_since(after=watermark)`,
-  which mints the first cursor;
+- no cursor → `s = 0` (a fresh consumer should take a baseline instead); a baseline's cursor
+  starts after its watermark;
 - the first page of a walk captures `u = max(seq)`; later pages keep `u`;
-- returns events with `s < seq ≤ u` (filtered by `kinds`), up to `limit` (max 500);
-  `has_more` is true while delivered events stop short of `u`;
-- `complete_through` = `seq` of the last delivered event (or `s` on an empty page); a page the
-  caller shortens is resumed from the last event it actually took, because `next_cursor`
-  encodes that `seq`;
+- returns **eligible** events (`s < seq ≤ u`, matching `kinds`), up to `limit` (max 500);
+- `has_more` is true only if at least one eligible event with `seq ≤ u` lies after the last
+  returned one (one indexed `EXISTS` query), so a filtered walk never reports more with nothing
+  left;
+- the boundary `b` is the `seq` of the last returned event, or `u` when `has_more` is false
+  (every eligible event through `u` was delivered); `complete_through = b` and `next_cursor`
+  signs `b`;
+- a surface that returns fewer events than the engine page (the MCP response budget) must call
+  `page.truncate(n)`, which recomputes `b`, `complete_through`, `next_cursor` and
+  `has_more = true` from the events actually kept. The codec is the only cursor minter and
+  `FeedPage` has no setter for the cursor, so a cursor past the delivered set cannot be built;
 - when `has_more` is false the next call starts a new walk with a new `u`;
+- `cause` ∈ `ingest | owner | agent | review | agent_delegated | undo | split | forget |
+  source_deleted`; `agent` marks an ordinary agent write (`observe` family claims) that
+  changed a card;
 - bad tag, unknown `v`, wrong epoch, filter mismatch, or `s` above the high-water mark →
   `InvalidCursorError` (`invalid_cursor`): restart from a baseline.
 
@@ -171,12 +198,38 @@ Idempotent, in `create_tables`, guarded by an empty registry, in one transaction
 
 IDs minted before the newest rebuild marker no longer exist and resolve as unknown.
 
+### D9. Table categories and reset behaviour
+
+Every table below has `created_at` and `updated_at` and a `PeopleDB.TABLE_CATEGORIES` entry
+checked by `assert_table_categories`. "Kept" means `reset_identity_projection()` and the
+staged rebuild never touch it; its contents come back only from a backup.
+
+| Table | Category | On reset / rebuild |
+|---|---|---|
+| `person_id_registry` | `STATE_META` | kept; rows are never deleted |
+| `person_records` | `STATE_META` | kept; rows only gain `released_at` |
+| `claim_allocations` | `LOG_APPEND` | kept |
+| `change_events` | `LOG_APPEND` | kept; rebuild appends only `person_created` |
+| `feed_meta` | `STATE_META` | kept; epoch changes only on feed reset (D6) |
+| `stage_*` (staging schema) | `DERIVED` | created per rebuild, dropped at publish or next open |
+
+Forget's erasure of rows in these tables (e.g. a forgotten person's `person_records` keys) is
+`vault-security`'s cascade; this change only fixes their categories.
+
 ## Review responses
 
-- **agy 14 (forgotten events let a reader enumerate forgotten IDs).** Kept. The roadmap lists
-  `forgotten` as a feed event, and downstream stores need it to erase their own rows. The
-  event carries only the opaque ID; `resolve_person_id` still answers it exactly like an
-  unknown ID, so nothing about the person is revealed.
+- **agy 14 / agy 8 (forgotten events let a reader enumerate forgotten IDs).** Kept, with the
+  promise scoped. The roadmap lists `forgotten` as a feed event, and downstream stores need it
+  to erase their own rows. The privacy promise covers **lookup only**: `resolve_person_id`,
+  `contacts_resolve` and `contacts_get` answer a forgotten ID exactly like a never-issued one.
+  The feed (`forgotten` event) and the baseline (a row with `status: forgotten`) do carry the
+  opaque retired ID, with no name, value, revision history or reason. Readers of the feed are
+  the `read` family, already trusted with every live ID.
+- **New 7 (two revision owners; split mutates immutable claims).** Fixed: D1 makes the registry
+  column the only revision; D4 appends timestamped `claim_allocations` rows.
+- **16 (feed can stall or skip).** Fixed in D6: signed baseline cursor, `has_more` over
+  eligible events, the cursor signs the delivered boundary (with `truncate`), `agent` cause.
+- **agy 20 (table categories).** Fixed: D9 lists category and reset behaviour for every table.
 - **Codex 7 (every merge from a rebuild must go through `execute_merge`).** Satisfied by
   construction: a rebuild never merges; a join the replay proposes becomes a review candidate.
 - **Codex 19 / agy 14 (timestamp `complete_through`).** Adopted: it is a sequence.
