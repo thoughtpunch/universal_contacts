@@ -1,4 +1,9 @@
-# Proposal: Location enrichment (`location-enrichment`)
+# Proposal: Location enrichment (`location-enrichment`, roadmap row 5)
+
+Trimmed to its own scope on the 2026-12-07 order review: the city retrieval index is row 7b's
+(`agent-identity-api`), the MCP wire fields and `contacts_guide` text are row 9a's
+(`agent-mcp-surface-v1`), and the write-back planner test is row W2's
+(`contacts-writeback-updates-and-merges`).
 
 ## Prior Art
 
@@ -18,12 +23,11 @@ Libraries checked with `gh api repos/<owner>/<repo>` on 2026-12-07:
   ISO 3166-1 alpha-2. Its public `example_number` and `country_name_for_number` build the
   country-name → code table, so no country library is needed.
 - The stdlib `zoneinfo` validates IANA time zones.
-- From `contact-facts-ledger`: Claims, tiers, survivorship, bitemporal reads and the forget
-  purger for claims.
-- From `source-adapters-v1`: `apple_mapping.py`, which already maps `postalAddresses` to
-  `address`, and the file importer.
-- The `agent-identity-api` attribute index and the `agent-mcp-surface-v1` wire schemas,
-  which import the engine read model.
+- From row 3a (`contact-facts-core`): Claims, tiers, survivorship, bitemporal reads, the
+  closed field set that already declares `location` and `phone_location`, and the claims
+  purger in row 2c's `FORGET_PURGERS`.
+- From row 4a (`trusted-sources-and-exports`): `apple_mapping.py`, which maps
+  `postalAddresses` to structured `address` Claims with labels, and the file importer's `ADR`.
 
 **Not adopted, and why:**
 - libpostal needs a C library and about 2 GB of model data. Apple and vCard addresses are
@@ -39,8 +43,9 @@ Libraries checked with `gh api repos/<owner>/<repo>` on 2026-12-07:
 
 ## Why
 
-The vault stores no location today, although about one card in ten carries a postal address
-that the Apple importer never fetches. Close to half of all people have a phone but no
+The vault stores no location today. About one card in ten carries a postal address; the
+Apple connector already fetches the postal-address key, and row 4a turns it into `address`
+Claims, but nothing derives a location from it. Close to half of all people have a phone but no
 location. An offline phone lookup can give a city or state for some of them and only a
 country for the rest, and some people have phones that point to different places. An area code
 says where a number was issued, not where its holder lives: numbers are portable and people
@@ -60,8 +65,8 @@ owner wants this to be a permanent feature, not a one-off backfill script.
   - A guess never becomes or replaces `location`.
 - **Display rule:** show `location` when it is present; otherwise show `phone_location`
   labelled "area code suggests …". Never show it as fact.
-- **Importers:** Apple `postalAddresses` (through `apple_mapping.py`) and vCard `ADR`/`TZ`
-  become `address` and `location` source Claims.
+- **Importers:** each `address` source Claim from Apple (row 4a's `apple_mapping.py`) or vCard
+  `ADR` yields a `location` source Claim from the same record; vCard `TZ` sets its time zone.
 - **Derivation** runs on ingest and through `ucontacts enrich location`. It is a dry run by
   default and writes only with `--yes`. It is deterministic and idempotent:
   - it re-derives when a phone or the rule version changes, and retires guesses for removed
@@ -70,34 +75,37 @@ owner wants this to be a permanent feature, not a one-off backfill script.
   - a country-only result is allowed and labelled as such;
   - toll-free, premium, shared-cost, UAN, personal and pager numbers yield nothing;
   - VoIP numbers and non-geographic mobile ranges yield a country only.
-- **Agents:** `get` and `resolve` results carry both fields with basis and confidence. The
-  city index uses only `location` unless the caller opts in with `include_phone_location`.
-- **Never pushed:** neither field has an Apple mapping, so `contacts-writeback` cannot write
-  either one, even with `--include inferred`.
+- **Engine read model:** the card carries both fields and `best_location`, each with basis,
+  confidence and tier. Row 7b builds its city index from `location` (and from
+  `phone_location` only on opt-in); row 9a carries the fields on the wire and writes the
+  guide text; neither is edited here.
+- **No address-book mapping:** neither field has an entry in row 4a's `apple_mapping.py`, so no
+  write-back row can plan either one. Row W2 owns the planner test.
 - **Forget** covers both fields through the claims purger. Logs carry aggregates only.
 
 ## Capabilities
 
 ### New Capabilities
-- `location-enrichment`: the two fields, derivation, the display rule, agent reads, forget
-  and no push.
+- `location-enrichment`: the two fields, derivation, the display rule, the engine read model,
+  forget and no address-book mapping.
 
 ### Modified Capabilities
 - `source-ingest`: postal addresses and time zones become source Claims.
-- `universal-schema`: `location` and `phone_location` join the closed claim field set.
-- `identity-resolution`: the city index uses stated locations only, unless the caller opts in.
+- `universal-schema`: `location` and `phone_location` (declared by row 3a) are enabled with a
+  tier guard.
 
 ## Impact
 
 - New `location.py` (pure) and the `ucontacts enrich location` command.
-- Changed: `claims` field CHECK, `apple_mapping.py` keys, `file_contacts.py` ADR/TZ, the
-  ingest hook in `engine.py`, and `local_heuristics.py` (its lookup is extracted into a shared
-  pure function).
-- Depends on `contact-facts-ledger` and `source-adapters-v1`.
+- Changed: the field registry in `claims.py` (enables the two fields) plus a tier-guard
+  trigger on `claims` (no table rebuild), `file_contacts.py` `TZ`, the ingest hook in
+  `engine.py`, and `local_heuristics.py` (its lookup is extracted into a shared pure function).
+- Depends on rows 1a, 2c, 3a and 4a. Rows W2, 7b, 8a and 9a build on it.
 - No new dependency and no network access.
 
 ## Out of scope
 
 Network geocoding, coordinates, travel history, calendar or meeting locations (no calendar
 source in this package), email ccTLD guesses (gTLDs and vanity ccTLDs such as `.io` make them
-noise), and address normalisation beyond the given components.
+noise), address normalisation beyond the given components, the city retrieval index (row 7b),
+MCP wire fields and guide text (row 9a), and write-back planner tests (row W2).

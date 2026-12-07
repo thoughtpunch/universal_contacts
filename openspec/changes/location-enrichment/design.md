@@ -1,13 +1,18 @@
-# Design: Location enrichment
+# Design: Location enrichment (row 5)
 
 ## Context
 
-`contact-facts-ledger` gives the vault Claims with tiers (`owner` > `source` > `agent` >
-`inferred`), a closed field set, survivorship and bitemporal reads. `source-adapters-v1` owns
-`apple_mapping.py`, which maps `postalAddresses` to the `address` field, but today's
-`providers/apple_contacts.py` does not request the postal-address key, so no address arrives.
-`local_heuristics.py` already calls the phonenumbers offline geocoder, but only to write
-free-text evidence strings. No location value exists anywhere.
+Row 3a (`contact-facts-core`) gives the vault Claims with tiers (`owner` > `source` > `agent`
+> `inferred`), survivorship, bitemporal reads, and a closed field set that already declares
+`location` and `phone_location` as write-disabled. Row 4a (`trusted-sources-and-exports`) owns
+`apple_mapping.py`, which maps the already-fetched postal-address key to structured `address`
+Claims with labels, and the file importer's `ADR`. `local_heuristics.py` already calls the
+phonenumbers offline geocoder, but only to write free-text evidence strings. No location value
+exists anywhere.
+
+**Scope.** This row owns the two fields' shape, tier guard and derivation, location ingest from
+address Claims and `TZ`, `ucontacts enrich location`, and the engine read model. It does not
+edit row 7b's identity API (city index), row 9a's MCP schemas or guide, or row W2's planner.
 
 ## Goals / Non-Goals
 
@@ -35,7 +40,7 @@ owner or a source stated. `phone_location` says where a number was issued, which
 even when the person lives somewhere else. Keeping them in separate fields means:
 - survivorship never has to rank a guess against a statement;
 - the writeback guard is structural, since neither field has an Apple mapping;
-- a guess cannot leak into the city index by accident.
+- a guess cannot leak into row 7b's city index by accident.
 
 Rejected: a single `location` field with an `inferred` tier. It would be shadowed whenever a
 stated value exists, which loses the fact about the number. Every consumer would also have to
@@ -70,11 +75,11 @@ phone_location: {"country_code":"US","region":"US-CO","locality":"Denver",
 
 ### 3. Sources of `location`
 
-- **Apple.** `apple_mapping.py` adds the postal-address key to keys-to-fetch.
-  `CNPostalAddress` maps `ISOCountryCode`, `state`, `city` and `postalCode` to the parts.
-  Each address gives an `address` Claim plus one `location` Claim (basis `card_address`)
-  from the same source record. The street is never copied into `location`.
-- **vCard.** `ADR` components (locality, region, code, country) work the same way.
+- **Addresses (Apple and vCard).** For each `address` source Claim written by row 4a's
+  importers, the same ingest transaction writes one `location` Claim (basis `card_address`,
+  `params.address_claim_id`) from the same source record, taking `country_code`, `region`,
+  `locality` and `postal_code` from the address components. The street is never copied into
+  `location`. Retiring the address retires its location.
 - **`TZ`.**
   - An IANA name valid in `zoneinfo` becomes `location.timezone` (basis `source_field`).
   - A UTC offset is stored as `utc_offset` only.
@@ -84,9 +89,9 @@ phone_location: {"country_code":"US","region":"US-CO","locality":"Denver",
   2. Otherwise, look it up case-insensitively in a table built once from phonenumbers
      (`SUPPORTED_REGIONS` → `example_number` → `country_name_for_number(…, "en")`).
   3. Otherwise, store it as text with no code.
-- **Owner.** `ucontacts update --field location` and MCP `contacts_update` from an agent
-  follow the ledger's verbs. An agent value is an `agent` Claim, which is not allowed on
-  `location`. That value is refused with a typed error that points to the owner CLI.
+- **Owner.** `ucontacts update --field location` follows row 3a's verbs. An agent write through
+  `update_contact` would be an `agent` Claim, which is not allowed on `location`: the engine
+  refuses it with a typed error that points to the owner CLI (whatever surface called it).
 - **Region.** The region is ISO 3166-2 only when the source gives a code. Otherwise it is
   kept as text.
 
@@ -155,31 +160,46 @@ only)". Both raw fields stay available on `get` with `fields`.
 - **Locking.** Both paths hold the ledger write lock (`BEGIN IMMEDIATE`). Forgotten and
   merged-away people are skipped.
 
-### 7. Agent and identity surfaces
+### 7. Engine read model, and what later rows consume
 
-- **Read model.** The engine read model adds `location`, `phone_location` and
-  `best_location`, each with `basis`, `confidence` and `asserted_by`. The MCP wire schemas are
-  imported from the engine (`agent-mcp-surface-v1`), so `contacts_get` and `contacts_resolve`
-  carry them without a new tool.
-- **City index.** `agent-identity-api`'s `given@city` keys are built from surviving
-  `location.locality` only. The attribute set gains `include_phone_location: bool = false`.
-  When it is true, phone localities join as a separate `phone_city` match field. That field
-  is shown as such and is never a `CITY` token in `match_key`.
+- **Read model.** `get_card` adds `location`, `phone_location` and `best_location`, each with
+  `basis`, `confidence` and `asserted_by`. This is the only surface this row changes.
+- **Consumers (not edited here).** Row 7b builds `given@city` keys from surviving
+  `location.locality` and admits `phone_location` only behind its `include_phone_location`
+  opt-in as a separate `phone_city` field. Row 9a imports the read model into the wire schemas
+  and owns the `contacts_guide` wording of the display rule. Row W2 tests that no plan contains
+  a location item. Each of those rows carries its own scenarios.
 
 ### 8. Privacy, forget, logging
 
-- **Forget.** Both fields are Claims, so the claims purger in `vault-security`'s forget
-  cascade erases them, and derivation never runs for a forgotten lineage. No separate cache
+- **Forget.** Both fields are Claims, so row 3a's claims purger in row 2c's `FORGET_PURGERS`
+  erases them, and derivation never runs for a forgotten lineage. No separate cache
   exists.
 - **Logging.** Logs report counts by precision, reason and conflict only, never a place or a
   number.
+
+### 9. Schema: enabling the fields without a rebuild
+
+Row 3a's `claims.field` CHECK already lists both fields. This row registers their value shape
+and normalizer in `claims.py` (lifting `field_not_enabled`) and adds a `BEFORE INSERT` trigger
+on `claims` that aborts a `location` Claim whose `asserted_by` is not `owner` or `source`, and a
+`phone_location` Claim whose `asserted_by` is not `inferred`. Triggers can be added in place, so
+no row rebuilds the table.
+
+## Review responses
+
+| Finding | Response |
+|---|---|
+| **Order review 2026-12-07** — Codex 2, agy 5: this row edited row 7b's city index, row 9a's MCP schemas and guide, and row W2's planner test | Removed: §7 lists them as consumers only; the identity-resolution delta is gone. |
+| agy 11: field CHECK omitted location, forcing a rebuild | Row 3a declares both fields; §9 enables them with a trigger. |
+| agy 11: stale claim that the Apple connector does not fetch postal addresses | Corrected in Context; addresses arrive through row 4a. |
 
 ## Risks / Trade-offs
 
 - **phonenumbers data changes between releases.** `rule_version` makes the change visible,
   and the next run re-derives.
-- **Owners may read "Denver" as fact.** The label and the separate field mitigate this, and
-  so does a fixed `content_warning`-style note in the guide.
+- **Owners may read "Denver" as fact.** The label and the separate field mitigate this; row 9a
+  repeats the label in the guide.
 - **Non-NANP localities stay as raw labels.** That is accepted for 1.0 because it is honest.
 
 ## Open questions
