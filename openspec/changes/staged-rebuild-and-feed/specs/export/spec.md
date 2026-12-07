@@ -50,8 +50,8 @@ The engine SHALL expose `changes_since(cursor=None, *, limit=100, kinds=None)` o
 - **WHEN** a rebuild publishes
 - **THEN** no `rebuild` event exists; only `person_created` events for people created from never-projected records are appended
 
-#### Scenario: Restore resets the epoch
-- **WHEN** the owner runs `ucontacts vault restore` from a backup, or a migration resets the feed
+#### Scenario: Resetting the epoch
+- **WHEN** `feed.reset_epoch` runs, because a migration resets the feed or an operation replaced the store file
 - **THEN** the epoch and cursor key rotate, every earlier cursor returns `invalid_cursor`, and a consumer that takes a new baseline converges on the restored state
 
 #### Scenario: Fresh and incremental consumers converge

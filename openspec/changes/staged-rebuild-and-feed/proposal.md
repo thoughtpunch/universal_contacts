@@ -25,8 +25,9 @@ tables. No library provides either for a local SQLite store. HMAC signing uses s
 
 ## What Changes
 
-- **Staged atomic rebuild.** `ucontacts rebuild` replays the findings into a keyed staging schema
-  on the vault connection (row 2a), applies membership (1a) and the forget block (row 2c),
+- **Staged atomic rebuild.** `ucontacts rebuild` replays the findings into a staging schema
+  attached to the store connection (row 1a's `connect_store`, encrypted only if the optional row 6
+  is enabled), applies membership (1a) and the forget block (row 2c),
   validates, and publishes in one transaction. Readers keep the old snapshot until then; a failure
   changes nothing.
 - **One feed.** `baseline_snapshot()` gives the registry, a watermark and a signed cursor;
@@ -35,8 +36,9 @@ tables. No library provides either for a local SQLite store. HMAC signing uses s
   captures an upper sequence; `complete_through` is the delivered sequence the cursor signs.
 - **Events from every lifecycle operation** of 1a and from forget (2c), in the same transaction.
   `claim_changed` is defined here; `contact-facts-core` (3a) emits it for claim writes.
-- **Restore resets the epoch** through 2a's on-restore hook, so old cursors fail as
-  `invalid_cursor`.
+- **`feed.reset_epoch`** rotates the epoch and cursor key, so old cursors fail as `invalid_cursor`;
+  a migration that cannot continue the sequence calls it, and so does any later operation that
+  replaces the store file (row 6's `vault restore`).
 - **`merges_since` deprecated** with a warning, removed in 1.0.0.
 
 ## Capabilities
@@ -48,7 +50,7 @@ tables. No library provides either for a local SQLite store. HMAC signing uses s
 ## Impact
 
 `storage.py`, `engine.py`, `cli.py` (`rebuild`, `changes`), new `feed.py`, `feed_cursor.py`.
-Depends on rows 1a, 2a, 2c. No new dependency. Platform: POSIX (macOS and Linux).
+Depends on rows 1a, 2c. No new dependency. Platform: POSIX (macOS and Linux).
 
 ## Out of scope
 

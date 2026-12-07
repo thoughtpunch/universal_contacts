@@ -2,9 +2,9 @@
 
 ## Context
 
-After rows 1a, 2a and 2c: IDs live in `person_id_registry`, records in `person_records`, the
+After rows 1a and 2c: IDs live in `person_id_registry`, records in `person_records`, the
 rebuild replays by membership but still resets and commits before the replay; every store opens
-through the keyed `connect_user_store` under the maintenance lock; forget has record and key
+through `connect_store` under the maintenance lock; forget has record and key
 tombstones and one block function. `merges_since(min_seq)` reads `merge_log`.
 
 ## Decisions
@@ -14,7 +14,8 @@ tombstones and one block function. `merges_since(min_seq)` reads `merge_log`.
 `ucontacts rebuild --yes` (and `project_identities(reset=True)`) runs as one operation:
 
 1. Read the findings log and membership at one read snapshot (watermark `W` = max feed seq).
-2. Attach `people.db.staging` to the vault connection with the vault key (2a) and replay every
+2. Attach `people.db.staging` to the store connection through `connect_store` (1a; the same key
+   if the optional row 6 has encrypted the home) and replay every
    finding into `stage_persons`, `stage_identifiers`, `stage_name_variants`, `stage_candidates`,
    `stage_projection_state`. Each bound record projects into its member's `person_id` (1a); the
    2c block function runs on every finding, so tombstoned records stay suppressed; unbound
@@ -86,9 +87,10 @@ point.
 
 ### D5. Epoch
 
-The epoch changes only when the feed is reset. This change registers an `ON_RESTORE` hook with
-2a's `vault restore` that rotates `epoch` and `cursor_key` under the exclusive lock; a migration
-that cannot continue the sequence does the same. The migration step that adds these tables creates
+The epoch changes only when the feed is reset. `feed.reset_epoch(conn)` rotates `epoch` and
+`cursor_key`; the caller holds the exclusive maintenance lock. A migration that cannot continue the
+sequence calls it, and any later operation that replaces the store file must call it (row 6's
+`vault restore` does). The migration step that adds these tables creates
 `feed_meta` with a new epoch and back-fills no events; consumers take a baseline.
 
 ### D6. `merges_since`
@@ -114,6 +116,8 @@ Output is unchanged for events recorded before migration; a rebuild after migrat
 - **16 (feed can stall or skip).** D4: signed baseline cursor, `has_more` over eligible events,
   the cursor signs the delivered boundary, `truncate`, `agent` cause.
 - **Codex 19 / agy 14 (timestamp `complete_through`).** Adopted: a sequence.
-- **Order review (Codex P1-6, agy 3).** Staged rebuild runs on the keyed connection, so this row
-  lands after 2a; it lands after 2c so replay honours tombstones and forget emits its event.
+- **Order review (Codex P1-6, agy 3).** Staged rebuild runs on 1a's store connection; it lands
+  after 2c so replay honours tombstones and forget emits its event.
+- **Owner decision 2026-12-07 (no vault).** No dependency on encryption (now the optional row 6,
+  which lands later and calls `feed.reset_epoch` on restore); the `ON_RESTORE` hook is gone.
   Export `uid` moved to `trusted-sources-and-exports` (4a).
