@@ -1,8 +1,8 @@
 # Proposal: Reviewed removals pushed to the address book (`contacts-writeback-removals`)
 
 Roadmap row **W1** (Phase 2, first owner release). Depends on `writeback-feasibility-spike` (0s),
-`person-id-registry` (1a), `vault-encryption-and-lock` (2a) and `vault-authorization-and-receipts`
-(2b). Runs in parallel with `vault-forget-erasure` (2c). Re-homed from the former
+`person-id-registry` (1a), `vault-encryption-and-lock` (2a) and `agent-permissions-and-receipts`
+(2b). Runs in parallel with `forget-erasure` (2c). Re-homed from the former
 `contacts-writeback` change, which is split into W1 (this), `contacts-writeback-updates-and-merges`
 (W2) and `contacts-writeback-forget` (W3).
 

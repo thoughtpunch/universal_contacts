@@ -1,7 +1,7 @@
 # Tasks
 
 ## 0. Preconditions
-- [ ] 0.1 `person-id-registry`, `vault-authorization-and-receipts`, `vault-forget-erasure`, `linkable-keys-and-holder-rule`, `location-enrichment` and `name-folding-and-scorer-v3` archived
+- [ ] 0.1 `person-id-registry`, `agent-permissions-and-receipts`, `forget-erasure`, `linkable-keys-and-holder-rule`, `location-enrichment` and `name-folding-and-scorer-v3` archived
 - [ ] 0.2 Before archive, reconcile the MODIFIED "Hard-identifier auto-merge and ambiguity fail-closed" block with the text `0b close-out`, `owner-bridge-review` and `linkable-keys-and-holder-rule` left in that requirement (ordered archive rehearsal)
 
 ## 1. Retrieval
@@ -10,7 +10,7 @@
 - [ ] 1.3 `identity_attribute_keys`: `given@org`, `surname@org`, `given@domain`, `given@city`, `surname@city`; city keys from surviving `location` claim localities only
 - [ ] 1.4 `phone_location` opt-in: matched at query time from row 5's read model as matched field `phone_location`, never a `given@city` row, never a `CITY` match-key token
 - [ ] 1.5 Derived tables: `TABLE_CATEGORIES` derived, rebuild with the projection and the staged rebuild, same-transaction updates on claim, merge, undo, split and forget, cleared by projection reset
-- [ ] 1.6 Register `identity_api.purge_forgotten_index` in `vault-forget-erasure`'s purger registry
+- [ ] 1.6 Register `identity_api.purge_forgotten_index` in `forget-erasure`'s purger registry
 - [ ] 1.7 FTS recall path; `resolution.block_candidates` shared with activation; 200-candidate cap
 - [ ] 1.8 `matched_fields`, `needed_to_disambiguate`; `FrequencyTables`/shared-value cache keyed on `PRAGMA data_version`
 
@@ -39,7 +39,7 @@
 - [ ] 5.5 `compare` symmetry, virtual non-write, every `next_action`
 - [ ] 5.6 `observe`: agent values never tenure, survive replay without authority, `held`, default no-mint, duplicate guard, forget/refusal indistinguishable, receipt replay and `idempotency_key_reused`
 - [ ] 5.7 Contested and unheld scenarios against 3b's rule; opaque stub queued not merged; review listing includes held items below `possibly_same`
-- [ ] 5.8 Tokens: stale after value, `key_status` or model change; no commit without delegation (format, TTL and error order tested in `vault-authorization-and-receipts`)
+- [ ] 5.8 Tokens: stale after value, `key_status` or model change; no commit without delegation (format, TTL and error order tested in `agent-permissions-and-receipts`)
 - [ ] 5.9 `how` basis and paging; `why` reasons
 
 ## 6. Docs

@@ -6,7 +6,7 @@
 and the canonical `contacts_guide` sections; `cli-json-parity` (9b) provides
 `ucontacts <verb> --json` and `ucontacts schema --json`. `vault-encryption-and-lock` (2a) owns
 key custody (`UNIVERSAL_CONTACTS_DB_KEY_FILE` or the OS keychain; the key itself is never an
-argument or environment value); `vault-authorization-and-receipts` (2b) owns agent token files,
+argument or environment value); `agent-permissions-and-receipts` (2b) owns agent token files,
 the policy matrix and `ucontacts decide <token>`. `identity-eval-and-calibration` (8a) provides
 `synthetic-10k` and the report stamp. This change makes
 the surface installable and teachable in Hermes, OpenClaw, Claude Code and Codex. Client facts

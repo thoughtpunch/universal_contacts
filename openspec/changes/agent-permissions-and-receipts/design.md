@@ -1,4 +1,4 @@
-# Design: Vault authorization and receipts
+# Design: Agent permissions and receipts
 
 ## Context
 

@@ -1,4 +1,4 @@
-# Proposal: Vault forget erasure (`vault-forget-erasure`, roadmap row 2c)
+# Proposal: Forget erasure (`forget-erasure`, roadmap row 2c)
 
 ## Prior Art
 
@@ -39,7 +39,7 @@ shared value.
 
 ## Capabilities
 
-- **Modified `vault-security`**: tombstones, purgers, external-store jobs.
+- **New `forget`** (formerly planned as `vault-security`): tombstones, purgers, external-store jobs.
 - **Modified `identity-resolution`**: forget erasure and re-import block.
 - **Modified `universal-schema`**: a forgotten `persons` row is scrubbed, not merely stamped.
 - **Modified `export`**: `get_forgotten()` labels never carry a human name.

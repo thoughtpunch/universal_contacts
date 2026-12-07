@@ -3,7 +3,7 @@
 ## Context
 
 `identity-eval-and-calibration` (8a) gates on synthetic and FEBRL data and defines the metrics,
-applicability rules and report stamp. `vault-forget-erasure` (2c) writes record tombstones as
+applicability rules and report stamp. `forget-erasure` (2c) writes record tombstones as
 the record-key HMAC (`fgt:<hmac>`) and runs a generic `forget_jobs` protocol for stores in
 other files: a forget enqueues one job per registered consumer and forget epoch; the consumer
 applies it and acknowledges; until it has, reads of that store fail with `ForgetPendingError`

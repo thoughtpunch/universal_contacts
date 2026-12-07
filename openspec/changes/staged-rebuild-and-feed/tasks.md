@@ -1,5 +1,5 @@
 ## 1. Preconditions
-- [ ] 1.1 Rows 1a (`person-id-registry`), 2a (`vault-encryption-and-lock`) and 2c (`vault-forget-erasure`) are archived and synced
+- [ ] 1.1 Rows 1a (`person-id-registry`), 2a (`vault-encryption-and-lock`) and 2c (`forget-erasure`) are archived and synced
 - [ ] 1.2 Owner answers the open question in proposal.md
 
 ## 2. Staged rebuild

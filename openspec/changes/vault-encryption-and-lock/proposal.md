@@ -57,8 +57,8 @@ copy exposes every contact. Backup hints print `sqlite3 … .backup`, which writ
 
 ## Out of scope
 
-- Authorization, tokens, receipts, audit (`vault-authorization-and-receipts`, 2b); forget
-  (`vault-forget-erasure`, 2c).
+- Authorization, tokens, receipts, audit (`agent-permissions-and-receipts`, 2b); forget
+  (`forget-erasure`, 2c).
 - Key rotation; per-person crypto-shredding; erasing copies outside the vault (OS snapshots).
 
 ## Open question for the owner

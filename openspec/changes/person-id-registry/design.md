@@ -79,7 +79,7 @@ person the card was archived from.
 Reactivation by ingest needs the same `record_key`; a new record that only shares an email or
 phone with a dormant ID resolves like any new record. Redirects collapse on read; a chain ending
 in `forgotten` resolves as unknown. `staged-rebuild-and-feed` (1b) appends one change event per row
-of this table; erasure on forget is `vault-forget-erasure` (2c).
+of this table; erasure on forget is `forget-erasure` (2c).
 
 ### D5. Split by records
 

@@ -1,4 +1,4 @@
-# Design: Vault forget erasure
+# Design: Forget erasure
 
 ## Context
 

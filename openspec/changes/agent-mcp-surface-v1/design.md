@@ -12,7 +12,7 @@ The engine verbs come from earlier rows and are not re-specified: `resolve`, `co
 `phone_location` in the read model (`location-enrichment`); `person_id`, redirects (row 1a) and
 `changes_since` with its signed codec (`staged-rebuild-and-feed`); the policy matrix, decision
 tokens, `pending_decisions`, `ucontacts decide <token>`, error table, receipts and audit log
-(`vault-authorization-and-receipts`); forget (`vault-forget-erasure`); calibration status
+(`agent-permissions-and-receipts`); forget (`forget-erasure`); calibration status
 (`identity-eval-and-calibration`). This change maps arguments, builds envelopes, enforces
 budgets, adds its policy rows and hands owner decisions to the CLI. It holds no identity logic.
 

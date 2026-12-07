@@ -167,7 +167,7 @@ attributable `agent` claims and need no owner step.
 ### Write families and scopes
 `read` (always), `observe` (agent evidence and agent claims), `review` (queue decisions),
 `merge` (merge, split, undo), `admin` (forget, set owner, import, promote). One authorization
-matrix in `vault-authorization-and-receipts` (row 2b) decides, per family and per surface, whether a call may preview,
+matrix in `agent-permissions-and-receipts` (row 2b) decides, per family and per surface, whether a call may preview,
 commit, or neither; scoped tokens are re-checked for expiry and revocation at commit, not only
 at launch. Families other than `read` and `observe` are hidden from `tools/list` until
 enabled.
@@ -186,9 +186,9 @@ cycle, contracts owned twice, and the owner's removals waiting behind work they 
 Phase 0  Now          0a owner-name-fixes ∥ 0s writeback-feasibility-spike → 0b close-out
                       (incl. the stricter bridge rule) → 0c owner-bridge-review
 Phase 1  Foundation   1a person-id-registry → 2a vault-encryption-and-lock →
-                      2b vault-authorization-and-receipts
+                      2b agent-permissions-and-receipts
 Phase 2  First owner  W1 contacts-writeback-removals (the ~477 removals, if the spike proves safe)
-         release      ∥ 2c vault-forget-erasure → 1b staged-rebuild-and-feed
+         release      ∥ 2c forget-erasure → 1b staged-rebuild-and-feed
 Phase 3  Full owner   3a contact-facts-core → 3b linkable-keys-and-holder-rule →
          release      4a trusted-sources-and-exports → 5 location-enrichment →
                       W2 contacts-writeback-updates-and-merges ∥ W3 contacts-writeback-forget
@@ -206,9 +206,9 @@ Phase 4  Agents       7a name-folding-and-scorer-v3 → 7b agent-identity-api �
 | 0c | `owner-bridge-review` | A card whose identifiers touch two existing people is held as **one item per card**: shows which fields point to each person; actions attach to A / attach to B / keep separate / defer; bound to the card revision; disputed values kept as evidence; a rejection is scoped to the card. Replaces the current "are A and B the same?" pair | 0b |
 | 1a | `person-id-registry` | Registry, `person_records` (incl. explicit-target rebind for a restored card), `contact_revision`, lifecycle, migration runner | 0b |
 | 2a | `vault-encryption-and-lock` | Keyed opener, maintenance lock, key file/keychain, `vault init/encrypt/backup/restore` | 1a |
-| 2b | `vault-authorization-and-receipts` | Policy matrix for the tools that exist (MCP rows updated in 9a) plus a separate CLI-only table (`push.*`), decision tokens + `pending_decisions` + `ucontacts decide <token>`, one error table, `operation_receipts`, audit log | 1a, 2a |
+| 2b | `agent-permissions-and-receipts` | Policy matrix for the tools that exist (MCP rows updated in 9a) plus a separate CLI-only table (`push.*`), decision tokens + `pending_decisions` + `ucontacts decide <token>`, one error table, `operation_receipts`, audit log | 1a, 2a |
 | W1 | `contacts-writeback-removals` | Native-card inventory (incl. unactivated and unmapped cards, protected Me card, losses by account); `push remove/keep`; delete-only `plan/apply/undo` with encrypted archive, journal, receipts, reconcile, restore to the original person; per-account sync verification. Writes no field values, so it needs no claims | 0s, 1a, 2a, 2b |
-| 2c | `vault-forget-erasure` | Tombstones, purger registry, generic `forget_jobs` protocol for external stores (fake store tested; eval labels plug in at 8b), transfer-key | 1a, 2a, 2b |
+| 2c | `forget-erasure` | Tombstones, purger registry, generic `forget_jobs` protocol for external stores (fake store tested; eval labels plug in at 8b), transfer-key | 1a, 2a, 2b |
 | 1b | `staged-rebuild-and-feed` | Staged atomic rebuild on the keyed connection, change events, signed cursor, baseline snapshot | 1a, 2a, 2c |
 | 3a | `contact-facts-core` | `claims` (field set incl. `location`, `phone_location`), sole owner of `claim_allocations`, bitemporal survivorship, `update_contact`, CLI-only promotion, authority backfill + `ucontacts migrate origin`; emits `claim_changed` through 1b's feed | 1a, 1b, 2a, 2b, 2c |
 | 3b | `linkable-keys-and-holder-rule` | Identifier validation, issuer-scoped `link_key`, `key_status`, tenure reconcile driving `identifiers` | 3a |
@@ -229,9 +229,9 @@ The MCP stdio latency gate and the client acceptance run are joint gates measure
 both land, so no change depends on a later one.
 
 **Single owners for shared contracts:** row 1a (`person-id-registry`) owns the person_id
-registry and its `contact_revision`; row 2b (`vault-authorization-and-receipts`) owns the
+registry and its `contact_revision`; row 2b (`agent-permissions-and-receipts`) owns the
 authorization matrix, decision tokens, `pending_decisions` and `ucontacts decide <token>`, the
-one error table and `operation_receipts`; row 2c (`vault-forget-erasure`) owns forget
+one error table and `operation_receipts`; row 2c (`forget-erasure`) owns forget
 (tombstones, the purger registry, `forget_jobs`); row 3a (`contact-facts-core`) owns `claims` and
 `claim_allocations`; row 3b (`linkable-keys-and-holder-rule`) owns the identifier tenure, holder
 and issuer rule (contest, sharing, issuer scoping); row 7b (`agent-identity-api`) owns match

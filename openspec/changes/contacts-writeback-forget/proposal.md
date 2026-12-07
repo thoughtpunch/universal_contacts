@@ -1,7 +1,7 @@
 # Proposal: Remove a forgotten person's cards from the address book (`contacts-writeback-forget`)
 
 Roadmap row **W3** (Phase 3). Depends on `contacts-writeback-removals` (W1),
-`vault-forget-erasure` (2c) and `contact-facts-core` (3a). Parallel with W2. Re-homed from the
+`forget-erasure` (2c) and `contact-facts-core` (3a). Parallel with W2. Re-homed from the
 former `contacts-writeback` (`forget_delete`).
 
 ## Prior Art

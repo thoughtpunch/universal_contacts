@@ -1,7 +1,7 @@
 # Proposal: agent-packaging
 
 Roadmap row **10**, which also runs the joint 1.0 gates. Depends on `vault-encryption-and-lock`
-(2a), `vault-authorization-and-receipts` (2b), `name-folding-and-scorer-v3` (7a),
+(2a), `agent-permissions-and-receipts` (2b), `name-folding-and-scorer-v3` (7a),
 `identity-eval-and-calibration` (8a), `agent-mcp-surface-v1` (9a) and `cli-json-parity` (9b).
 
 ## Prior Art

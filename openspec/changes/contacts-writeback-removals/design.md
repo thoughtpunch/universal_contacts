@@ -7,7 +7,7 @@
 directory cards are never activated into a person. `person-id-registry` (1a) binds record keys
 `rec:apple_contacts:<card id>` to a `person_id` in `person_records` and offers an explicit-target
 rebind. `vault-encryption-and-lock` (2a) gives the keyed opener and the maintenance lock;
-`vault-authorization-and-receipts` (2b) gives the CLI-only `push.*` policy table (owner commit, no
+`agent-permissions-and-receipts` (2b) gives the CLI-only `push.*` policy table (owner commit, no
 MCP, not delegable), `operation_receipts` and the audit log. `writeback-feasibility-spike` (0s)
 gives a per-macOS-major, per-container-type verdict for `delete`.
 

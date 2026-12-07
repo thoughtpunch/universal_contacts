@@ -1,7 +1,7 @@
 ## 0. Preconditions
 
 - [ ] 0.1 `add-read-only-mcp` archived and synced by `0b close-out` so `openspec/specs/mcp-server/spec.md` exists; until then `openspec validate --strict` reports the expected INFO that this delta's MODIFIED/REMOVED target is missing. Confirm in the ordered archive rehearsal that this change archives cleanly
-- [ ] 0.2 `staged-rebuild-and-feed`, `vault-authorization-and-receipts`, `vault-forget-erasure`, `contact-facts-core`, `location-enrichment`, `agent-identity-api` and `identity-eval-and-calibration` archived (engine verbs, read model, codec, matrix, tokens, `pending_decisions`, `ucontacts decide`, error table, receipts, calibration status). No later row is a precondition
+- [ ] 0.2 `staged-rebuild-and-feed`, `agent-permissions-and-receipts`, `forget-erasure`, `contact-facts-core`, `location-enrichment`, `agent-identity-api` and `identity-eval-and-calibration` archived (engine verbs, read model, codec, matrix, tokens, `pending_decisions`, `ucontacts decide`, error table, receipts, calibration status). No later row is a precondition
 - [ ] 0.3 Client-rendering investigation: verify and record in `design.md` D6, at named client versions, what Hermes, OpenClaw, Claude Code and Codex forward to the model (truncation rules, error trims, instructions caps, which tools are replayed); this feeds task 5.2
 
 ## 1. SDK v2

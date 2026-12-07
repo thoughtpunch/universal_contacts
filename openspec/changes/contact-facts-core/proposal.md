@@ -14,9 +14,9 @@ adapter contract, the Apple mapping and the vCard 4.0 / JSContact codecs.
   the split primitive.
 - Row 1b (`staged-rebuild-and-feed`): the change-event writer (`claim_changed`).
 - Row 2a (`vault-encryption-and-lock`): the keyed opener and maintenance lock.
-- Row 2b (`vault-authorization-and-receipts`): `operation_receipts`, the authorization matrix,
+- Row 2b (`agent-permissions-and-receipts`): `operation_receipts`, the authorization matrix,
   the error table.
-- Row 2c (`vault-forget-erasure`): the `FORGET_PURGERS` registry and tombstones.
+- Row 2c (`forget-erasure`): the `FORGET_PURGERS` registry and tombstones.
 
 **Reused as ideas** (see [entity resolution](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §3, [agent memory](../../../docs/research/2026-12-07-agent-memory-systems.md) §1, [msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2–1.3):
 - Graphiti's bitemporal facts, invalidated rather than deleted.

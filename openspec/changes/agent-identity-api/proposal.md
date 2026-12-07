@@ -1,7 +1,7 @@
 # Proposal: Agent Identity API (`agent-identity-api`)
 
-Roadmap row **7b**. Depends on `person-id-registry` (1a), `vault-authorization-and-receipts`
-(2b), `vault-forget-erasure` (2c), `linkable-keys-and-holder-rule` (3b), `location-enrichment`
+Roadmap row **7b**. Depends on `person-id-registry` (1a), `agent-permissions-and-receipts`
+(2b), `forget-erasure` (2c), `linkable-keys-and-holder-rule` (3b), `location-enrichment`
 (5) and `name-folding-and-scorer-v3` (7a).
 
 ## Prior Art
@@ -22,7 +22,7 @@ Roadmap row **7b**. Depends on `person-id-registry` (1a), `vault-authorization-a
   and `key_status` (`linkable-keys-and-holder-rule`); the stated `location` and derived
   `phone_location` read model (`location-enrichment`); decision tokens, `pending_decisions`,
   `ucontacts decide <token>`, the error table and `operation_receipts`
-  (`vault-authorization-and-receipts`); the purger registry (`vault-forget-erasure`).
+  (`agent-permissions-and-receipts`); the purger registry (`forget-erasure`).
 - **Ideas**: Senzing `why`/`how`, match keys, search by attributes, virtual records, generic
   values ([ER notes](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §0
   items 1–5, §1.1); msgvault (kenn-io/msgvault, 2,237★, MIT) evidence-bound review tokens and
@@ -54,7 +54,7 @@ de-duper roles one engine API that `agent-mcp-surface-v1` and `cli-json-parity` 
   `CITY` match-key token. Each candidate carries `matched_fields`.
 - **Derived index tables** (`identity_name_keys`, `identity_attribute_keys`) get a
   `universal-schema` delta, are rebuilt with the projection, and register a purger in
-  `vault-forget-erasure`'s purger registry.
+  `forget-erasure`'s purger registry.
 - **`resolve(query)`** (reference or attribute set) → `resolved | ambiguous | not_found |
   insufficient_evidence`, with candidates on every status and `needed_to_disambiguate`.
   `resolved` needs one `same`, or a calibrated `likely_same` with no review-eligible
@@ -106,4 +106,4 @@ answered in `design.md`. The 2026-12-07 order review (Codex, agy) split the name
 scorer work into `name-folding-and-scorer-v3`, moved city retrieval here from
 `location-enrichment` reading `location` instead of a nonexistent `city` claim, added the
 `universal-schema` delta and purger for the derived index tables, and moved
-`ucontacts decide <token>` and `pending_decisions` to `vault-authorization-and-receipts`.
+`ucontacts decide <token>` and `pending_decisions` to `agent-permissions-and-receipts`.

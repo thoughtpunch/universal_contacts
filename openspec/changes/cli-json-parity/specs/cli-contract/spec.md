@@ -12,14 +12,14 @@ Every tool of the `agent-mcp-surface-v1` catalogue SHALL have exactly one `ucont
 - **THEN** today's interactive review walk starts, and `ucontacts review list --json` returns the `contacts_review` payload
 
 ### Requirement: Parity verbs never collide with owner commands
-No parity verb SHALL shadow, rename or re-register a command an earlier row owns (`decide`, `forget`, claim promotion, `migrate origin`, `changes baseline`, `enrich location`, `push`, `vault`, `eval`), and `ucontacts decide <token>` SHALL stay the owner commit command of `vault-authorization-and-receipts`.
+No parity verb SHALL shadow, rename or re-register a command an earlier row owns (`decide`, `forget`, claim promotion, `migrate origin`, `changes baseline`, `enrich location`, `push`, `vault`, `eval`), and `ucontacts decide <token>` SHALL stay the owner commit command of `agent-permissions-and-receipts`.
 
 #### Scenario: Collision test
 - **WHEN** the test suite walks the Click tree
 - **THEN** every owner command of an earlier row is registered once by its owner, and `contacts_decide` maps to `ucontacts review decide`
 
 ### Requirement: Parity verbs act as an agent
-Parity verbs SHALL run as the agent principal `cli-agent` under CLI rows they register on the policy matrix of `vault-authorization-and-receipts`: `update` and `observe` write `agent` claims, and `review decide`, `preview merge`, `preview unmerge` and `preview forget` only preview.
+Parity verbs SHALL run as the agent principal `cli-agent` under CLI rows they register on the policy matrix of `agent-permissions-and-receipts`: `update` and `observe` write `agent` claims, and `review decide`, `preview merge`, `preview unmerge` and `preview forget` only preview.
 
 #### Scenario: Preview, then owner commit
 - **WHEN** `ucontacts preview merge --json` runs and the owner then runs `ucontacts decide <decision_token>` and answers yes

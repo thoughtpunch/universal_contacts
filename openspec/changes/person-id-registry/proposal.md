@@ -70,8 +70,8 @@ and Linux), like the rest of the foundation.
 - The change feed, baseline and staged atomic rebuild (`staged-rebuild-and-feed`, 1b).
 - `claim_allocations`, `claims.source_record_id` and claim allocation at split
   (`contact-facts-core`, 3a, which extends `preview_split`).
-- Forget's erasure and re-import block (`vault-forget-erasure`, 2c); who may commit a split,
-  merge, undo or bind (`vault-authorization-and-receipts`, 2b); `uid` in exports
+- Forget's erasure and re-import block (`forget-erasure`, 2c); who may commit a split,
+  merge, undo or bind (`agent-permissions-and-receipts`, 2b); `uid` in exports
   (`trusted-sources-and-exports`, 4a).
 
 ## Open question for the owner

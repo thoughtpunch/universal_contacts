@@ -1,7 +1,7 @@
 # Proposal: agent-mcp-surface-v1
 
 Roadmap row **9a**. Depends on `staged-rebuild-and-feed` (1b),
-`vault-authorization-and-receipts` (2b), `vault-forget-erasure` (2c), `contact-facts-core`
+`agent-permissions-and-receipts` (2b), `forget-erasure` (2c), `contact-facts-core`
 (3a), `location-enrichment` (5), `agent-identity-api` (7b) and
 `identity-eval-and-calibration` (8a). No dependency on a later row.
 
@@ -15,7 +15,7 @@ unchanged: `resolve`, `compare`, `observe`, `how`, `why`, identity token binding
 (`location-enrichment`); `person_id` and `changes_since` with its signed cursor codec
 (`staged-rebuild-and-feed`); the policy matrix, decision tokens, `pending_decisions`,
 `ucontacts decide <token>`, error table, receipts and audit log
-(`vault-authorization-and-receipts`); forget preview (`vault-forget-erasure`); published
+(`agent-permissions-and-receipts`); forget preview (`forget-erasure`); published
 calibration status (`identity-eval-and-calibration`).
 
 **Reused as ideas** (research note *msgvault, Hermes, OpenClaw*, sections 1.3, 2.1, 3.1,

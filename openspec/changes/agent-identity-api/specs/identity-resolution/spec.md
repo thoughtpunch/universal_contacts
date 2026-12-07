@@ -74,7 +74,7 @@ The attribute index SHALL build city keys only from the localities of surviving 
 - **THEN** it reads no field named `city`; its only city inputs are `location` claims and, at query time and on opt-in, `phone_location` values
 
 ### Requirement: Derived retrieval index is rebuildable and forgettable
-The name and attribute index tables (`identity_name_keys`, `identity_attribute_keys`) SHALL be derived state: rebuilt with the projection, updated in the same transaction as every claim, merge, undo, split and forget that changes their inputs, holding no value absent from a claim or name variant, and purged by a purger registered in the purger registry of `vault-forget-erasure`.
+The name and attribute index tables (`identity_name_keys`, `identity_attribute_keys`) SHALL be derived state: rebuilt with the projection, updated in the same transaction as every claim, merge, undo, split and forget that changes their inputs, holding no value absent from a claim or name variant, and purged by a purger registered in the purger registry of `forget-erasure`.
 
 #### Scenario: Rebuild equals incremental
 - **WHEN** the projection is rebuilt from source records after a sequence of claims, merges, an undo and a split
@@ -154,7 +154,7 @@ The engine SHALL provide `identity_api.observe(engine, source, identifiers, name
 
 #### Scenario: Retry-safe receipts
 - **WHEN** an `idempotency_key` is replayed
-- **THEN** the committed receipt in the `operation_receipts` of `vault-authorization-and-receipts` for the same vault, principal, operation and key is returned when the request digest matches, `idempotency_key_reused` is raised when it does not, and forgetting the person erases the receipt
+- **THEN** the committed receipt in the `operation_receipts` of `agent-permissions-and-receipts` for the same vault, principal, operation and key is returned when the request digest matches, `idempotency_key_reused` is raised when it does not, and forgetting the person erases the receipt
 
 ### Requirement: How a person was assembled and why two are or are not one
 The engine SHALL provide `identity_api.how(engine, person)` and `identity_api.why(engine, a, b)` that explain identity from stored provenance without writing.
@@ -200,15 +200,15 @@ The engine SHALL bind every identity decision token to the action, the candidate
 
 #### Scenario: Token mechanics belong to row 2b
 - **WHEN** a token is issued, stored or committed
-- **THEN** its format, TTL, `pending_decisions` row, the owner command `ucontacts decide <token>`, the check order, the error table and the receipts are those of `vault-authorization-and-receipts`, and this change adds only the identity binding
+- **THEN** its format, TTL, `pending_decisions` row, the owner command `ucontacts decide <token>`, the check order, the error table and the receipts are those of `agent-permissions-and-receipts`, and this change adds only the identity binding
 
 #### Scenario: Evidence changed since shown
 - **WHEN** either person gains a value, a key's holder status changes, or the model version changes after the token was issued
-- **THEN** `verify_binding`, recomputed under `BEGIN IMMEDIATE`, raises the `StaleDecisionError` of `vault-authorization-and-receipts` and nothing is merged or vetoed
+- **THEN** `verify_binding`, recomputed under `BEGIN IMMEDIATE`, raises the `StaleDecisionError` of `agent-permissions-and-receipts` and nothing is merged or vetoed
 
 #### Scenario: A token is not an approval
 - **WHEN** an MCP client holds a valid token without a delegation flag for that family
-- **THEN** it cannot commit; the owner commits through `ucontacts decide <token>`, owned by `vault-authorization-and-receipts`
+- **THEN** it cannot commit; the owner commits through `ucontacts decide <token>`, owned by `agent-permissions-and-receipts`
 
 #### Scenario: Reject and explain
 - **WHEN** `explain_match` returns a candidate or `reject_merge` is called

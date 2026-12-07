@@ -1,4 +1,4 @@
-# Proposal: Vault authorization and receipts (`vault-authorization-and-receipts`, roadmap row 2b)
+# Proposal: Agent permissions and receipts (`agent-permissions-and-receipts`, roadmap row 2b)
 
 ## Prior Art
 
@@ -42,7 +42,7 @@ worth a dependency for a five-family, two-surface table.
 
 ## Capabilities
 
-- **Modified `vault-security`**: matrix, CLI-only table, tokens, decisions, errors, receipts,
+- **New `permissions`** (formerly planned as `vault-security`): matrix, CLI-only table, tokens, decisions, errors, receipts,
   audit.
 - **Modified `universal-schema`**: `correction_idempotency_keys` migrates into receipts.
 - **Modified `mcp-server`**: tools are registered from the matrix.
@@ -57,7 +57,7 @@ the CLI until rows 7b/9a ship the 1.0 tools.
 
 ## Out of scope
 
-- Forget (`vault-forget-erasure`, 2c); 1.0 MCP tool names, schemas and guide text
+- Forget (`forget-erasure`, 2c); 1.0 MCP tool names, schemas and guide text
   (`agent-mcp-surface-v1`, 9a); review-token evidence binding (`agent-identity-api`, 7b).
 - HTTP transport, OAuth, any listener; gating the CLI and in-process API (both act as owner).
 
