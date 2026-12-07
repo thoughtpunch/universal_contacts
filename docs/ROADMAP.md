@@ -177,28 +177,36 @@ Tool output marks contact-supplied text with one wire field, `content_warning`.
 
 ## Changes and order
 
+The order is **owner value first, on a safe foundation**: fix what hurts in today's review loop,
+lay the identity and security foundation once, give the owner a clean, enriched address book
+pushed back to Contacts, then open the agent surface on top of the same contracts.
+
 ```
-0 close-out → 1 stable-person-ids → 2 vault-security (maintenance lock, authorization matrix,
-receipts) → 3 contact-facts-ledger (backfill runs under the lock) → 4 agent-identity-api →
-5 identity-eval-and-calibration → 6 agent-mcp-surface-v1 → 7 source-adapters-v1 →
-7a location-enrichment → 8 contacts-writeback → 9 agent-packaging; joint MCP latency and acceptance gate after 6 and 9
+Phase 0  Now        0a owner-review-fixes ─┐
+                    0b close-out ──────────┴─→ main is the baseline every 1.0 delta modifies
+Phase 1  Foundation 1 stable-person-ids → 2 vault-security → 3 contact-facts-ledger
+Phase 2  Owner      4 source-adapters-v1 → 5 location-enrichment → 6 contacts-writeback
+Phase 3  Agents     7 agent-identity-api → 8 identity-eval-and-calibration →
+                    9 agent-mcp-surface-v1 → 10 agent-packaging
+Gates    joint MCP latency + four-client acceptance after 9 and 10; ordered archive rehearsal
 ```
 
-| # | Change | Answers | Depends on |
+| # | Change | Why here | Depends on |
 |---|---|---|---|
-| 0 | Close out current work: archive and sync `probabilistic-matching`, `add-read-only-mcp` and `merge-provenance-undo` (after the owner confirms its task 1.1) before any 1.0 change archives, so later deltas modify specs that exist; land the stricter bridge rule from `fix/ingest-hardening-review3-full` | — | — |
-| 1 | `stable-person-ids` | Source of truth | 0 |
-| 2 | `vault-security` | Vault, authorization matrix, the one receipt table, preview TTL | 1 |
-| 3 | `contact-facts-ledger` | Q3, fact-rememberer | 1, 2 |
-| 4 | `agent-identity-api` | Q1, Q2, linker | 1, 3 |
-| 5 | `identity-eval-and-calibration` | How confident, proven (calibration exists before any surface publishes a probability) | 4 |
-| 6 | `agent-mcp-surface-v1` | All three, for agents | 2, 4, 5 |
-| 7 | `source-adapters-v1` | More evidence, export; owns the Apple field mapping | 3 |
-| 7a | `location-enrichment` | Fact-rememberer: a best-known location per person (`location` from owner/source only; `phone_location` as a separate, labelled area-code guess) | 3, 7 |
-| 8 | `contacts-writeback` | Cleaner: push reviewed deletes, merges and enrichments back to the address book | 1, 2, 3, 7 |
-| 9 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 6 |
+| 0a | `owner-review-fixes` (to propose) | Two defects found in the 2026-12-07 cleanup: (1) a merge can keep the poorer name (a first name, a run-together handle, or a former name), so merges keep the fullest owner/source name and a `rename` command exists; (2) when one card's identifiers touch two existing people, review asks "are A and B the same?" instead of "which person does this card belong to?". Small, on today's code, and it applies the bridge rule the roadmap already adopted | — |
+| 0b | Close out: archive and sync `probabilistic-matching`, `add-read-only-mcp`, `merge-provenance-undo` (after the owner confirms its task 1.1); land the stricter bridge rule from `fix/ingest-hardening-review3-full` | Later deltas must modify specs that exist | 0a |
+| 1 | `stable-person-ids` | Durable person IDs and `contact_revision`: everything else keys on them | 0b |
+| 2 | `vault-security` | Maintenance lock, authorization matrix, the one receipt table and preview TTL must exist before the ledger backfill and any write surface | 1 |
+| 3 | `contact-facts-ledger` | Claims with authority and time; backfill runs under the lock | 1, 2 |
+| 4 | `source-adapters-v1` | Owns the Apple field mapping (incl. postal addresses), vdir import, msgvault evidence, file exports | 3 |
+| 5 | `location-enrichment` | `location` from owner/source; `phone_location` as a separate labelled guess | 3, 4 |
+| 6 | `contacts-writeback` | The owner's reviewed deletes, merges and enrichments reach Contacts.app, iCloud and Google; derived values never pushed | 1, 2, 3, 4 |
+| 7 | `agent-identity-api` | Q1/Q2 on the ledger; its city index reads `location` (and `phone_location` only on opt-in) | 1, 3, 5 |
+| 8 | `identity-eval-and-calibration` | Calibration exists before any surface publishes a probability | 7 |
+| 9 | `agent-mcp-surface-v1` | All three questions for agents | 2, 7, 8 |
+| 10 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 9 |
 
-The MCP stdio latency gate and the client acceptance run are joint gates measured after 6 and 9
+The MCP stdio latency gate and the client acceptance run are joint gates measured after 9 and 10
 both land, so no change depends on a later one.
 
 **Single owners for shared contracts:** the person_id registry and its `contact_revision`
@@ -208,7 +216,7 @@ tenure and holder rule (contest, sharing, issuer scoping) belongs to `contact-fa
 match levels, bands and `review_eligible` belong to `agent-identity-api`; the MCP catalogue
 and wire schemas belong to `agent-mcp-surface-v1`, imported from the engine schemas.
 
-An ordered archive rehearsal (archive 0–9 in sequence on a scratch branch, `openspec
+An ordered archive rehearsal (archive 0b–10 in sequence on a scratch branch, `openspec
 validate --all --strict` after each) is part of the release gate.
 
 ### Cut from 1.0 on review (2026-12-07)
