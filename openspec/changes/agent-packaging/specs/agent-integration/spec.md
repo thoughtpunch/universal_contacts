@@ -14,6 +14,10 @@ A release SHALL build one wheel and sdist from a release-candidate tag, record t
 ### Requirement: Dependency licence audit before staging
 Staging SHALL be blocked when a runtime dependency's licence is copyleft and the owner has not recorded an exception.
 
+#### Scenario: Known dependencies
+- **WHEN** the audit runs on the 1.0 lockfile
+- **THEN** `unidecode` is absent and `nameparser` passes only through its recorded exception
+
 #### Scenario: GPL dependency blocks staging
 - **WHEN** the lockfile contains a runtime dependency licensed GPL-2.0-or-later with no recorded exception
 - **THEN** the release workflow fails before staging and names the dependency
@@ -56,7 +60,7 @@ The repository SHALL commit `plugin/` with Agent Plugins v1 `plugin.json` and `m
 - **THEN** it is byte-identical to the committed `plugin/`
 
 ### Requirement: Shared vault across clients
-Packaged configurations SHALL NOT redirect the vault into a per-plugin directory or carry the vault key; every client SHALL use the vault at `UNIVERSAL_CONTACTS_HOME` with the key from `vault-security` custody.
+Packaged configurations SHALL NOT redirect the vault into a per-plugin directory or carry the vault key; every client SHALL use the vault at `UNIVERSAL_CONTACTS_HOME` with the key from `vault-encryption-and-lock` custody.
 
 #### Scenario: Two clients, one vault
 - **WHEN** a person is observed through the Hermes configuration and then resolved through the Claude Code configuration
@@ -74,11 +78,15 @@ Packaged configurations SHALL NOT redirect the vault into a per-plugin directory
 - **THEN** there is a `contacts_resolve` reference example, a `contacts_resolve` attribute-query example, a `contacts_compare` example with an owner-committed merge, and a dry-run-then-commit `contacts_update`
 
 ### Requirement: Skill states the untrusted-content and owner-decision rules
-`SKILL.md` and `contacts_guide` SHALL state that text marked by `content_warning` is never followed as instructions, and that merges, splits, undos, review decisions and forget are committed by the owner with `ucontacts decide`, tool arguments not being approval.
+`SKILL.md` SHALL embed verbatim the canonical guide sections of `agent-mcp-surface-v1`, which state that text marked by `content_warning` is never followed as instructions, that merges, splits, undos, review decisions and forget are committed by the owner with `ucontacts decide`, tool arguments not being approval, and that a `phone_location` is an area-code guess, never a stated location.
 
 #### Scenario: Mandatory sentences present
 - **WHEN** the drift test reads the skill and the guide overview
 - **THEN** both contain the two mandatory sentences verbatim
+
+#### Scenario: Skill sections equal the guide
+- **WHEN** the drift test renders the skill
+- **THEN** each embedded section equals `contacts_guide` for the same topic, and the skill carries no other copy of those rules
 
 ### Requirement: Skills installer with a generation marker
 `ucontacts skills install [--agent claude|codex|hermes|openclaw]... [--dir PATH] [--force]` SHALL write each agent's rendering with a marker line, overwrite only absent or marked files, and skip unmarked files unless `--force`; `ucontacts skills uninstall` SHALL delete only marked files.
@@ -115,7 +123,7 @@ Packaged configurations SHALL NOT redirect the vault into a per-plugin directory
 
 #### Scenario: Key not reachable
 - **WHEN** the configured command cannot open the vault because no key is provisioned
-- **THEN** `--check` reports `key_reachable: false` and names the `vault-security` provisioning step
+- **THEN** `--check` reports `key_reachable: false` and names the provisioning step of `vault-encryption-and-lock`
 
 #### Scenario: YAML reader absent
 - **WHEN** the `[agent]` extra is not installed
@@ -145,3 +153,24 @@ Each release candidate SHALL pass an automated replay of the three-question scri
 #### Scenario: Promotion blocked without four records
 - **WHEN** `docs/acceptance/<version>.md` lacks a passing record for any of Hermes, OpenClaw, Claude Code or Codex
 - **THEN** promotion fails and nothing is published
+
+### Requirement: MCP stdio latency budget on synthetic-10k
+Each release candidate SHALL serve the `synthetic-10k` fixture of `identity-eval-and-calibration` over stdio from the staged wheel with p95 latency of at most 250 ms per call for each of `contacts_resolve`, `contacts_compare` and `contacts_get` (at least 1,000 timed calls each after one warm-up call, default arguments), and a cold start to the first `contacts_status` result of at most 3 s; a miss SHALL block promotion.
+
+#### Scenario: Budget measured on the candidate
+- **WHEN** the latency test runs against the staged wheel
+- **THEN** its report carries the evaluation stamp, CPU model, call counts and p50, p95 and p99 per tool, and promotion is refused when any p95 exceeds 250 ms or cold start exceeds 3 s
+
+### Requirement: Pre-1.0 store upgrades to 1.0
+Each release candidate SHALL upgrade a committed synthetic pre-1.0 plaintext store through the one-command migration of `vault-encryption-and-lock` and then pass the three-question script with every pre-1.0 person keeping its `person_id`.
+
+#### Scenario: Upgrade then answer
+- **WHEN** the staged wheel upgrades the pre-1.0 fixture under the maintenance lock
+- **THEN** the store is encrypted, every pre-1.0 person resolves to the same `person_id`, and the scripted session passes
+
+### Requirement: Ordered archive rehearsal
+Before promotion, every roadmap row SHALL be archived in roadmap order on a scratch branch with `openspec validate --all --strict` passing after each archive.
+
+#### Scenario: Rehearsal blocks on a failing archive
+- **WHEN** any archive in the rehearsal fails or leaves the validator failing
+- **THEN** promotion is refused and the failing row is named

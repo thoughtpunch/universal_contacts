@@ -1,5 +1,9 @@
 # Proposal: agent-packaging
 
+Roadmap row **10**, which also runs the joint 1.0 gates. Depends on `vault-encryption-and-lock`
+(2a), `vault-authorization-and-receipts` (2b), `name-folding-and-scorer-v3` (7a),
+`identity-eval-and-calibration` (8a), `agent-mcp-surface-v1` (9a) and `cli-json-parity` (9b).
+
 ## Prior Art
 
 **Reused:** uv/uvx (93k★, Apache-2.0) to install and run the server from an index or a git
@@ -38,25 +42,34 @@ rule or that contact text is untrusted.
   hash-pinned wheel (`uvx --from "universal-contacts @ <wheel URL>#sha256=<hash>" ucontacts mcp`);
   no path builds from source. Generated configs reference the vault key file
   (`UNIVERSAL_CONTACTS_DB_KEY_FILE`) and, for elevated families, `--token-file`; never a raw key.
-- **Licence audit** of runtime dependencies before any distribution (`unidecode` is GPL-2.0+,
-  `nameparser` LGPL-2.1+); a failing audit blocks staging.
+- **Licence audit** of runtime dependencies before any distribution: `unidecode` (GPL-2.0+) must
+  be absent (`name-folding-and-scorer-v3` replaced it with `anyascii`), and `nameparser`
+  (LGPL-2.1+, imported unmodified) needs a recorded owner exception; a failing audit blocks
+  staging.
 - **One bundle tree** `plugin/`, rendered from templates in the wheel and committed: Agent
   Plugins v1 `plugin.json` + `mcp.json` (with `$schema`), Claude `.claude-plugin/plugin.json` +
   `.mcp.json`, and `skills/universal-contacts/SKILL.md`. Server name `contacts`; no `env`, no
-  `cwd`; the vault stays at `UNIVERSAL_CONTACTS_HOME` and its key in `vault-security` custody.
-- **SKILL.md** teaching the three questions with worked MCP and CLI examples, `content_warning`,
-  the owner-commit rule (`ucontacts decide <token>`) and identity-only reads with explicit
+  `cwd`; the vault stays at `UNIVERSAL_CONTACTS_HOME` and its key in `vault-encryption-and-lock`
+  custody.
+- **SKILL.md** embedding `agent-mcp-surface-v1`'s canonical guide sections verbatim (three
+  questions, `content_warning`, the owner-commit rule with row 2b's `ucontacts decide <token>`,
+  `location` vs `phone_location`) plus worked MCP and `cli-json-parity` examples and
+  identity-only reads with explicit
   `fields`; name ≤64, description ≤160, body ≤500 lines and ≤5,000 tokens.
 - **`ucontacts skills install|uninstall [--agent claude|codex|hermes|openclaw]... [--dir]
   [--force]`** with a generation marker; hand-edited files are left alone.
 - **`ucontacts agent setup --print|--check`** for the four clients (Hermes `config.yaml` with
   `single_instance: true`, `openclaw mcp add`, Claude `.mcp.json`/`claude mcp add`, Codex
   `config.toml`), including key provisioning and pre-1.0 tool names. It never edits a client file.
-- **CI drift test**: skill examples against `ucontacts schema --json`, the Click tree and a
+- **CI drift test**: skill examples against `cli-json-parity`'s `ucontacts schema --json`, the Click tree and a
   synthetic vault; committed `plugin/` equals a fresh render.
 - **ClawHub listing metadata** generated; publishing waits for the licence decision.
 - **Acceptance**: an automated replay from the staged wheel over stdio, and a recorded
   clean-profile run in all four clients with explicit key provisioning and client versions.
+- **Joint 1.0 gates owned here**: MCP stdio latency on `synthetic-10k` with a numeric budget
+  (p95 ≤ 250 ms per call for `contacts_resolve`, `contacts_compare` and `contacts_get`, warm
+  server; cold start to the first `contacts_status` ≤ 3 s); a pre-1.0 → 1.0 upgrade test; and
+  the ordered archive rehearsal.
 
 ## Capabilities
 
@@ -71,14 +84,14 @@ rule or that contact text is untrusted.
 
 New `src/universal_contacts/agent/` (templates, renderer, installer, setup), CLI groups
 `skills` and `agent`, committed `plugin/`, `.github/workflows/release.yml`, `pyproject.toml`
-metadata and an optional `[agent]` extra (PyYAML). Depends on `agent-mcp-surface-v1` and
-`vault-security`.
+metadata and an optional `[agent]` extra (PyYAML), `tests/acceptance/`, `tests/perf/`.
 
 ## Out of scope
 
 Downstream maps for Honcho, OpenClaw Knowledge and msgvault (cut from 1.0; consumers key on
 `person_id` and read `contacts_changes`); a Homebrew tap; a Hermes native plugin; MCP export;
-HTTP transport; Windows; replacing GPL/LGPL dependencies (owned by the changes that use them).
+HTTP transport; Windows; replacing dependencies (`name-folding-and-scorer-v3` replaced
+`unidecode`); the canonical guide text (`agent-mcp-surface-v1`); CLI verbs (`cli-json-parity`).
 
 ## Open questions
 
@@ -86,3 +99,12 @@ HTTP transport; Windows; replacing GPL/LGPL dependencies (owned by the changes t
    and ClawHub or stays private.
 2. Claude Code's one command needs a marketplace: ours (`.claude-plugin/marketplace.json`,
    added once) or a community listing.
+
+## Review history (condensed)
+
+Two review rounds are answered in `design.md`. The 2026-12-07 order review (Codex P2 item 8,
+agy): the client-rendering investigation and the guide text moved to `agent-mcp-surface-v1`, so
+that row no longer depends on this one; this row embeds the guide and keeps real-client runs
+and immutable-wheel promotion joint; the orphaned MCP stdio latency gate gets a numeric budget
+on `synthetic-10k` here; a pre-1.0 → 1.0 upgrade test and the ordered archive rehearsal are
+added; the `nameparser` exception is recorded; stale phase numbers are replaced by row names.
