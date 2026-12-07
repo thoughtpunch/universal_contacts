@@ -1,59 +1,78 @@
 ## ADDED Requirements
 
-### Requirement: One change feed for downstream stores
-The engine SHALL expose `changes_since(cursor, limit)` over `change_events`, returning events of kind `person_created`, `merged`, `unmerged`, `split`, `forgotten` and `claim_changed` in commit order with an opaque cursor, `has_more`, `next_cursor` and `complete_through`, and SHALL reject an unusable cursor with `invalid_cursor` so the consumer restarts from zero.
+### Requirement: Atomic baseline snapshot
+The engine SHALL provide `baseline_snapshot()` that returns, from one read transaction, every registry row (`person_id`, `status`, `redirect_to`, `contact_revision`) and a `watermark` equal to the highest `change_events.seq` at that moment.
 
-#### Scenario: Walking the feed from zero
-- **WHEN** a consumer calls `changes_since(None, limit)` and then repeats with each returned `next_cursor` until `has_more` is false
-- **THEN** it receives every event exactly once in ascending `seq` order, each with `event_id`, `kind`, `person_id`, `related_ids`, `fields`, `cause` and `recorded_at`
-- **AND** `limit` defaults to 100, values above 500 are clamped to 500, and `has_more` is computed by reading one row past the page
+#### Scenario: Baseline under concurrent writes
+- **WHEN** a merge commits while a baseline is being read
+- **THEN** the baseline either reflects the merge and its watermark is at or above the merge's event `seq`, or reflects neither; it never shows the redirect without the matching watermark
 
-#### Scenario: Empty page and completeness
-- **WHEN** a consumer calls `changes_since(cursor)` with no newer events
-- **THEN** it gets `events: []`, `has_more: false`, `next_cursor` equal to the input position, and `complete_through` equal to the `recorded_at` of the newest committed event
+#### Scenario: CLI baseline
+- **WHEN** the owner runs `ucontacts changes baseline --out FILE`
+- **THEN** FILE is JSONL whose first line holds `watermark` and whose other lines hold one registry row each, with no names or identifier values
 
-#### Scenario: Incremental and fresh consumers converge
-- **WHEN** one consumer applies the feed page by page as mutations happen and another walks it from zero afterwards
-- **THEN** both see the same ordered event list, including a `merged` event followed by its `unmerged` event, and end with the same ID mapping
+### Requirement: One change feed with one cursor codec
+The engine SHALL expose `changes_since(cursor=None, *, after=None, limit=100, kinds=None)` over `change_events`, with one cursor codec shared by the engine, the CLI and MCP, a per-walk upper sequence, and `complete_through` equal to the last delivered sequence.
+
+#### Scenario: Starting from a baseline
+- **WHEN** a consumer calls `changes_since(after=watermark)` with a baseline's watermark and then follows `next_cursor` until `has_more` is false
+- **THEN** it receives every event with `seq > watermark` up to the upper sequence captured on the first page, exactly once, in ascending `seq` order, each with `seq`, `event_id`, `kind`, `person_id`, `related_ids`, `contact_revision`, `fields`, `cause` and `recorded_at`
+
+#### Scenario: Writes landing mid-walk
+- **WHEN** new events are appended while a consumer is between pages
+- **THEN** the current walk stops at its captured upper sequence with `has_more: false`, and the next call with the final `next_cursor` starts a new walk that delivers the new events
+
+#### Scenario: complete_through is the delivered boundary
+- **WHEN** any page is returned, including an empty page or a page shortened by `limit`
+- **THEN** `complete_through` is the `seq` of the last event in the page, or the cursor's position when the page is empty, and `next_cursor` resumes immediately after that `seq`
 
 #### Scenario: Unusable cursor
-- **WHEN** the cursor is malformed, has an unknown version, carries an epoch other than `feed_meta.epoch`, or points past the newest `seq`
-- **THEN** `changes_since` raises `InvalidCursorError` with `code = "invalid_cursor"` and `details.user_action` telling the consumer to restart with no cursor, and returns no events
+- **WHEN** a cursor fails its HMAC check under `feed_meta.cursor_key`, has an unknown version, carries another epoch, was minted for another `kinds` filter, or points past the newest `seq`
+- **THEN** `changes_since` raises `InvalidCursorError` with `code = "invalid_cursor"` and a `user_action` telling the consumer to take a new baseline, and returns no events
 
-#### Scenario: Events carry no personal data
-- **WHEN** any event is returned
-- **THEN** it contains only `person_id`s, event IDs, field names, a `cause` from a closed set (`ingest`, `owner`, `review`, `undo`, `split`, `rebuild`, `forget`, `backfill`) and timestamps; no name, identifier value, note or reason text
+#### Scenario: Event kinds and contents
+- **WHEN** events are returned
+- **THEN** `kind` is one of `person_created`, `merged`, `unmerged`, `split`, `forgotten`, `claim_changed`, `dormant`, `reactivated`; `claim_changed` carries the person's new `contact_revision` and the changed field names; `cause` is one of `ingest`, `owner`, `review`, `agent_delegated`, `undo`, `split`, `forget`, `source_deleted`; no event carries a name, identifier value, note or reason text
 
-#### Scenario: Rebuild is not an event
-- **WHEN** a rebuild completes
-- **THEN** no `rebuild` event is appended; only differences in person identity are reported, as `person_created`, `merged` or `split` events with `cause = "rebuild"`
+#### Scenario: No rebuild event
+- **WHEN** a rebuild publishes
+- **THEN** no `rebuild` event exists; only `person_created` events for people created from never-projected records are appended
+
+#### Scenario: Restore and migration
+- **WHEN** the store is restored from a backup whose newest `seq` is below a consumer's cursor, or a migration resets the feed epoch
+- **THEN** that consumer's next call returns `invalid_cursor`, and a consumer that takes a new baseline converges on the restored state
+
+#### Scenario: Fresh and incremental consumers converge
+- **WHEN** one consumer applies every page as mutations happen and another takes a baseline afterwards and walks from its watermark
+- **THEN** both end with the same `person_id` → status, redirect and `contact_revision` mapping
 
 #### Scenario: CLI access
-- **WHEN** the owner runs `universal-contacts changes --since <cursor> --limit N --json`
-- **THEN** the CLI prints the same object `changes_since` returns
+- **WHEN** the owner runs `ucontacts changes --cursor C --limit N --json`
+- **THEN** the CLI prints the object `changes_since` returns, with the same cursor strings
 
 ### Requirement: Person ID is the exported uid
-Every export SHALL carry the `person_id` as the record's stable identifier so consumers key on it.
+Every file export SHALL carry `uid = urn:uuid:<person_id>`, and every other surface SHALL carry the bare `person_id`.
 
-#### Scenario: vCard, JSContact, CSV and JSON exports
+#### Scenario: Exports
 - **WHEN** a person is exported
-- **THEN** vCard output carries `UID:urn:uuid:<person_id>`, JSContact output carries `"uid": "urn:uuid:<person_id>"`, and CSV and JSON output carry a `person_id` column or key
-- **AND** a merged-away or forgotten `person_id` is never written as the uid of an exported record
+- **THEN** vCard output has `UID:urn:uuid:<person_id>`, JSContact output has `"uid": "urn:uuid:<person_id>"`, CSV and JSON output have a `person_id` column or key with the bare string, and no merged-away, dormant or forgotten `person_id` is written as an exported record's uid
 
 ## MODIFIED Requirements
 
 ### Requirement: Downstream merge-event stream
-The engine SHALL keep `merges_since(min_seq)` as a deprecated view over `merge_log` until it is removed in release 1.0.0, SHALL emit a `DeprecationWarning` on each call, and SHALL provide `change_cursor_for_merge_seq(seq)` so a consumer can move its watermark to `changes_since`.
+The engine SHALL keep `merges_since(min_seq)` as a deprecated view over `merge_log` until it is removed in release 1.0.0, SHALL emit a `DeprecationWarning` naming `baseline_snapshot` and `changes_since` on every call, and SHALL keep its existing output for events recorded before this change.
 
 #### Scenario: Incremental merge-event consumption
 - **WHEN** a downstream consumer calls `merges_since(min_seq)` with its last processed `merge_log.seq`
-- **THEN** the engine returns all standing `merge_log` entries with `seq > min_seq` ordered by `seq ASC`, each containing `seq`, `merged_from`, and `merged_into`, with `undo` entries as defined by `storage.merge_feed_since`
-- **AND** a `DeprecationWarning` naming `changes_since` is emitted
+- **THEN** the engine returns events with `seq > min_seq` ordered by `seq ASC`, each carrying `seq` and `event`, where a merge that still stands is `{seq, event: "merge", merged_from, merged_into}`
+- **AND** a `DeprecationWarning` naming `baseline_snapshot` and `changes_since` is emitted
 
-#### Scenario: Rebuilds after migration are not reported as resets
-- **WHEN** a rebuild runs after this change is migrated and a consumer calls `merges_since(min_seq)` with `min_seq` below its marker
-- **THEN** no `rebuild` entry is returned for that marker, events before it are still returned, and merges recorded by re-anchoring with `cause = "rebuild"` appear as ordinary `merge` entries
+#### Scenario: An undone merge reaches a consumer that already applied it
+- **WHEN** a merge the consumer already read (`seq <= min_seq`) is undone afterwards
+- **THEN** the next call returns `{seq, event: "undo", undoes_seq, restored, survivor}`
+- **AND** a consumer whose watermark is below that merge is shown neither the undone merge nor its undo
 
-#### Scenario: Moving a watermark to the change feed
-- **WHEN** a consumer calls `change_cursor_for_merge_seq(seq)` with its `merges_since` watermark
-- **THEN** it receives a cursor such that `changes_since(cursor)` returns exactly the feed events derived from `merge_log` rows with `seq` above the watermark, plus every non-merge event recorded after the newest of those rows
+#### Scenario: A rebuild tells consumers to start over
+- **WHEN** the newest rebuild marker after the consumer's watermark was recorded before this change was migrated
+- **THEN** the call returns `{seq, event: "rebuild"}` first, then the merges recorded after it
+- **AND** a rebuild recorded after migration produces no `rebuild` entry and hides no earlier event, because it changed no `person_id`
