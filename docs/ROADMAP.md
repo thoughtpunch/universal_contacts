@@ -21,6 +21,29 @@ scores. Those belong in a consumer (Hermes memory, a CRM, OpenClaw Knowledge) th
 rows on our stable person ID. We can power CRM-like uses and identity mapping. We are not
 one.
 
+
+## Now: clean contacts (no new changes needed)
+
+The owner's goal today is a clean address book on every device. Codex and agy, asked independently
+on 2026-12-07, agreed that **none of the changes below are needed for that**; the existing tool
+plus Contacts.app and Google Contacts get there in an afternoon:
+
+1. **Back up**: a Contacts.app archive and a Google Contacts export.
+2. **Remove the reviewed dead cards**: the tool's removal list is turned into a Contacts.app group
+   ("To Delete") by a script the owner runs in Script Editor; the owner spot-checks the group and
+   deletes it. Contacts.app syncs the deletes to iCloud and Google; the archive is the undo.
+3. **Apply the merges and name fixes in Contacts.app** (Merge Selected Cards, Card ▸ Look for
+   Duplicates) and Google Contacts (Merge & fix), using `ucontacts merges --json` and
+   `ucontacts dupes --json` as the worklist. Do not round-trip through the tool's vCard export:
+   it carries only names, emails and phones and would drop photos, notes, birthdays and titles.
+4. **Check** both web accounts and the phone.
+
+Everything below is the **long-term roadmap** for the agent-facing identity tool. It has no date.
+Pick a change up only when a real consumer needs it; the first candidates are `owner-name-fixes`
+(if merging keeps happening in the tool) and a read-only pilot of the existing MCP server in
+Hermes. Both reviewers called the full plan over-engineered for a single user; treat its scope
+as a ceiling, not a commitment.
+
 ## Roles
 
 | Role | What it means here | 1.0 change |
@@ -177,7 +200,7 @@ enabled.
 ### Untrusted content
 Tool output marks contact-supplied text with one wire field, `content_warning`.
 
-## Changes and order
+## Long-term changes and order
 
 Order rule: **owner value first, on a safe foundation, with no change depending on a later one.**
 Each row is one OpenSpec change (one landing unit). Rows marked ∥ can run in parallel with the
