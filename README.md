@@ -295,10 +295,21 @@ Real contact data never goes in this repository. The default store is
 
 ## Roadmap
 
-Additional source adapters and CardDAV write-back. Locale-aware name matching.
-Configurable source priorities and more owner-fact integration for downstream
-applications. The current public API is `PeopleEngine`, with `IdentitySink`,
-`PersonResolver`, and other boundary protocols in `schemas/protocols.py`.
+See [docs/ROADMAP.md](docs/ROADMAP.md). It has two parts:
+
+- **Now: clean contacts.** Use the existing CLI to review duplicates and build a removal
+  list, then apply removals, merges and name fixes in Contacts.app and Google Contacts,
+  which sync them to every device. No new features are needed for this.
+- **Long-term.** A plan, as 26 OpenSpec changes in `openspec/changes/`, for an
+  agent-facing identity tool: durable person IDs, permissions where agents propose and
+  the owner commits, a facts ledger with provenance, location, safe push-back to
+  Contacts, a calibrated identity API, and MCP packaging for Hermes, OpenClaw, Claude
+  Code and Codex. It has no dates; a change is picked up when a real consumer needs it.
+
+The current public API is `PeopleEngine`, with `IdentitySink`, `PersonResolver`, and
+other boundary protocols in `schemas/protocols.py`.
+
+See [CHANGELOG.md](CHANGELOG.md) for released versions.
 
 `PersonResolver.resolve()` and `resolve_batch()` answer a forgotten person's
 identifier exactly like an unknown one (`None`, or no key), so a forgotten ID is
