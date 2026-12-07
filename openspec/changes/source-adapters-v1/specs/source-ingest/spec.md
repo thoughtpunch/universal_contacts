@@ -37,6 +37,14 @@ Apple Contacts and file imports SHALL populate `ContactFields` for every Claim f
 - **WHEN** an Apple card has a birthday without a year and a postal address
 - **THEN** its fields carry `birthday = --04-02` and a structured `address`
 
+#### Scenario: One Apple mapping for read and write
+- **WHEN** every modelled field is written to a mocked `CNMutableContact` through `apple_mapping.from_fields` and read back through `to_fields`
+- **THEN** the fields are identical, and `contacts-writeback` imports the same module rather than defining its own mapping
+
+#### Scenario: vCard 4.0 input uses the provenance-preserving reader
+- **WHEN** a `VERSION:4.0` file with `PID` and `CLIENTPIDMAP` is imported
+- **THEN** it is parsed by the ledger's `vcard4.parse`, not vobject, its provenance is kept in `params`, and its Claims carry the file import's tier
+
 #### Scenario: Apple label group
 - **WHEN** a vCard 3.0 file has `item1.EMAIL` with `item1.X-ABLabel:Work`
 - **THEN** the email Claim has `params.label = Work`

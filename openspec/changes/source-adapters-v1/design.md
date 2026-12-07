@@ -73,25 +73,39 @@ A retired card's Claims are retired at the read time. They are not retracted (le
 
 ### 3. Apple Contacts and files
 
-Apple Contacts adds these fields to `ContactFields`:
+**The Apple field mapping is owned here.** `apple_mapping.py` is one bidirectional table, and
+`contacts-writeback` imports it for writes rather than restating it:
+- `CNContact` key ↔ `ContactFields` field, plus the keys-to-fetch list both directions use;
+- `CNLabel*` constants and custom labels ↔ `params.label` (unknown labels round-trip as text);
+- `CNSocialProfile` / `CNInstantMessageAddress` service strings ↔ the ledger's
+  `HANDLE_SERVICE_MAP`;
+- for each field, whether it is `modelled` or `unmodelled`; writeback's loss accounting reads
+  this flag.
+
+The fields mapped in 1.0:
 - `nickname`;
 - `postalAddresses` → `address`;
 - `birthday`, with year-less dates as `--MM-DD`;
 - anniversary `dates` → `anniversary`;
-- `urlAddresses`, `socialProfiles` and `instantMessageAddresses` → `url` or `handle`, through
-  the ledger's `HANDLE_SERVICE_MAP`;
+- `urlAddresses`, `socialProfiles` and `instantMessageAddresses` → `url` or `handle`;
 - organisation, title and department;
 - `contactRelations` → `relationship`.
 
+A fixture test runs `to_fields(from_fields(f)) == f` for every modelled field over mocked
+`CNMutableContact` objects, so the read and write directions cannot drift.
+
 The file importer:
-- parses vCard 3.0 with vobject and 4.0 with the same reader;
+- parses vCard 3.0 with vobject and every `VERSION:4.0` card with the ledger's in-house
+  `vcard4.parse`, whose provenance round-trip proof the ledger owns (ledger §10);
+- keeps `PID`/`CLIENTPIDMAP` in `params` as provenance only; the import's own tier applies;
 - maps `itemN.X-ABLabel` to `params.label`;
 - maps `X-ABRELATEDNAMES` to `relationship`;
 - drops vCard 2.1 from 1.0, with a typed error naming the version;
 - accepts optional CSV and JSON columns: `nicknames`, `organization`, `title`, `birthday`,
   `urls`, `addresses`.
 
-Every hard value passes `is_linkable_key` before it can link (ledger §2).
+Every hard value passes the ledger's `link_key` before it can link (ledger §2, §4). A
+tenant-scoped handle carries its workspace or tenant as `params.issuer`, or it is evidence only.
 
 ### 4. msgvault (agent authority)
 
@@ -145,7 +159,8 @@ exported.
 | Codex 1 — agent evidence gains authority through JSONL and msgvault | Fixed: §1 `authority = agent`; §4 and §5 route through `observe`. |
 | Codex 2 — a single record fuses two people | §4 and §5 hold bridges through `observe`; trusted imports use the ingest bridge hold from `agent-identity-api`. |
 | Codex 20, agy 22 — unsafe write-back; Google OAuth | Cut: no CardDAV client, write-back, OAuth or receipts. vdir snapshot import with complete-snapshot evidence (§2). |
-| agy 17 — vobject and 4.0, 2.1 | 4.0 emission is the ledger's serializer; vCard 2.1 is dropped from 1.0 (§3). |
+| agy 17 — vobject and 4.0, 2.1 | Fixed: every 4.0 input goes through the ledger's `vcard4.parse`, whose property-level provenance round-trip proof the ledger owns; vobject reads 3.0 only; vCard 2.1 is dropped from 1.0 (§3). |
+| Codex verify 13 — writeback assumes the adapter mapping | Fixed: §3 `apple_mapping.py` is the one bidirectional Apple mapping, owned here and imported by `contacts-writeback`, with a read/write round-trip test. |
 | agy 28 — `--apply` vs `--yes` | Fixed: `--yes`, under the `ucontacts` CLI name. |
 | agy 29e — vdirsyncer licence, defusedxml | Licence corrected to BSD-3-Clause. defusedxml is moot because no XML is parsed. |
 
