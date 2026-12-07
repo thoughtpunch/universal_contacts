@@ -4,7 +4,8 @@
 
 `agent-mcp-surface-v1` fixes the fourteen `contacts_*` tools, the owner-commit handoff
 (`ucontacts decide <token>`) and `ucontacts schema --json`. `vault-security` owns key custody
-(`UNIVERSAL_CONTACTS_DB_KEY` or the OS keychain) and the authorization matrix. This change makes
+(`UNIVERSAL_CONTACTS_DB_KEY_FILE` or the OS keychain; the key itself is never an argument or
+environment value), agent token files and the authorization matrix. This change makes
 the surface installable and teachable in Hermes, OpenClaw, Claude Code and Codex. Client facts
 come from the research note *msgvault, Hermes, OpenClaw*; items it marks UNVERIFIED get a
 verification task.
@@ -14,7 +15,8 @@ verification task.
 ### D1. Release candidate, then promotion
 
 1. Tag `vX.Y.Z-rcN` → `uv build` → wheel + sdist, SHA-256 recorded in `release/X.Y.Z.json`.
-2. Stage on the channel the owner chose: private index, TestPyPI, or the tag's git URL.
+2. Stage on the channel the owner chose: private index, TestPyPI, or a release asset attached
+   to the git tag (the wheel itself, not the source tree).
 3. Automated acceptance (D8) installs that exact wheel by hash in a clean environment.
 4. Manual clean-profile acceptance in Hermes, OpenClaw, Claude Code and Codex, recorded in
    `docs/acceptance/X.Y.Z.md` with client versions, prerequisites and the key-provisioning
@@ -26,14 +28,24 @@ Public PyPI and ClawHub are possible channels, not requirements, until the licen
 A licence audit (`pip-licenses`-style report from the lockfile) runs at step 1; a copyleft
 runtime dependency fails it unless the owner records an exception.
 
-### D2. Install spec in generated configs
+### D2. Install spec, key file and token file in generated configs
 
-`ucontacts agent setup --source pypi|index:<URL>|git:<URL>` (default: the channel recorded in
-`release/X.Y.Z.json`) produces `uvx` args such as `["--from", "universal-contacts==X.Y.Z",
-"ucontacts", "mcp"]`, adding `--index <URL>` or using `git+<URL>@vX.Y.Z`. `uvx` keeps its
-interpreter under the uv cache; on macOS the keychain may prompt once per interpreter path, so
-the docs recommend `uv tool install` (stable path, `command: ucontacts`) for keychain users and
-`UNIVERSAL_CONTACTS_DB_KEY` provisioning for headless ones (`vault-security` D2).
+Every generated config and both bundled MCP manifests install the exact tested wheel:
+`uvx --from "universal-contacts @ <wheel URL>#sha256=<hash>" ucontacts mcp`, where the URL is
+the staged wheel on the chosen channel (index file URL, TestPyPI file URL or the tag's release
+asset) and the hash comes from `release/X.Y.Z.json`. No path uses `git+` or a version range, so
+no client builds from source or picks a different artifact. A verification task confirms uv
+rejects a hash mismatch; if it does not, setup switches every path to `uv tool install
+--require-hashes` from a generated requirements file and `command: ucontacts`.
+
+Key: generated configs set `UNIVERSAL_CONTACTS_DB_KEY_FILE=<path>` (a path, not a secret) when
+the owner chose a key file, or nothing when the keychain is used (`vault-security` D3); they
+never emit `UNIVERSAL_CONTACTS_DB_KEY` or any key value. Headless clients use the key file,
+which also avoids keychain prompts for `uvx`'s changing interpreter path.
+
+Token: any `--allow-*` or `--delegate-*` flag is emitted together with `--token-file <path>`
+(the matrix refuses to start otherwise); setup prints `ucontacts vault token create` for the
+families chosen and never handles the secret itself.
 
 ### D3. Bundle tree
 
@@ -43,7 +55,7 @@ plugin/
   mcp.json             {"$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
                         "mcpServers": {"contacts": {"type": "stdio", "command": "uvx", "args": [...]}}}
   .claude-plugin/plugin.json
-  .mcp.json            {"mcpServers": {"contacts": {"command": "uvx", "args": [...]}}}
+  .mcp.json            {"mcpServers": {"contacts": {"command": "uvx", "args": [...]}}}   (args = D2 hash-pinned spec)
   skills/universal-contacts/SKILL.md
   skills/universal-contacts/references/errors.md
   skills/universal-contacts/references/downstream-ids.md
@@ -120,7 +132,7 @@ One command per client (release gate):
 | Hermes | `hermes plugins install <repo>/plugin` (enable flag to verify) |
 | OpenClaw | `openclaw plugins install <repo>/plugin` |
 | Claude Code | `claude plugin install universal-contacts@<marketplace>` (marketplace added once) |
-| Codex | `codex mcp add contacts -- uvx --from <pinned spec> ucontacts mcp` (skill: `ucontacts skills install --agent codex`) |
+| Codex | `codex mcp add contacts -- uvx --from "universal-contacts @ <wheel URL>#sha256=<hash>" ucontacts mcp` (skill: `ucontacts skills install --agent codex`) |
 
 ### D7. Drift test
 
@@ -143,7 +155,7 @@ Script `tests/acceptance/three_questions.yaml` on the synthetic vault: Q1 by pho
 
 | Layer | How |
 |---|---|
-| Automated, every RC | install the staged wheel by hash into a clean venv with `UNIVERSAL_CONTACTS_DB_KEY` set to a test key and an empty home; replay the script over stdio; check `--print` golden files and `--check` against fixture configs |
+| Automated, every RC | run the generated `uvx` command against the staged wheel URL and hash in a clean environment with `UNIVERSAL_CONTACTS_DB_KEY_FILE` pointing at a 0600 test key file and an empty home, and once more with a test token file and `--allow-review`; replay the script over stdio; check `--print` golden files and `--check` against fixture configs |
 | Opt-in `--real-agents` | drive installed clients headless where they offer it; asserts tool calls; costs money |
 | Manual, every RC | clean profile per client, its one command, key provisioned explicitly (env or keychain, recorded), the three prompts; record client version, pass/fail and tool calls (aggregates, synthetic vault) |
 
@@ -164,6 +176,12 @@ four clients.
   `key_reachable` check; key custody stays in `vault-security`.
 - **agy 19**: `$schema` added to `mcp.json`; `skills-ref` scoped to the shared variant.
 - **agy 28**: `ucontacts` is the primary CLI name throughout; `ucontacts decide` takes `--yes`.
+
+### Round 2 (verification review)
+
+- **Codex 15, PARTIAL 22, agy 16**: D2. Configs reference the key file and token file, never a
+  raw key; every client path, the plugin manifests included, installs the hash-pinned staged
+  wheel; the git path is the tag's release asset, not `git+`.
 
 ## Risks / Trade-offs
 

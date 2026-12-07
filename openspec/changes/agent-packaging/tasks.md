@@ -1,6 +1,6 @@
 ## 0. Preconditions and verification
 
-- [ ] 0.1 Record the owner's licence and channel decision (ROADMAP owner decision 2); until then the channel is a private index, TestPyPI or the git URL and ClawHub publishing is blocked
+- [ ] 0.1 Record the owner's licence and channel decision (ROADMAP owner decision 2); until then the channel is a private index, TestPyPI or a tag release asset and ClawHub publishing is blocked
 - [ ] 0.2 `agent-mcp-surface-v1` and `vault-security` on `main` (tool names, `ucontacts decide`, `schema --json`, `contacts_guide`, key custody)
 - [ ] 0.3 Verify and record in `design.md`: Hermes skills dir and plugin enable flag; OpenClaw `plugins install` from a repo subdir; Claude Code marketplace install; Codex skills dir and `codex mcp add` syntax; what each client forwards to the model (feeds the surface budget harness)
 
@@ -9,7 +9,7 @@
 - [ ] 1.1 `pyproject.toml`: classifiers, URLs, package data for `agent/templates/**`, optional `[agent]` extra (PyYAML); test the wheel contains templates and both scripts
 - [ ] 1.2 Licence audit step from the lockfile; test it fails on a GPL runtime dependency without a recorded exception
 - [ ] 1.3 `release.yml`: RC tag → build → hashes in `release/X.Y.Z.json` → stage on the recorded channel; promotion job copies the same bytes after hash check and four acceptance records; test the promotion guard with fixture records
-- [ ] 1.4 Test: install the built wheel by hash into a clean venv with a test `UNIVERSAL_CONTACTS_DB_KEY` and empty home; `contacts_status` over stdio
+- [ ] 1.4 Test: run the generated `uvx --from "universal-contacts @ <url>#sha256=<hash>"` command in a clean environment with a 0600 test key file and empty home; `contacts_status` over stdio; a hash mismatch refuses to install (verify uv enforces it, else switch to `uv tool install --require-hashes`)
 
 ## 2. Templates and bundle
 
@@ -32,8 +32,9 @@
 ## 5. Agent setup
 
 - [ ] 5.1 `--print` for the four clients with `--source`, `--allow-*`, `--delegate-*`, `--read-only` and key-provisioning text; golden files for every combination
+- [ ] 5.1a Tests: every rendered config installs the hash-pinned wheel (no `git+`, no range); `--token-file` present whenever `--allow-*`/`--delegate-*` is; no `UNIVERSAL_CONTACTS_DB_KEY=` or key value in any output
 - [ ] 5.2 `--check` over fixture configs: configured/not, pinned and stale versions, families, old tool names, skill missing/stale/hand-edited, `key_reachable` true/false, Hermes `unchecked` without PyYAML; exit codes; no file modified
-- [ ] 5.3 README "Use with your agent": one command per client, setup, key provisioning (`uv tool install` for keychain users, env key for headless), `single_instance`, `ucontacts decide`
+- [ ] 5.3 README "Use with your agent": one command per client, setup, key provisioning (keychain, or `UNIVERSAL_CONTACTS_DB_KEY_FILE` for headless), token files for elevated families, `single_instance`, `ucontacts decide`
 
 ## 6. Drift test, listing and acceptance
 
