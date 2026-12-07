@@ -2149,6 +2149,16 @@ class PeopleEngine(BaseEngine):
                 },
             )
         holder = storage.open_identifier_holder(conn, identifier_type, norm_val)
+        if holder is not None and storage.is_person_forgotten(conn, holder):
+            # The value stays bound to the tombstone; the forgotten person is never named.
+            raise IdentifierConflictError(
+                "This identifier belongs to someone you asked to forget. Nothing was changed.",
+                details={
+                    "step": "add_identifier",
+                    "user_action": "To use it again, unforget that person first (list the "
+                    "forgotten people, then unforget); otherwise leave it off this person.",
+                },
+            )
         if holder is not None and holder != person_id:
             raise IdentifierConflictError(
                 "Another person already has this identifier. Nothing was changed.",

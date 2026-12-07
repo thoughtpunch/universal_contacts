@@ -130,5 +130,6 @@ The engine SHALL enforce that owner-asserted facts outrank inferred data and sur
 
 #### Scenario: Forget and unforget semantics
 - **WHEN** `forget_person()` is called on a non-owner canonical ID
-- **THEN** it stamps `forgotten_at`/`forgotten_reason`/`forgotten_scope` and writes a `'forget'` correction, causing `search()`, `is_forgotten()`, `forgotten_ids()`, and `is_forgotten_identifier()` to suppress the person while keeping `resolve()` pure for provenance joins
+- **THEN** it stamps `forgotten_at`/`forgotten_reason`/`forgotten_scope` and writes a `'forget'` correction, causing `search()`, `is_forgotten()`, `forgotten_ids()`, and `is_forgotten_identifier()` to suppress the person; `resolve()`, `resolve_batch()`, `get_active_person()`, and `find_or_activate_person()` return no match for the forgotten holder, so `is_forgotten_identifier()` is the only way to tell a forgotten identifier from an unknown one
+- **AND** re-observing a forgotten person's identifier (ingest, file import, a single add) creates no person, re-activates nobody, authorizes no merge, and leaves the identifier bound to the tombstone; attaching it to another person fails closed without naming the forgotten person
 - **AND** calling `forget_person()` or `demote_person()` on the owner fails closed with `OwnerCannotBeForgottenError` or `PersonNotFoundError`, and `unforget_person()` clears the tombstone and advances `forget_epoch()`

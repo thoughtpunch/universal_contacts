@@ -114,13 +114,19 @@ def preview_import(
     """Validate a file exactly as an import would and report what it would do. Writes nothing.
 
     A record counts as matching when one of its emails or phones already belongs to someone.
+    That includes a forgotten person: ``resolve()`` answers None for them, but their record
+    stays on the tombstone on import, so it is never counted as a contact to create.
     """
     signals = _signals(
         _parse(content, format), source="dry_run", now=now,
         default_phone_region=default_phone_region,
     )
     matching = sum(
-        any(resolver.resolve(identifier) is not None for identifier in signal.identifiers)
+        any(
+            resolver.resolve(identifier) is not None
+            or resolver.is_forgotten_identifier(identifier)
+            for identifier in signal.identifiers
+        )
         for signal in signals
     )
     return {
