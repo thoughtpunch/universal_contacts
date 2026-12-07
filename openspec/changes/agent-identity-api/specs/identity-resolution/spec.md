@@ -31,7 +31,11 @@ The engine SHALL describe every identity judgment of `identity_api` and the revi
 - **THEN** `match_key` is `+NAME+DOMAIN-PHONE`: positive families in the fixed order `NAME`, `EMAIL`, `DOMAIN`, `EMPLOYER`, `PHONE`, `ACCOUNT`, `CITY`, `TITLE`, then negative families in the same order; an identifier basis gives the key's token and an owner basis gives `+OWNER`
 
 ### Requirement: Retrieval for partial descriptions
-The engine SHALL retrieve candidates for `resolve` and `compare` separately from judging them, from linkable keys, a name index (native-script, written-order, folded, mononym and alias keys), an attribute index pairing name tokens with organisation, mail domain and city, FTS over `persons_fts` and name variants as a recall path, and the review queue's blocking keys, and SHALL record each candidate's `matched_fields`.
+The engine SHALL retrieve candidates for `resolve` and `compare` separately from judging them, from linkable keys, the derived name and attribute indexes, FTS over `persons_fts` and name variants, and the review queue's blocking keys, and SHALL record each candidate's `matched_fields`.
+
+#### Scenario: Index contents
+- **WHEN** the indexes are built
+- **THEN** the name index holds native-script, written-order, reversed two-token, folded, mononym and alias keys made by the key functions of `name-folding-and-scorer-v3`, and the attribute index pairs name tokens with organisation, mail domain and the locality of the stated `location`
 
 #### Scenario: Bob from Acme
 - **WHEN** the query is `"Bob from Acme"` or `{names: ["Bob"], org: "Acme"}` and two people named Bob hold Acme as organisation or mail domain
@@ -45,35 +49,43 @@ The engine SHALL retrieve candidates for `resolve` and `compare` separately from
 - **WHEN** the query is a single name token held exactly as a person's whole name
 - **THEN** that person is returned as a candidate with `matched_fields` `mononym` and the status is `insufficient_evidence`
 
-#### Scenario: Bounded cross-script aliasing
-- **WHEN** a name is written in a non-Latin script
-- **THEN** at most three folded keys from the one chosen transform are indexed, and a folded-only match never raises the name evidence above the scorer's spelling-variant level
+#### Scenario: Reversed and folded keys retrieve only
+- **WHEN** a candidate is found only by the reversed two-token key or only by a folded key
+- **THEN** its `matched_fields` contains `name_order_swapped` or `name_folded`, and the judgment is the scorer's, which never treats either match alone as an exact full name
 
 #### Scenario: Forgotten people are never retrieved
 - **WHEN** any retrieval path reaches a forgotten person
 - **THEN** that person is dropped before scoring, and the response equals the response for a store without them
 
-### Requirement: Multilingual and compound name handling
-The engine SHALL fold text with `anyascii` instead of `unidecode`, keep native-script and written-order tokens, keep every surname token of a compound surname, and keep short non-Latin names.
+### Requirement: City retrieval reads stated locations
+The attribute index SHALL build city keys only from the localities of surviving `location` claims (the stated location of `location-enrichment`). A `phone_location` locality SHALL join retrieval only when the caller passes `include_phone_location: true`, and then as the separate matched field `phone_location`, never as an indexed city key and never as a `CITY` token in `match_key`.
 
-#### Scenario: Licence-compatible folding
-- **WHEN** the package folds a name for comparison or retrieval
-- **THEN** it uses `anyascii`, and no module imports `unidecode`
+#### Scenario: Stated city finds Bob
+- **WHEN** the query is `{names: ["Bob"], city: "Denver"}` and one Bob has a surviving `location` claim whose locality is Denver
+- **THEN** that Bob is a candidate with `matched_fields` containing `given_name` and `city`
 
-#### Scenario: Compound surname
-- **WHEN** one record says `María García López` and another `María García`
-- **THEN** the first keeps `García López` as its surname, both are retrieved by the `garcía` surname key, and the pair scores the `compound_surname_partial` level, weighted as `typo_one_component`
+#### Scenario: Area code alone does not find Bob
+- **WHEN** the query is `{names: ["Bob"], city: "Denver"}` and the only Bob linked to Denver has it only as a `phone_location`
+- **THEN** that Bob does not match the city: he is not among the people matching every supplied field, and his `matched_fields` never contain `city`
+- **AND** with `include_phone_location: true` he matches every supplied field through matched field `phone_location`, and his `match_key` carries no `CITY` token
 
-#### Scenario: Reversed two-token order
-- **WHEN** one record writes a name family-first and another given-first
-- **THEN** the reversed `ordered` key retrieves it with `matched_fields` `name_order_swapped`, and that match alone does not score as `exact_full_name`
+#### Scenario: No city claims exist
+- **WHEN** the index is built
+- **THEN** it reads no field named `city`; its only city inputs are `location` claims and, at query time and on opt-in, `phone_location` values
 
-#### Scenario: Short non-Latin names
-- **WHEN** a display name is one or two characters long and contains a CJK, Hangul or Kana letter
-- **THEN** `clean_display_name` keeps it, while a one- or two-letter Latin name is still rejected
+### Requirement: Derived retrieval index is rebuildable and forgettable
+The name and attribute index tables (`identity_name_keys`, `identity_attribute_keys`) SHALL be derived state: rebuilt with the projection, updated in the same transaction as every claim, merge, undo, split and forget that changes their inputs, holding no value absent from a claim or name variant, and purged by a purger registered in the purger registry of `vault-forget-erasure`.
+
+#### Scenario: Rebuild equals incremental
+- **WHEN** the projection is rebuilt from source records after a sequence of claims, merges, an undo and a split
+- **THEN** both index tables are row-for-row equal to their incrementally maintained state
+
+#### Scenario: Forget purges the index
+- **WHEN** a person is forgotten
+- **THEN** the registered purger deletes every index row of the lineage in the forget transaction, and no retrieval path returns them
 
 ### Requirement: Resolve a reference or an attribute set
-The engine SHALL provide `identity_api.resolve(engine, query, *, limit=5)` returning `resolved`, `ambiguous`, `not_found` or `insufficient_evidence`, decided over all scored candidates before `limit`, with ranked candidates on every status.
+The engine SHALL provide `identity_api.resolve(engine, query, *, limit=5, include_phone_location=False)` returning `resolved`, `ambiguous`, `not_found` or `insufficient_evidence`, decided over all scored candidates before `limit`, with ranked candidates on every status.
 
 #### Scenario: When resolved is claimed
 - **WHEN** exactly one candidate is `same` and no candidate is `different` by a contested key, or the top candidate is `likely_same` with `calibrated: true` and no other candidate is `review_eligible` or has a band value of `0.20` or above
@@ -101,7 +113,7 @@ The engine SHALL provide `identity_api.resolve(engine, query, *, limit=5)` retur
 - **THEN** `InvalidQueryError` is raised with a `user_action`
 
 ### Requirement: Compare two references or virtual records
-The engine SHALL provide `identity_api.compare(engine, a, b)` where each side is a reference or an attribute set scored as a virtual record that is never stored, returning the judgment, Explanation, `matched_fields` and a `next_action` from `already_same`, `vetoed`, `held`, `propose_merge`, `observe`, `none`.
+The engine SHALL provide `identity_api.compare(engine, a, b, *, include_phone_location=False)` where each side is a reference or an attribute set scored as a virtual record that is never stored, returning the judgment, Explanation, `matched_fields` and a `next_action` from `already_same`, `vetoed`, `held`, `propose_merge`, `observe`, `none`.
 
 #### Scenario: Next action follows the judgment
 - **WHEN** both sides are stored persons
@@ -125,11 +137,11 @@ The engine SHALL provide `identity_api.observe(engine, source, identifiers, name
 
 #### Scenario: Agent values never gain authority by themselves
 - **WHEN** a value first stored by `observe` is later seen in another observation or replayed after a rebuild or migration
-- **THEN** it still has no linking authority until the owner runs `promote_claim`
+- **THEN** it still has no linking authority until the owner promotes it through the CLI promotion of `contact-facts-core`
 
 #### Scenario: Bridges are held
 - **WHEN** an observation's linkable keys reach two or more distinct live people
-- **THEN** the status is `held`, nothing is written to either person, and each pair not vetoed is queued for review with producer `observe_bridge`
+- **THEN** the status is `held`, nothing is written to either person, and one review item is queued with producer `observe_bridge`
 
 #### Scenario: Unmatched evidence is not minted by default
 - **WHEN** no linkable key locates a person and `if_unmatched` is `"return"`
@@ -142,7 +154,7 @@ The engine SHALL provide `identity_api.observe(engine, source, identifiers, name
 
 #### Scenario: Retry-safe receipts
 - **WHEN** an `idempotency_key` is replayed
-- **THEN** the committed receipt for the same vault, principal, operation and key is returned when the request digest matches, `idempotency_key_reused` is raised when it does not, and forgetting the person erases the receipt
+- **THEN** the committed receipt in the `operation_receipts` of `vault-authorization-and-receipts` for the same vault, principal, operation and key is returned when the request digest matches, `idempotency_key_reused` is raised when it does not, and forgetting the person erases the receipt
 
 ### Requirement: How a person was assembled and why two are or are not one
 The engine SHALL provide `identity_api.how(engine, person)` and `identity_api.why(engine, a, b)` that explain identity from stored provenance without writing.
@@ -160,20 +172,20 @@ The engine SHALL provide `identity_api.how(engine, person)` and `identity_api.wh
 - **WHEN** `how` or `why` names a forgotten person
 - **THEN** `PersonNotFoundError` is raised exactly as for an unknown reference
 
-### Requirement: Judgments consume the ledger's holder rule
-The engine SHALL read contest, linkability and issuer scope from `contact-facts-ledger`'s tenure and holder rule and SHALL define only how judgments, blocking and scoring react to it.
+### Requirement: Judgments consume the holder rule
+The engine SHALL read contest, linkability and issuer scope from the holder rule of `linkable-keys-and-holder-rule` (`is_linkable_key`, `link_key`, `key_status`) and SHALL define only how judgments and location react to it; scoring reads it through `name-folding-and-scorer-v3`.
 
 #### Scenario: Contested pair
-- **WHEN** the ledger marks a hard value contested between two live people
+- **WHEN** `key_status` marks a hard value `contested` between two live people
 - **THEN** their pair reads `different` with basis `conflict` and `next_action` `held`, and no quarantine stub person is created
 
-#### Scenario: Value with no holder
-- **WHEN** a value is not linkable under `is_linkable_key` or the ledger gives it no holder at the instant
-- **THEN** it is not a blocking key and the scorer's line for it is `shared_identifier` with weight `0`
+#### Scenario: Only held keys locate
+- **WHEN** `resolve`, `compare` or `observe` looks up a key whose `key_status` at the instant is `shared`, `contested` or `unheld`, or a value that is not linkable
+- **THEN** the key locates no person, and the candidate, if retrieved another way, is judged without it
 
 #### Scenario: Issuer scope
-- **WHEN** two handles have the same type and value but the ledger's rule does not make them comparable (different or missing issuer for a tenant-scoped key)
-- **THEN** they neither link nor agree in the scorer
+- **WHEN** two handles have the same type and value but their issuer-scoped link keys are not comparable
+- **THEN** they neither locate nor link each other
 
 ### Requirement: Review listing includes held cases
 The engine SHALL provide `review.list_review_items(engine, *, min_level=None, cursor=None, limit=20)` whose default result contains every open review item whatever its level.
@@ -184,15 +196,19 @@ The engine SHALL provide `review.list_review_items(engine, *, min_level=None, cu
 - **AND** `min_level` filters only when the caller passes it
 
 ### Requirement: Review tokens are previews bound to evidence
-The engine SHALL bind every identity review token, whose format, TTL, check order, error mapping and receipts belong to `vault-security`, to the action, the candidate or canonical pair, both lineage revisions, the recomputed scorer evidence and model version, the ledger holder status of both people's keys, the merge state and the forget epoch.
+The engine SHALL bind every identity decision token to the action, the candidate or canonical pair, both lineage revisions, the recomputed scorer evidence and model version, the `key_status` of both people's keys, the merge state and the forget epoch, and SHALL register `identity_api.verify_binding` as the verifier `ucontacts decide` calls for identity actions.
+
+#### Scenario: Token mechanics belong to row 2b
+- **WHEN** a token is issued, stored or committed
+- **THEN** its format, TTL, `pending_decisions` row, the owner command `ucontacts decide <token>`, the check order, the error table and the receipts are those of `vault-authorization-and-receipts`, and this change adds only the identity binding
 
 #### Scenario: Evidence changed since shown
 - **WHEN** either person gains a value, a key's holder status changes, or the model version changes after the token was issued
-- **THEN** the commit, recomputed under `BEGIN IMMEDIATE`, fails with `stale_review` and nothing is merged or vetoed
+- **THEN** `verify_binding`, recomputed under `BEGIN IMMEDIATE`, raises the `StaleDecisionError` of `vault-authorization-and-receipts` and nothing is merged or vetoed
 
 #### Scenario: A token is not an approval
 - **WHEN** an MCP client holds a valid token without a delegation flag for that family
-- **THEN** it cannot commit; the owner commits through `ucontacts decide <token>`
+- **THEN** it cannot commit; the owner commits through `ucontacts decide <token>`, owned by `vault-authorization-and-receipts`
 
 #### Scenario: Reject and explain
 - **WHEN** `explain_match` returns a candidate or `reject_merge` is called
@@ -206,7 +222,7 @@ The engine SHALL auto-merge records only on exact matches of hard-tier identifie
 #### Scenario: Hard-key match absorbs or merges oldest-first
 - **WHEN** `process_signal()` matches exactly one canonical person on a hard identifier with linking authority (`email`, `phone_e164`, `slack_uid`, `slack_email`, `github_handle`, `apple_contact_id`, `whatsapp_phone`, `whatsapp_user_jid`, `whatsapp_jid`, `imessage_id`, `teams_uid`, `notion_uid`, `zoom_email`, `calendar_email`, `linkedin_url`, `facebook_url`, `twitter_handle`, `instagram_handle`)
 - **THEN** the signal's identifiers are added to that canonical and any matching pending merge candidates are confirmed as `'merged'`
-- **AND** when two or more distinct live canonicals match, nothing is merged: the record is held and each unvetoed pair is queued for owner review
+- **AND** when two or more distinct live canonicals match, nothing is merged: the record is held as one owner review item per card (the bridge hold of `0b close-out`, reviewed through `owner-bridge-review`)
 
 #### Scenario: Email-family equivalence and read ambiguity fail-closed
 - **WHEN** an identifier of type `email`, `calendar_email`, `zoom_email`, or `slack_email` is looked up via `lookup_identifier()` at `as_of`
@@ -215,7 +231,7 @@ The engine SHALL auto-merge records only on exact matches of hard-tier identifie
 
 #### Scenario: Card-ambiguous hard link quarantine
 - **WHEN** two distinct contact cards whose names contradict each other (`matching.names_contradict`: incompatible full names, the same surname with different given names, or a kinship or generational title on one side) claim the same hard identifier over overlapping instants (such as a household email or reassigned address)
-- **THEN** `_resolve_blocked_hard()` performs no merge and creates no stub person; under `contact-facts-ledger`'s holder rule neither card holds the identifier for the overlap, and a review candidate with `source = "ambiguous_hard_link"` is queued whatever its score
+- **THEN** `_resolve_blocked_hard()` performs no merge and creates no stub person; under the holder rule of `linkable-keys-and-holder-rule` neither card holds the identifier for the overlap, and a review candidate with `source = "ambiguous_hard_link"` is queued whatever its score
 - **AND** a phonetic resemblance between the two names does not lift the block
 
 #### Scenario: Time-sliced ownership restricts merge authority
