@@ -1,166 +1,193 @@
 ## ADDED Requirements
 
-### Requirement: Encrypted store by default
-The store SHALL be opened only through `schemas.db.connect_user_store`, which SHALL open every on-disk store with SQLCipher and SHALL refuse to open a plaintext on-disk store.
+### Requirement: Encrypted stores by default
+Every on-disk SQLite file the package writes that holds person data (the people store, the evaluation labels store, staging files and backups) SHALL be opened only through `schemas.db.connect_user_store`, which SHALL open it with SQLCipher under the vault key and SHALL refuse a plaintext file.
 
 #### Scenario: New store is encrypted
 - **WHEN** the engine initializes a store path that does not exist
-- **THEN** the created file does not begin with the bytes `SQLite format 3\0`, it cannot be read by stdlib `sqlite3`, and it opens and passes `PRAGMA cipher_integrity_check` with the vault key
+- **THEN** the file does not begin with `SQLite format 3\0`, stdlib `sqlite3` cannot read it, and it opens with the vault key and passes `PRAGMA cipher_integrity_check`
 
 #### Scenario: Plaintext store fails closed
-- **WHEN** `connect_user_store` is given an existing file that begins with `SQLite format 3\0`
-- **THEN** it raises `PlaintextStoreError` with `details.fix_commands` containing `universal-contacts vault encrypt`, opens no connection, and writes nothing
+- **WHEN** `connect_user_store` is given a file that begins with `SQLite format 3\0`
+- **THEN** it raises `PlaintextStoreError` whose `details.fix_commands` contains `ucontacts vault encrypt`, and opens no connection
 
 #### Scenario: Wrong or missing key
-- **WHEN** no key is found, or the key does not decrypt the store
-- **THEN** `VaultKeyError` is raised before any table is read, its `user_action` names the env var and the keychain item it looked for, and neither the key nor any part of it appears in the error or the logs
+- **WHEN** no key is found or the key does not decrypt the file
+- **THEN** `VaultKeyError` is raised before any table is read, naming where the key was looked for, and no part of any key appears in the error or the logs
 
-#### Scenario: Temporary data stays inside the cipher boundary
-- **WHEN** a connection is opened
-- **THEN** `PRAGMA temp_store` is `MEMORY`, the WAL file of an open store does not contain the plaintext of a synthetic marker value inserted in the test, and an in-memory store (`:memory:`) is opened unencrypted
+#### Scenario: Connection settings and read-only access
+- **WHEN** a vault connection is opened
+- **THEN** `temp_store` is `MEMORY` and `secure_delete` is `ON`; with `read_only=True` any write raises; `:memory:` stores open with stdlib `sqlite3` unencrypted
 
-#### Scenario: Search index is available under encryption
-- **WHEN** an encrypted store is initialized
-- **THEN** `persons_fts` is created with FTS5, or initialization raises `VaultBuildError` instead of falling back to `LIKE` search
+#### Scenario: Required build features
+- **WHEN** the bundled SQLCipher lacks FTS5 or FTS5 `secure-delete`
+- **THEN** initialization raises `VaultBuildError` instead of falling back to `LIKE` search
+
+### Requirement: One database backend type
+Vault code SHALL type connections as `schemas.db.DBConnection` and catch database errors through `DB_ERROR`, `DB_OPERATIONAL_ERROR` and `DB_INTEGRITY_ERROR`, so stdlib and SQLCipher connections pass runtime type checking and error handling alike.
+
+#### Scenario: Static gate
+- **WHEN** the test suite runs
+- **THEN** an AST check fails on any `sqlite3.Connection` annotation or `except sqlite3.` clause in `src/` outside `schemas/db.py` and the provider readers of external source databases
+
+#### Scenario: Encrypted test mode
+- **WHEN** the suite runs with `UC_TEST_ENCRYPTED=1`
+- **THEN** every test that uses an on-disk store uses a keyed SQLCipher store with beartype hooks installed, and the suite passes
 
 ### Requirement: Vault key custody
-The vault key SHALL be 32 random bytes used as a raw SQLCipher key, read from `UNIVERSAL_CONTACTS_DB_KEY` when set and otherwise from the OS keychain through `keyring`, and SHALL never be written to the store, logs, argv or error text.
+The vault key SHALL be 32 random bytes per data home, used as a raw SQLCipher key, read from the file named by `UNIVERSAL_CONTACTS_DB_KEY_FILE` or else from the OS keychain, and SHALL never be accepted as an argument or environment variable value, logged, or stored in a vault.
 
 #### Scenario: Key creation
-- **WHEN** a new store is created or `vault encrypt` runs and no key exists
-- **THEN** 32 bytes from `secrets.token_bytes` are stored in the keychain item with service `universal-contacts` and account `db:<absolute store path>`, unless `UNIVERSAL_CONTACTS_DB_KEY` is set, and the command states once that losing the key loses the store
-- **AND** if the keychain cannot be written, a typed error tells the owner to set `UNIVERSAL_CONTACTS_DB_KEY` and nothing is created
+- **WHEN** `ucontacts vault init` runs, or a first store is created, with no key
+- **THEN** 32 bytes from `secrets.token_bytes` are written to the keychain item (service `universal-contacts`, account `vault:<absolute home>`), or to nothing if a key file is configured, and the output says once that losing the key loses the vault
+- **AND** if the keychain cannot be written, a typed error tells the owner to create a key file, and no store is created
 
-#### Scenario: Lookup order and reporting
-- **WHEN** both the env var and a keychain item exist
-- **THEN** the env var is used, and `health --json` reports `key_source: "env"` and no key material
+#### Scenario: Key file permissions
+- **WHEN** the key file is not a regular file owned by the user, has any group or other permission bit, or does not hold 64 hex characters
+- **THEN** `VaultKeyError` is raised and no store is opened
 
-#### Scenario: Showing the key for safekeeping
-- **WHEN** the owner runs `vault key show --yes` with stdout attached to a terminal
-- **THEN** the key is printed as hex; with stdout not a terminal the command refuses and prints nothing secret
+#### Scenario: Reporting and showing
+- **WHEN** the owner runs `health --json`, or `vault key show --yes`
+- **THEN** `health` reports `key_source` as `file` or `keychain` with no key material, and `key show` prints the key only when stdout is a terminal
+
+### Requirement: Maintenance lock
+Every vault opener SHALL hold a shared cross-process lock on `<home>/db/.vault.lock` for the life of its connection, and maintenance that replaces a store file SHALL take that lock exclusively or fail.
+
+#### Scenario: Maintenance while the vault is open
+- **WHEN** `ucontacts vault encrypt` runs while an MCP server, a CLI command or the evaluation runner holds a connection
+- **THEN** it fails with `VaultBusyError` naming the step, and nothing changes
+
+#### Scenario: Opening during maintenance
+- **WHEN** an opener starts while maintenance holds the exclusive lock, or finds an unfinished `people.db.encrypt-journal`
+- **THEN** it raises `VaultMaintenanceError` telling the owner to finish with `ucontacts vault encrypt`
 
 ### Requirement: One-command plaintext migration
-`universal-contacts vault encrypt` SHALL convert a plaintext store into an encrypted store at the same path with all data intact, atomically, and SHALL remove the plaintext copy unless told to keep it.
+`ucontacts vault encrypt` SHALL convert a plaintext store into an encrypted store at the same path under the exclusive maintenance lock, with staged export, verification, durable rename and recovery.
 
 #### Scenario: Successful migration
-- **WHEN** the owner runs `vault encrypt` on a plaintext store that no other process holds
-- **THEN** the store at the same path is encrypted, every table in `sqlite_master` has the same row count as before, `user_version` is unchanged, `PRAGMA integrity_check` is `ok`, and the plaintext file and its `-wal` and `-shm` files no longer exist
-- **AND** with `--keep-plaintext` the plaintext copy is kept as `people.db.plaintext` with mode 0600 and the output names it
+- **WHEN** the owner runs `vault encrypt` on a plaintext store no process holds
+- **THEN** the WAL is checkpointed and empty before export, the encrypted store at the same path has the same schema text and per-table row counts and passes `integrity_check` and `cipher_integrity_check`, and the plaintext file and its `-wal` and `-shm` no longer exist
+- **AND** with `--keep-plaintext` the plaintext copy is kept as `people.db.plaintext-old` with mode 0600 and named in the output
 
-#### Scenario: Interrupted or failed migration leaves the original
-- **WHEN** the export or verification step fails, or the process stops before the final rename
-- **THEN** the original plaintext store is byte-for-byte unchanged, the command exits non-zero with a typed error, and a later run removes the leftover temporary file and retries
+#### Scenario: Failure before the swap
+- **WHEN** export or verification fails, or the process stops before the journal is written
+- **THEN** the plaintext store is byte-for-byte unchanged, the staged file is removed, and the command exits non-zero with a typed error
 
-#### Scenario: Other plaintext copies are reported
-- **WHEN** the data directory holds other files that begin with `SQLite format 3\0`
-- **THEN** the command lists their paths, does not delete them, and states that OS backups and snapshots are outside its reach
+#### Scenario: Crash during the swap
+- **WHEN** the process stops after the journal is written and before it is deleted
+- **THEN** openers refuse with `VaultMaintenanceError`, and the next `vault encrypt` completes the swap from the journal and leaves exactly one encrypted `people.db`
 
-#### Scenario: Already encrypted
-- **WHEN** `vault encrypt` runs on an encrypted store
-- **THEN** it changes nothing and exits 0
-
-#### Scenario: Store in use
-- **WHEN** another process holds a lock on the store
-- **THEN** the command fails with a typed error naming the step and changes nothing
+#### Scenario: Other plaintext copies and repeat runs
+- **WHEN** the home holds other files beginning with `SQLite format 3\0`, or the store is already encrypted
+- **THEN** the command lists those paths without deleting them and states that OS snapshots are out of reach; on an encrypted store it changes nothing and exits 0
 
 ### Requirement: Backups stay encrypted
-`universal-contacts vault backup [PATH]` SHALL write a verified encrypted copy of the store, and no command or message SHALL suggest a plaintext backup.
+`ucontacts vault backup [PATH]` SHALL write a verified encrypted copy, and no command or document SHALL suggest a plaintext backup.
 
 #### Scenario: Taking a backup
 - **WHEN** the owner runs `vault backup` with no path
-- **THEN** a file is written to `<data dir>/backups/people-<UTC stamp>.db` with mode 0600 in a 0700 directory, it does not begin with `SQLite format 3\0`, it opens with the vault key, and its table row counts equal the source's
+- **THEN** a file is written to `<home>/backups/people-<UTC stamp>.db` with mode 0600 in a 0700 directory; it opens with the vault key and has the source's row counts; it does not begin with `SQLite format 3\0`
 
 #### Scenario: Snapshot hints
 - **WHEN** any command prints a snapshot hint before a write
-- **THEN** the hint names `universal-contacts vault backup`, never `sqlite3 … .backup`
+- **THEN** the hint names `ucontacts vault backup`, never `sqlite3 … .backup`
 
-### Requirement: MCP write families
-Every MCP tool SHALL belong to exactly one family (`read`, `observe`, `review`, `merge`, `admin`), and the server SHALL register only the tools of enabled families, so that a disabled tool is absent from `tools/list` and fails as an unknown tool.
+### Requirement: Authorization matrix
+One policy SHALL decide, for each family (`read`, `observe`, `review`, `merge`, `admin`) and surface (CLI, MCP), whether a principal may commit, only preview, or neither, and every write path SHALL consult it.
 
-#### Scenario: Default server
-- **WHEN** `universal-contacts mcp` starts with no token file
-- **THEN** `tools/list` contains exactly the `read` and `observe` tools
+#### Scenario: Default MCP server
+- **WHEN** `ucontacts mcp` starts with no flags and no token
+- **THEN** `read` and `observe` tools commit (observe values become `agent` claims), and no `review`, `merge` or `admin` tool appears in `tools/list` or can be called
 
-#### Scenario: Read-only server
-- **WHEN** it starts with `--read-only`
-- **THEN** `tools/list` contains exactly the `read` tools
+#### Scenario: Elevated families need a flag and a token
+- **WHEN** the server starts with `--allow-merge` and a token granting `merge`
+- **THEN** `merge` tools are listed and return previews only; the owner commits a preview with `ucontacts decide <token>`
+- **AND** `--allow-merge` without a token, or with a token that does not grant `merge`, refuses to start with `AgentTokenRequiredError`
 
-#### Scenario: Token enables families
-- **WHEN** it starts with `--token-file` for a valid token whose families are `review` and `merge`
-- **THEN** `tools/list` contains the `read`, `review` and `merge` tools and no `observe` or `admin` tool
+#### Scenario: Delegation
+- **WHEN** the server also has `--delegate-merge`
+- **THEN** a `merge` call commits directly, the decision is recorded with `decided_by = "agent_delegated"`, and it remains undoable
+- **AND** no delegation flag exists for `admin`; forget and unforget are never committed over MCP, and unforget is never even previewed there
 
-#### Scenario: Calling a disabled tool
-- **WHEN** a client calls `merge_people` on a server where `merge` is not enabled
-- **THEN** the call fails as an unknown tool, the store is unchanged, and no audit row is written
+#### Scenario: Preview tokens bind the operation
+- **WHEN** a preview token is committed after any involved person's `contact_revision` changed, after expiry (15 minutes), by another principal, with another payload, or under another policy version
+- **THEN** the commit is refused as stale or invalid and nothing is written
 
-#### Scenario: Every tool has a family
-- **WHEN** the test suite builds the server with every family enabled
-- **THEN** each registered tool name appears in the family table exactly once, and an unmapped tool fails the test
+#### Scenario: Token re-checked on every call
+- **WHEN** a token is revoked or expires while its server is running
+- **THEN** the next preview or commit it authorizes fails with `token_revoked` or `token_expired` and writes nothing, and `read` tools keep working
 
 ### Requirement: Scoped agent tokens
-Agent tokens SHALL be created by the owner with a name, a set of families and an optional expiry, SHALL be shown once and stored only as a SHA-256 hash, and SHALL be presented to the MCP server only through a permission-restricted file.
+Agent tokens SHALL be created by the owner with a name, families and an optional expiry, shown once, stored only as SHA-256, and presented to MCP only through a permission-checked file.
 
-#### Scenario: Creating a token
-- **WHEN** the owner runs `vault token create --name hermes --family review [--expires 30d]`
-- **THEN** a secret of the form `uct_` followed by 43 base64url characters is printed once, `agent_tokens` stores `name`, `secret_sha256`, `families_json`, `created_at` and `expires_at`, and no table, log or later output contains the secret
-
-#### Scenario: Listing and revoking
-- **WHEN** the owner runs `vault token list --json` and `vault token revoke hermes`
-- **THEN** the list shows names, families, timestamps and status but no hash or secret, and after revocation a server started with that token refuses to start
+#### Scenario: Create, list, revoke
+- **WHEN** the owner runs `vault token create --name hermes --family review`, `vault token list --json` and `vault token revoke hermes`
+- **THEN** a secret `uct_` + 43 base64url characters is printed once; the list shows names, families, timestamps and status, never the hash or secret; after revocation the token authorizes nothing
 
 #### Scenario: Presenting a token
-- **WHEN** `mcp --token-file PATH` (or `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE=PATH`) is used
-- **THEN** the server reads the secret from the file and compares its hash with `hmac.compare_digest`
-- **AND** if the file is not a regular file owned by the user, has any group or other permission bit, holds an unknown secret, or the token is expired or revoked, the server raises `AgentTokenError` and exits non-zero before serving any request
+- **WHEN** `mcp --token-file PATH` or `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE=PATH` is used with a file that fails the key-file permission rules or holds an unknown secret
+- **THEN** the server raises `AgentTokenError` and exits non-zero before serving
+- **AND** any CLI option value starting with `uct_` is refused with a message to use a file
 
-#### Scenario: The secret is never an argument
-- **WHEN** a user passes a value starting with `uct_` as any CLI option value
-- **THEN** the command refuses it with a message to put the secret in a file
+### Requirement: Operation receipts
+Writes that carry an `idempotency_key` SHALL store a receipt keyed by vault, principal, operation and key, and a retry SHALL be answered from it after the authority check and before any freshness check.
+
+#### Scenario: Matching retry
+- **WHEN** the same principal repeats an operation with the same key and the same request digest after the first commit
+- **THEN** authority is checked first, then the stored receipt is returned with `replayed: true`, even if the preview token has since expired or a revision changed, and nothing is written again
+
+#### Scenario: Reused key
+- **WHEN** the same principal sends the same operation and key with a different request digest
+- **THEN** the call fails with `idempotency_key_reused` and writes nothing
+
+#### Scenario: Keys are scoped
+- **WHEN** two principals, or two operations, use the same key string
+- **THEN** each gets its own receipt and neither sees the other's
+
+#### Scenario: Retention and migration
+- **WHEN** a receipt is older than 30 days, or the store is upgraded
+- **THEN** expired receipts are deleted, and existing `correction_idempotency_keys` rows are copied with principal `owner` and operation = their endpoint
 
 ### Requirement: Append-only write audit log
-Every write made through MCP or the CLI SHALL append one row to `audit_log` recording actor, surface, tool, family, outcome, error code, affected `person_id`s and counts, and SHALL record no personal data.
+Every commit of a write, and every preview that mints a token, SHALL append one `audit_log` row recording principal, surface, operation, family, phase, `decided_by`, outcome, error code, `person_id`s and counts, with no personal data.
 
-#### Scenario: Successful and failed writes are recorded
-- **WHEN** an MCP client with token `hermes` accepts a candidate, and later a CLI merge fails with a veto conflict
-- **THEN** two rows exist: `actor = "hermes"`, `surface = "mcp"`, `tool = "accept_candidate"`, `family = "review"`, `outcome = "ok"` with the two `person_id`s; and `actor = "owner"`, `surface = "cli"`, `tool = "merge"`, `outcome = "conflict"` with the error code
+#### Scenario: Recorded rows
+- **WHEN** MCP principal `hermes` previews a merge, the owner commits it with `ucontacts decide`, and a later CLI merge fails on a veto
+- **THEN** three rows exist: (`hermes`, `mcp`, `merge`, phase `preview`, `ok`), (`owner`, `cli`, `merge`, phase `commit`, `decided_by` `owner`, `ok`, both `person_id`s), and (`owner`, `cli`, `merge`, `commit`, `conflict`, its error code)
 
-#### Scenario: No personal data in the audit log
-- **WHEN** the audit log is read after a test session that used synthetic names, emails and phone numbers
-- **THEN** no column of any row contains any of those strings, any substring of three or more characters of them, or their SHA-256
+#### Scenario: No personal data
+- **WHEN** the log is read after a session with synthetic names, emails and phone numbers
+- **THEN** no column contains any of those strings, a substring of three or more characters of them, or their SHA-256
 
-#### Scenario: Rows cannot be changed
-- **WHEN** any statement tries to `UPDATE` or `DELETE` an `audit_log` row
+#### Scenario: Immutable
+- **WHEN** any statement updates or deletes an `audit_log` row
 - **THEN** a trigger aborts it
 
-#### Scenario: Reading the log
-- **WHEN** the owner runs `vault audit --json --since SEQ`
-- **THEN** rows with `seq > SEQ` are printed in ascending order
-
-### Requirement: Forget tombstones survive rebuild
-Forget tombstones SHALL be stored as `HMAC-SHA256(forget_salt, identifier_type ":" normalized_value)` in `forget_tombstones`, where `forget_salt` is 32 random bytes kept in `vault_meta`, and neither table SHALL be cleared by `reset_identity_projection()`.
-
-#### Scenario: Block survives a rebuild
-- **WHEN** a person is forgotten, the store is rebuilt with `project_identities(reset=True)`, and the same source is imported again
-- **THEN** no person holding any of the forgotten identifiers exists, and `is_forgotten_identifier()` is true for each of them
+### Requirement: Forget tombstones
+Forget tombstones SHALL hold only HMAC-SHA256 values under a per-vault `forget_salt`, over lookup-equivalent key families and record keys, with the tenure of each value, and SHALL survive every rebuild.
 
 #### Scenario: Tombstones hold no plaintext
 - **WHEN** `forget_tombstones` and `vault_meta` are read
-- **THEN** they contain no identifier value or name, and the same identifier hashes differently in two stores with different salts
+- **THEN** they contain no identifier value, record key or name, and the same value hashes differently under two vaults' salts
 
-### Requirement: Contact text is labelled untrusted
-MCP output that contains contact text SHALL carry a fixed `content_notice`, the server `instructions` SHALL carry the same sentence, and no error message SHALL quote contact text.
+#### Scenario: Key families
+- **WHEN** a forgotten person held `alice@example.com` as `email` and a later record carries the same address as `calendar_email`
+- **THEN** the later record matches the same tombstone
 
-#### Scenario: Notice on contact text
-- **WHEN** `get_person`, `search_people`, `whois`, `list_candidates`, `explain_match` or `export` returns a result containing a name, note, organisation, title or label
-- **THEN** the structured result has a top-level `content_notice` equal to the fixed notice text
+#### Scenario: Survives rebuild
+- **WHEN** a person is forgotten, the store is rebuilt, and the same source is imported again
+- **THEN** no person holds any forgotten value and `is_forgotten_identifier()` is true for each
 
-#### Scenario: Error text names no contact data
-- **WHEN** any tool fails with a domain error while handling a person whose synthetic name contains an instruction-like string
-- **THEN** the error's `message` and `details.user_action` contain neither that name nor any identifier value
+### Requirement: Error text carries no contact data
+Domain errors on every surface SHALL build `message` and `user_action` from fixed templates and IDs only.
+
+#### Scenario: Instruction-like name
+- **WHEN** a tool fails while handling a person whose synthetic name contains an instruction-like string
+- **THEN** neither `message` nor `details.user_action` contains that name or any identifier value
 
 ### Requirement: No network listener
-The MCP server SHALL serve over stdio only and SHALL open no listening socket.
+The MCP server SHALL serve over stdio only and SHALL open no listening socket in 1.0.
 
 #### Scenario: Starting the server
-- **WHEN** `universal-contacts mcp` starts in any mode
-- **THEN** the process has no listening TCP or UDP socket, and no command-line option selects another transport
+- **WHEN** `ucontacts mcp` starts in any mode
+- **THEN** the process has no listening TCP or UDP socket

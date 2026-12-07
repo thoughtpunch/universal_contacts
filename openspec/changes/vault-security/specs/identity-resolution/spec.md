@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Owner facts, entity classification, and forget suppression
-The engine SHALL enforce that owner-asserted facts outrank inferred data and survive rebuilds, SHALL require explicit owner confirmation for owner-scoped operations, SHALL prevent the owner from being forgotten or demoted, and SHALL make a forget purge the person's values and block their identifiers from re-import, including after a rebuild.
+The engine SHALL enforce that owner-asserted facts outrank inferred data and survive rebuilds, SHALL require explicit owner confirmation for owner-scoped operations, SHALL prevent the owner from being forgotten or demoted, and SHALL make a forget erase the forgotten lineage's values from every store the package writes and block their return, scoped so that no current holder of a transferred or shared value loses it.
 
 #### Scenario: Standing owner corrections survive re-ingest and rebuild
 - **WHEN** the owner calls `correct_person(field='preferred_name')`, `remove_identifier()`, `add_identifier()`, `record_identifier_release()`, `record_identifier_transfer()`, or `assert_entity_kind()`
@@ -15,14 +15,27 @@ The engine SHALL enforce that owner-asserted facts outrank inferred data and sur
 - **AND** a vetoed owner pair is neither folded nor queued again, and a source's repeated unproven self-stamp lands on the one record already held for review rather than a new record per sync
 
 #### Scenario: Forget and unforget semantics
-- **WHEN** `forget_person()` is called with scope `whole_person` on a non-owner canonical ID
-- **THEN** in one transaction over that person and every person whose merge redirect ends at it, it stamps `forgotten_at`/`forgotten_reason`/`forgotten_scope`, writes a `'forget'` correction, records an HMAC-SHA256 tombstone in `forget_tombstones` for every identifier row the lineage ever held, deletes their `identifiers`, `name_variants`, `persons_fts`, naming `merge_candidates`, `soft_match_log` and `family_candidate_suggestions` rows, the `identity_candidate_findings` (with their `identity_projection_state`) and `directory_cards`/`directory_identifiers` that carry a tombstoned key, their `phone_enrichment` rows and their key-bound `merge_veto` rows
-- **AND** it blanks `persons.preferred_name` to `''` and `birth_year` to NULL, sets `pre_merge_snapshot_json` and `source_identifiers_snapshot` to NULL and `reason` to `'scrubbed by forget'` on `merge_log` rows naming the lineage (those merges can no longer be undone), and sets `old_value`/`new_value` to NULL and `reason` to `'scrubbed by forget'` on `corrections` rows naming the lineage; `persons` IDs and tombstone columns, `merge_log` and `corrections` row skeletons, `veto_pairs`, `forget_tombstones` and `audit_log` are kept
-- **AND** `search()`, `is_forgotten()`, `forgotten_ids()` and `is_forgotten_identifier()` suppress the person; `resolve()`, `resolve_batch()`, `get_active_person()` and `find_or_activate_person()` return no match for a forgotten identifier, so `is_forgotten_identifier()`, which reads `forget_tombstones`, is the only way to tell a forgotten identifier from an unknown one
-- **AND** re-observing any tombstoned identifier through ingest, file import, directory indexing, `add_contact` or a single add drops the whole signal, counted as `dropped_forgotten`, creates no person, re-activates nobody and authorizes no merge; attaching it to another person fails closed with `IdentifierConflictError` without naming the forgotten person; this holds after `reset_identity_projection()` and a rebuild
-- **AND** calling `forget_person()` or `demote_person()` on the owner fails closed with `OwnerCannotBeForgottenError` or `PersonNotFoundError`
-- **AND** `unforget_person()` deletes that person's `forget_tombstones` rows, writes an `'unforget'` correction and advances `forget_epoch()`, restores no purged value and no person; a later observation of the identifiers creates a new person
+- **WHEN** the owner commits `forget_person()` through the CLI or the in-process API on a non-owner `person_id` F
+- **THEN** in one transaction over F's lineage (F and every `person_id` redirecting to F) it records key tombstones for every identifier interval the lineage held (over `key_family`, with that interval's tenure and an `exclusive` flag) and record tombstones for every lineage record, runs every registered purger (identifiers of the lineage, name variants, name candidates, FTS rows, claims about the lineage and relationship values referencing it, lineage findings and directory cards with their projection state, review candidates, exclusive enrichment and key-bound veto rows, operation receipts, evaluation labels), scrubs `persons`, `merge_log` and `corrections` values to blanks with reason `'scrubbed by forget'`, hashes the lineage's record keys, writes a `'forget'` correction, and checkpoints the WAL
+- **AND** a test that decrypts a copy of the store after the forget finds none of the lineage's synthetic names or identifier values in any table, FTS shadow table, or the WAL
+- **AND** `search()`, `resolve()`, `resolve_batch()`, `get_active_person()` and `find_or_activate_person()` answer for a forgotten value exactly as for an unknown one, and `is_forgotten_identifier()`, which reads the tombstones, is the only way to tell them apart
+- **AND** a record whose record key matches a record tombstone, or that carries an exclusive tombstoned value observed within its tenure and is attributable to no live person, is dropped on every ingest path (sync, import, activation, replay, observe) and counted `dropped_forgotten`; attaching such a value to another person fails closed with `IdentifierConflictError` that names nobody
+- **AND** forget is never committed over MCP or by a delegated agent; calling `forget_person()` or `demote_person()` on the owner fails closed with `OwnerCannotBeForgottenError` or `PersonNotFoundError`
+- **AND** `unforget_person()` is CLI-only, deletes the lineage's tombstones, writes an `'unforget'` correction and advances `forget_epoch()`, restores nothing, and leaves the `person_id` retired
 
-#### Scenario: Existing reversible tombstones are converted
-- **WHEN** a store holding `persons` rows with `forgotten_at` set and scope `whole_person` from before this change is opened
-- **THEN** each such person is purged and tombstoned exactly as by `forget_person()`, one audit row per person records the conversion, and `vault forget-migrate --dry-run` reports the counts beforehand without writing
+#### Scenario: Forget never takes a value from its current holder
+- **WHEN** F held `+1555-0101` until it was transferred to live person L, and F is forgotten
+- **THEN** L keeps the number, L's records and findings are untouched, and a later record carrying the number observed after the transfer resolves to L
+- **AND** when F and live person M shared a household line `+1555-0102` during overlapping intervals, M keeps it and every record attributable to M proceeds, while a record carrying only that line and attributable to no live person is held for owner review without naming F
+
+#### Scenario: An open block is released only by the owner
+- **WHEN** an exclusive value of F later belongs to someone new
+- **THEN** records carrying it stay blocked until the owner transfers it to a named person with `ucontacts transfer-key`, which closes the tombstone's tenure at the transfer time
+
+#### Scenario: Name-only boundary
+- **WHEN** a record never seen before carries only the name of a forgotten person and no tombstoned value
+- **THEN** it is ingested like any new record, and the forget preview states this limit
+
+#### Scenario: Existing reversible tombstones
+- **WHEN** a store holds forget tombstones made before this change
+- **THEN** their current suppression keeps working, `health` reports how many are pending, and `ucontacts vault forget-migrate --yes` applies the erasure above to each (`--dry-run` reports counts without writing)
