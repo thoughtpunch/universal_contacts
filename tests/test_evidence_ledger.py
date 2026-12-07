@@ -122,9 +122,8 @@ def test_migration_idempotency_evidence_columns() -> None:
 
 
 @pytest.mark.unit
-def test_hard_key_confirmation_updates_pending_candidate() -> None:
-    """Hard-key match against entity_b → pending candidate gets kind='hard_key_confirm' in
-    evidence_log and status='merged'."""
+def test_hard_key_observation_leaves_pending_candidate_open() -> None:
+    """A hard-key match on one side never closes the pair's candidate: only a merge does."""
     conn = _db()
 
     # Create two persons with a pending merge candidate between them
@@ -166,15 +165,9 @@ def test_hard_key_confirmation_updates_pending_candidate() -> None:
     process_signal(conn, sig, now=_NOW_STR)
     conn.commit()
 
-    # Candidate status updated to merged (or evidence appended)
     cand = storage.get_merge_candidate(conn, cand_id)
     assert cand is not None
-    # The hard-key path saw id_a and should have updated candidates where id_a is a_canonical_id
-    # (only if entity_b identifiers were in the signal's normalized_vals — here they're not
-    # directly,
-    # so this tests that the existing row survives unmodified)
-    # may not match if id_b identifiers not in signal
-    assert cand["status"] in ("pending", "merged")
+    assert cand["status"] == "pending"
 
 
 # ── Task 2.15 — Veto prevents new candidate creation ─────────────────────

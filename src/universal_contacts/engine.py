@@ -31,7 +31,12 @@ from universal_contacts.errors import (
     PersonNotFoundError,
 )
 from universal_contacts.name_extraction import NameExtractionInput, NameExtractor
-from universal_contacts.normalization import normalize_identifier_value
+from universal_contacts.normalization import (
+    is_usable_key,
+    normalize,
+    normalize_email,
+    normalize_identifier_value,
+)
 from universal_contacts.schemas.db import connect_user_store
 from universal_contacts.schemas.engines import BaseEngine
 from universal_contacts.schemas.enrichment import EnrichmentResult
@@ -214,6 +219,7 @@ class PeopleEngine(BaseEngine):
         conn = self._conn
 
         storage.create_tables(conn)
+        self._repair_derived_state(conn)
 
         # Try to create FTS5 virtual table for search
         try:
@@ -239,6 +245,57 @@ class PeopleEngine(BaseEngine):
 
         conn.commit()
         self._ready = True
+
+    def _repair_derived_state(self, conn: sqlite3.Connection) -> None:
+        """Idempotent start-up repairs of derived state (no schema change).
+
+        Returns falsely-closed review candidates to the queue, then brings stored
+        email-family keys to the one family normalizer and queues any collision.
+
+        Idempotent and transactional (derived ``normalized_value`` only). Two people found
+        holding one mailbox are never merged here — the pair goes to the review queue.
+        """
+        now = self._get_now()
+        with conn:
+            reopened = storage.reopen_unbacked_merged_candidates(conn)
+        if reopened:
+            logger.info("unbacked_merged_candidates_reopened", extra={"count": reopened})
+        with conn:
+            summary = storage.rekey_email_family_identifiers(conn, now)
+            pairs = [
+                pair
+                for pair in summary["collisions"]
+                if all(storage.is_live_person(conn, canonical_id) for canonical_id in pair)
+            ]
+            queued = 0
+            if pairs:
+                context = resolution.match_context(conn)
+                for a_id, b_id in pairs:
+                    outcome = resolution.queue_scored_pair(
+                        conn,
+                        context,
+                        a_id,
+                        b_id,
+                        now,
+                        producer="email_family_rekey",
+                        force=True,
+                        extra={
+                            "source": "email_family_rekey",
+                            "match_type": "shared_mailbox",
+                            "shared_identifier_types": ["email"],
+                        },
+                    )
+                    queued += outcome == "queued"
+        if summary["rekeyed"] or summary["redundant"] or pairs:
+            logger.info(
+                "email_family_identifiers_rekeyed",
+                extra={
+                    "rekeyed": summary["rekeyed"],
+                    "redundant": summary["redundant"],
+                    "collisions": len(pairs),
+                    "candidates_queued": queued,
+                },
+            )
 
     def _bootstrap_owner(self, conn: sqlite3.Connection) -> None:
         from universal_contacts.bootstrap.contacts_me_proactive import (
@@ -352,6 +409,10 @@ class PeopleEngine(BaseEngine):
         resolved: list[str | None] = [None] * len(signals)
         hit_finding_ids: list[str] = []
         miss_indices: list[int] = []
+        # Stale-version rows re-resolve, but remember who the observation was projected to:
+        # the resolver honours that only for a soft-only record its holder still carries.
+        replays: dict[int, str] = {}
+        merges_before = storage.merge_log_high_water(conn)
         stale_count = 0
         quarantined_count = 0
         with conn:
@@ -407,6 +468,7 @@ class PeopleEngine(BaseEngine):
                 if row["status"] == "projected":
                     # NULL/legacy or older projection version — the explicit reprocess trigger.
                     stale_count += 1
+                    replays[idx] = str(row["canonical_id"] or "")
                 miss_indices.append(idx)
             if hit_finding_ids:
                 storage.record_identity_replay_hits(conn, hit_finding_ids, emitted_at)
@@ -427,11 +489,18 @@ class PeopleEngine(BaseEngine):
         # thousands of encrypted-commit barriers. Resolution stays per-signal and deterministic;
         # only the commit grain changes.
         deferred = resolution.DeferredSoftPairs()
+        # An exact repeat inside one batch is the same observation: it resolves once. Without
+        # this, a record with no usable identifier would mint one person per repeat.
+        batch_outcomes: dict[str, str] = {}
         for chunk_start in range(0, len(miss_indices), PROJECTION_COMMIT_BATCH):
             chunk = miss_indices[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             extracted = [(idx, self._trigger_name_extraction(signals[idx])) for idx in chunk]
             with conn:
                 for idx, signal in extracted:
+                    repeat_of = None if signal.is_self else batch_outcomes.get(digests[idx])
+                    if repeat_of is not None:
+                        resolved[idx] = repeat_of
+                        continue
                     finding_id = storage.append_identity_candidate_finding(conn, signal, emitted_at)
                     canonical_id_str = resolution.process_signal(
                         conn,
@@ -440,6 +509,7 @@ class PeopleEngine(BaseEngine):
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
                         deferred=deferred,
+                        replay_of=replays.get(idx) or self._held_self_claim(conn, signal),
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -456,9 +526,20 @@ class PeopleEngine(BaseEngine):
                         projection_version=current_version,
                     )
                     resolved[idx] = canonical_id_str
+                    batch_outcomes[digests[idx]] = canonical_id_str
         if miss_indices:
+            # A record resolved late in the batch may have merged away a person an earlier
+            # index (a cache hit included) already answered with: every answer follows the
+            # merge chain to the person it is part of now.
+            finals = {
+                answer: storage.live_canonical(conn, answer)
+                for answer in {c for c in resolved if c is not None}
+            }
+            resolved = [None if c is None else finals[c] for c in resolved]
             with conn:
                 self._generate_merge_candidates_or_raise(conn, emitted_at, deferred)
+                if storage.merge_log_high_water(conn) != merges_before:
+                    self._apply_inherited_owner_assertions(conn, emitted_at)
 
         # Demote-revive sweep (D12): any resolved canonical that was soft-retired by demote
         # revives on a genuine re-appearance from ANY source; forgotten rows never revive.
@@ -699,11 +780,15 @@ class PeopleEngine(BaseEngine):
         # Chunked commits (first-run-critical-path D7): one transaction per
         # PROJECTION_COMMIT_BATCH replayed findings — same grain as the live assert path.
         deferred = resolution.DeferredSoftPairs()
+        # The log holds one finding per observation, so a record seen on several syncs is
+        # replayed several times. Its later copies are exact replays of the first.
+        run_outcomes: dict[str, str] = {}
         for chunk_start in range(0, len(rows), PROJECTION_COMMIT_BATCH):
             chunk = rows[chunk_start : chunk_start + PROJECTION_COMMIT_BATCH]
             with conn:
                 for row in chunk:
                     signal = cast(IdentitySignal, row["signal"])
+                    record_digest = storage.identity_signal_input_digest(signal)
                     canonical_id_str = resolution.process_signal(
                         conn,
                         signal,
@@ -711,7 +796,10 @@ class PeopleEngine(BaseEngine):
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
                         deferred=deferred,
+                        replay_of=run_outcomes.get(record_digest)
+                        or self._held_self_claim(conn, signal),
                     )
+                    run_outcomes[record_digest] = canonical_id_str
                     canonical_id_str = self._apply_owner_projection(
                         conn,
                         signal,
@@ -800,7 +888,6 @@ class PeopleEngine(BaseEngine):
 
         current_owner = storage.get_owner_id(conn)
         source_priority = _OWNER_SOURCE_PRIORITY.get(signal.source, 50)
-        high_trust = source_priority >= 80
         if current_owner is None:
             storage.set_owner(conn, canonical_id_str)
             logger.info(
@@ -816,20 +903,17 @@ class PeopleEngine(BaseEngine):
         if current_owner == canonical_id_str:
             return canonical_id_str
 
-        # A self-stamp's identifiers belong to the one owner. Fold the candidate into the
-        # established owner when the source is high-trust, OR when the candidate has no
-        # independent hard-key identity (a soft-only self-stamp like WhatsApp's owner_self).
-        # A soft-only candidate cannot be a distinct established person, so folding it is safe
-        # and keeps the owner a single canonical — never an orphan/ghost "self". Only a
-        # genuine hard-key ownership conflict (a low-trust source asserting an established
-        # distinct person is the owner) is held back and surfaced for review.
-        candidate_hard_keys = self._has_independent_hard_key(conn, canonical_id_str)
-        if high_trust or not candidate_hard_keys:
-            if storage.person_pair_blocked(conn, current_owner, canonical_id_str):
-                # Vetoes survive re-ingest: the owner said this record is not them (or undid
-                # this very fold), so a later self-signal never folds it back in.
-                logger.info("owner_fold_blocked_veto", extra={"source": signal.source})
-                return canonical_id_str
+        if storage.person_pair_blocked(conn, current_owner, canonical_id_str):
+            # Vetoes survive re-ingest: the owner said this record is not them (or undid
+            # this very fold), so a later self-signal neither folds it back in nor asks again.
+            logger.info("owner_fold_blocked_veto", extra={"source": signal.source})
+            return canonical_id_str
+
+        # A provider's self-stamp is a claim, not proof. The record folds into the established
+        # owner only on hard evidence: the stamp itself carries a hard identifier that the
+        # owner — and nobody else — holds. A soft-only marker, or a record with its own
+        # disjoint hard keys, is a question for the owner, whatever the source's trust.
+        if self._self_stamp_carries_owner_key(conn, signal, current_owner):
             merge_ops.execute_merge(
                 conn,
                 survivor_id=current_owner,
@@ -843,18 +927,13 @@ class PeopleEngine(BaseEngine):
                 fts_available=self._fts_available,
             )
             logger.info(
-                "owner_identity_merged" if high_trust else "owner_self_consolidated",
-                extra={
-                    "absorbed": canonical_id_str,
-                    "owner": current_owner,
-                    "source": signal.source,
-                    "soft_only": not candidate_hard_keys,
-                },
+                "owner_identity_merged",
+                extra={"absorbed": canonical_id_str, "owner": current_owner, "source": signal.source},
             )
             return current_owner
 
         logger.warning(
-            "owner_stamp_blocked_low_trust",
+            "owner_stamp_held_for_review",
             extra={
                 "candidate": canonical_id_str,
                 "source": signal.source,
@@ -891,20 +970,35 @@ class PeopleEngine(BaseEngine):
         return canonical_id_str
 
     @staticmethod
-    def _has_independent_hard_key(conn: sqlite3.Connection, canonical_id: str) -> bool:
-        """True if the canonical carries at least one hard-key identifier.
+    def _held_self_claim(conn: sqlite3.Connection, signal: IdentitySignal) -> str | None:
+        """Where this source's unproven self-stamp was parked before, if it was."""
+        if not signal.is_self:
+            return None
+        owner_id = storage.get_owner_id(conn)
+        return storage.held_self_claim(conn, owner_id, signal.source) if owner_id else None
 
-        A canonical with only soft-key identifiers (e.g. an ``owner_self`` marker) has no
-        independent identity that could make it a distinct established person, so it is safe to
-        fold into the owner. A hard-key identifier means the candidate stands on its own and a
-        low-trust self-claim against it is a genuine ownership conflict to surface, not merge.
+    @staticmethod
+    def _self_stamp_carries_owner_key(
+        conn: sqlite3.Connection, signal: IdentitySignal, owner_id: str
+    ) -> bool:
+        """True when the stamp carries a hard identifier held by the owner and nobody else.
+
+        Read as-of each identifier's own observation. A value with time-sliced ownership is
+        attribution-grade only and proves nothing here; a malformed value is no key at all.
         """
-        for ident in storage.get_identifiers_for_canonical(conn, canonical_id):
-            try:
-                itype = IdentifierType(str(ident["identifier_type"]))
-            except ValueError:
+        for ident in signal.identifiers:
+            norm_val = normalize(ident)
+            type_str = ident.identifier_type.value
+            if (
+                MERGE_TIER[ident.identifier_type] != "hard"
+                or not is_usable_key(type_str, norm_val)
+                or storage.value_has_sliced_ownership(conn, type_str, norm_val)
+            ):
                 continue
-            if MERGE_TIER.get(itype) == "hard":
+            holder = storage.lookup_identifier(
+                conn, type_str, norm_val, as_of=iso_utc(ident.observed_at)
+            )
+            if holder == owner_id:
                 return True
         return False
 
@@ -929,8 +1023,11 @@ class PeopleEngine(BaseEngine):
                 )
             except Exception as exc:
                 logger.debug(
-                    "skipped malformed owner projection seed identifier",
-                    extra={"row": dict(row), "error": str(exc)},
+                    "owner_seed_identifier_skipped",
+                    extra={
+                        "identifier_type": str(row["identifier_type"]),
+                        "error_type": type(exc).__name__,
+                    },
                 )
         if not identifiers:
             return
@@ -1114,7 +1211,7 @@ class PeopleEngine(BaseEngine):
         if target.canonical_id and storage.is_live_person(conn, target.canonical_id):
             return target.canonical_id
         if target.email:
-            norm_email = target.email.strip().lower()
+            norm_email = normalize_email(target.email)
             existing = storage.lookup_identifier(conn, "email", norm_email, as_of=now_str)
             if existing is not None and storage.is_live_person(conn, existing):
                 return existing
@@ -1138,10 +1235,12 @@ class PeopleEngine(BaseEngine):
 
     @log_boundary
     def resolve(self, identifier: RawIdentifier) -> CanonicalID | None:
-        """Exact typed-identifier lookup. Returns None if no match found."""
-        conn = self._conn_or_raise()
-        from universal_contacts.normalization import normalize
+        """Exact typed-identifier lookup. Returns None if no match found.
 
+        A forgotten holder is no match: public resolution never exposes a tombstoned person
+        or their id. ``is_forgotten_identifier`` is the tombstone-aware suppression check.
+        """
+        conn = self._conn_or_raise()
         norm_val = normalize(identifier)
         # As-of the observation's own moment (time-sliced-identifier-ownership): a meeting from
         # before a recorded transfer resolves to the prior holder; a present-tense question
@@ -1149,7 +1248,7 @@ class PeopleEngine(BaseEngine):
         cid = storage.lookup_identifier(
             conn, identifier.identifier_type.value, norm_val, as_of=iso_utc(identifier.observed_at)
         )
-        if cid is None:
+        if cid is None or storage.is_person_forgotten(conn, cid):
             return None
         return CanonicalID(value=_uuid_from_str(cid))
 
@@ -1173,15 +1272,13 @@ class PeopleEngine(BaseEngine):
     def resolve_batch(self, identifiers: list[RawIdentifier]) -> dict[str, CanonicalID]:
         """Batch exact lookup. Returns map of normalized_value -> CanonicalID for matches."""
         conn = self._conn_or_raise()
-        from universal_contacts.normalization import normalize
-
         result: dict[str, CanonicalID] = {}
         for ident in identifiers:
             norm_val = normalize(ident)
             cid = storage.lookup_identifier(
                 conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
             )
-            if cid:
+            if cid and not storage.is_person_forgotten(conn, cid):
                 result[norm_val] = CanonicalID(value=_uuid_from_str(cid))
         return result
 
@@ -1482,7 +1579,7 @@ class PeopleEngine(BaseEngine):
         """
         conn = self._conn_or_raise()
         person = storage.get_person(conn, str(canonical_id.value))
-        if person is None or not person.get("is_active", 1):
+        if person is None or not storage.is_live_person(conn, str(canonical_id.value)):
             return None
         identifiers = self._load_identifiers(conn, person["id"])
         return PersonSummary(
@@ -1577,8 +1674,14 @@ class PeopleEngine(BaseEngine):
         forgotten person cannot resurrect them. Reuses the pure resolve + is_forgotten predicate
         (the identifiers table is itself the suppression set).
         """
-        cid = self.resolve(identifier)
-        return cid is not None and self.is_forgotten(cid)
+        conn = self._conn_or_raise()
+        holder = storage.lookup_identifier(
+            conn,
+            identifier.identifier_type.value,
+            normalize(identifier),
+            as_of=iso_utc(identifier.observed_at),
+        )
+        return holder is not None and storage.is_person_forgotten(conn, holder)
 
     @log_boundary
     def get_forgotten(self) -> list[ForgetRecord]:
@@ -1961,16 +2064,22 @@ class PeopleEngine(BaseEngine):
         """
         conn = self._conn_or_raise()
         now_str = (now or self._get_now_dt()).isoformat()
-        assertions = storage.get_entity_kind_assertions(conn)
-        counts = {"scanned": 0, "owner_asserted": 0, "organization": 0, "service": 0}
+        counts = {
+            "scanned": 0, "owner_asserted": 0, "organization": 0, "service": 0,
+            "held_for_review": 0,
+        }
         with conn:
+            counts["held_for_review"] = self._apply_inherited_owner_assertions(conn, now_str)
+            # An assertion made on a person since merged away counts for the survivor.
+            assertions, _held = storage.effective_entity_kind_assertions(conn)
             for person in storage.list_persons_for_classification(conn):
                 counts["scanned"] += 1
                 person_id = str(person["id"])
-                asserted = assertions.get(person_id)
+                asserted, inherited = assertions.get(person_id, (None, False))
                 if asserted is not None:
-                    if person["entity_kind"] != asserted or person["entity_kind_source"] != "owner":
-                        storage.set_person_entity_kind(conn, person_id, asserted, "owner", now_str)
+                    stamp = "owner_lineage" if inherited else "owner"
+                    if person["entity_kind"] != asserted or person["entity_kind_source"] != stamp:
+                        storage.set_person_entity_kind(conn, person_id, asserted, stamp, now_str)
                     counts["owner_asserted"] += 1
                     continue
                 if person["entity_kind_source"] == "owner":
@@ -1989,6 +2098,82 @@ class PeopleEngine(BaseEngine):
                     )
         logger.info("entity_kinds_reclassified", extra=dict(counts))
         return counts
+
+    def _apply_inherited_owner_assertions(self, conn: sqlite3.Connection, now: str) -> int:
+        """Make the owner's assertions on absorbed people count for their survivor.
+
+        A preferred-name correction or entity-kind assertion stays attached to the id it was
+        made on. The survivor takes an unopposed one; a disagreement inside the lineage is
+        held (nothing is applied, and what an earlier pass applied is withdrawn); when the
+        lineage stops asserting — an undo — the survivor gets back exactly what it had.
+        Every change is an audit row, which is also the record of the value to restore.
+        Returns how many people have assertions held for review.
+        """
+        held_people: set[str] = set()
+        for person_id in storage.inherited_name_targets(conn):
+            name, inherited, held = storage.effective_owner_preferred_name(conn, person_id)
+            if held:
+                held_people.add(person_id)
+            if not storage.is_live_person(conn, person_id):
+                continue
+            current = str((storage.get_person(conn, person_id) or {})["preferred_name"])
+            standing = storage.standing_inherited(conn, person_id, "inherited_name")
+            if inherited and name is not None and name != current:
+                self._record_inherited(conn, person_id, "inherited_name", current, name, now)
+                storage.update_preferred_name(conn, person_id, name)
+            elif name is None and standing is not None and current == standing[1]:
+                self._record_inherited(
+                    conn, person_id, "inherited_name_withdrawn", current, standing[0], now
+                )
+                storage.update_preferred_name(conn, person_id, standing[0])
+            else:
+                continue
+            storage.refresh_fts_for_person(conn, person_id, self._fts_available)
+
+        applied, held_kinds = storage.effective_entity_kind_assertions(conn)
+        held_people |= held_kinds
+        for person_id, (kind, inherited) in applied.items():
+            stamp = storage.entity_kind_stamp(conn, person_id)
+            if (
+                inherited
+                and storage.is_live_person(conn, person_id)
+                and stamp != (kind, "owner_lineage")
+            ):
+                self._record_inherited(
+                    conn, person_id, "inherited_entity_kind", json.dumps(stamp), kind, now
+                )
+                storage.set_person_entity_kind(conn, person_id, kind, "owner_lineage", now)
+        for person_id in storage.persons_with_entity_kind_source(conn, "owner_lineage"):
+            if applied.get(person_id, ("", False))[1]:
+                continue
+            # The lineage no longer asserts it: the row gets back the stamp it had before.
+            stamp_now = storage.entity_kind_stamp(conn, person_id)
+            before = storage.standing_inherited(conn, person_id, "inherited_entity_kind")
+            kind_before, source_before = json.loads((before or ('["person", null]', ""))[0])
+            self._record_inherited(
+                conn, person_id, "inherited_entity_kind_withdrawn", stamp_now[0], kind_before, now
+            )
+            storage.restore_entity_kind_stamp(conn, person_id, kind_before, source_before)
+        if held_people:
+            logger.warning("owner_assertions_held_for_review", extra={"people": len(held_people)})
+        return len(held_people)
+
+    @staticmethod
+    def _record_inherited(
+        conn: sqlite3.Connection, person_id: str, kind: str, old: str, new: str, now: str
+    ) -> None:
+        storage.write_correction(
+            conn,
+            correction_type=kind,
+            entity_canonical_id=person_id,
+            reason="owner assertion read through merge lineage",
+            source="merge_lineage",
+            now=now,
+            field="entity_kind" if "entity_kind" in kind else "preferred_name",
+            old_value=old,
+            new_value=new,
+            corrected_by="system",
+        )
 
     def classification_watermark(self) -> str:
         """Entity-kind state watermark — changes whenever any reclassification lands."""
@@ -2026,8 +2211,6 @@ class PeopleEngine(BaseEngine):
                 f"Person not found or inactive: {person_id}",
                 details={"canonical_id": person_id},
             )
-        from universal_contacts.normalization import normalize
-
         if identifier_type == IdentifierType.phone_e164:
             parsed = normalize_phone_e164(identifier_value, default_region=self.default_phone_region)
             if parsed is None:
@@ -2040,7 +2223,27 @@ class PeopleEngine(BaseEngine):
             observed_at=self._get_now_dt(),
         )
         norm_val = normalize(raw_ident)
+        if not is_usable_key(str(identifier_type), norm_val):
+            raise PeopleError(
+                "That value is not a usable identifier of this type. Nothing was changed.",
+                details={
+                    "step": "add_identifier",
+                    "identifier_type": str(identifier_type),
+                    "user_action": "Check the value for typos (an email needs a full "
+                    "address such as name@example.com) and try again.",
+                },
+            )
         holder = storage.open_identifier_holder(conn, identifier_type, norm_val)
+        if holder is not None and storage.is_person_forgotten(conn, holder):
+            # The value stays bound to the tombstone; the forgotten person is never named.
+            raise IdentifierConflictError(
+                "This identifier belongs to someone you asked to forget. Nothing was changed.",
+                details={
+                    "step": "add_identifier",
+                    "user_action": "To use it again, unforget that person first (list the "
+                    "forgotten people, then unforget); otherwise leave it off this person.",
+                },
+            )
         if holder is not None and holder != person_id:
             raise IdentifierConflictError(
                 "Another person already has this identifier. Nothing was changed.",
@@ -2484,6 +2687,9 @@ class PeopleEngine(BaseEngine):
             identifier_type.value if hasattr(identifier_type, "value") else str(identifier_type)
         )
         canonical = storage.lookup_identifier(conn, type_str, normalized, as_of=iso_utc(now))
+        if canonical is not None and storage.is_person_forgotten(conn, canonical):
+            # A forgotten holder is no match, and their value activates nothing.
+            return {"canonical_id": None, "matched": "none", "activated_card_ids": []}
         if canonical is not None:
             with conn:
                 # A demoted person re-appearing revives (D12); forgotten rows stay suppressed.
@@ -2525,7 +2731,6 @@ class PeopleEngine(BaseEngine):
         Distinct from the ``identifier_remove`` CORRECTION, which retracts a wrong claim and
         deletes the row. Idempotent; audited as ``identifier_release``.
         """
-        from universal_contacts.normalization import normalize
         from universal_contacts.schemas.identifier_ownership import iso_instant
         from universal_contacts.schemas.identity import RawIdentifier as _RI
 
@@ -2619,8 +2824,6 @@ class PeopleEngine(BaseEngine):
                     "user_action": "Pick an existing person as the new holder.",
                 },
             )
-        from universal_contacts.normalization import normalize
-
         probe = _RI(identifier_type=identifier_type, value=value, source=source, observed_at=now)
         normalized = normalize(probe)
         prior_holder = storage.lookup_identifier(
@@ -3181,6 +3384,8 @@ class PeopleEngine(BaseEngine):
                     new_value=event.event_id,
                 )
 
+        with conn:
+            self._apply_inherited_owner_assertions(conn, now)
         logger.info(
             "persons_merged",
             extra={
@@ -3271,6 +3476,7 @@ class PeopleEngine(BaseEngine):
                 now=self._get_now(),
                 fts_available=self._fts_available,
             )
+            self._apply_inherited_owner_assertions(conn, self._get_now())
         logger.info(
             "merge_undone",
             extra={
@@ -3669,7 +3875,10 @@ class PeopleEngine(BaseEngine):
             return self._summaries_for_ids(conn, [row[0] for row in rows])
         except sqlite3.OperationalError as exc:
             # Still a degradation worth seeing (RZI-007) — carry WHY, never a bare event name.
-            logger.warning("FTS5 search failed, falling back to LIKE", extra={"error": str(exc)})
+            logger.warning(
+                "FTS5 search failed, falling back to LIKE",
+                extra={"error_type": type(exc).__name__},
+            )
             return self._search_like(conn, query, limit)
 
     def _search_like(self, conn: sqlite3.Connection, query: str, limit: int) -> list[PersonSummary]:
@@ -3752,8 +3961,11 @@ class PeopleEngine(BaseEngine):
                 )
             except Exception as exc:
                 logger.debug(
-                    "skipped malformed identifier row",
-                    extra={"row": dict(row), "error": str(exc)},
+                    "identifier_row_skipped",
+                    extra={
+                        "identifier_type": str(row["identifier_type"]),
+                        "error_type": type(exc).__name__,
+                    },
                 )
         return result
 
@@ -3772,12 +3984,15 @@ def _split_seed_name(
     """
     if not identifier_ids:
         return None
-    marks = ",".join("?" * len(identifier_ids))
-    rows = conn.execute(
-        f"SELECT value FROM identifiers WHERE canonical_id = ? AND seq IN ({marks})",
-        (canonical_id, *identifier_ids),
-    ).fetchall()
-    values = [str(r[0]) for r in rows if r[0]]
+    values: list[str] = []
+    for chunk in storage.in_chunks(identifier_ids):
+        marks = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            "SELECT seq, value FROM identifiers "
+            f"WHERE canonical_id = ? AND seq IN ({marks}) ORDER BY seq",
+            (canonical_id, *chunk),
+        ).fetchall()
+        values.extend(str(r[1]) for r in rows if r[1])
     if not values:
         return None
     opaque = [v for v in values if is_opaque_identity_name(v)]

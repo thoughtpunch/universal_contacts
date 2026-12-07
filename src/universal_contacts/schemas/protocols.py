@@ -42,17 +42,31 @@ class PersonResolver(Protocol):
     - resolve() / resolve_batch(): exact typed-identifier lookup (email, phone, slack_uid).
       Deterministic — one typed identifier maps to at most one canonical person.
       Returns None if not found. Raises AmbiguousMergeError if the store is inconsistent.
+      A FORGOTTEN holder is also answered with None (their id is never exposed), so None
+      means "no person you may see", not "unknown". Before treating None as a new person,
+      call is_forgotten_identifier(): True means the value is suppressed and must not be
+      used to create, re-activate, or attach to anyone.
     - search(): fuzzy name/text lookup returning ranked candidates.
       Use this when the caller has a display name ("Scott") rather than a typed identifier.
       Callers must choose among results — the engine never auto-selects on ambiguous names.
     """
 
     def resolve(self, identifier: RawIdentifier) -> CanonicalID | None:
-        """Exact typed-identifier lookup. Returns None if no match found."""
+        """Exact typed-identifier lookup. Returns None if no match found.
+
+        Also returns None when the holder is forgotten. None therefore does not prove the
+        identifier is unknown: a caller about to create a person for it MUST first check
+        ``is_forgotten_identifier(identifier)`` and create nothing when that is True.
+        """
         ...
 
     def resolve_batch(self, identifiers: list[RawIdentifier]) -> dict[str, CanonicalID]:
-        """Batch exact lookup. Returns map of identifier.value -> CanonicalID for matches."""
+        """Batch exact lookup. Returns map of normalized value -> CanonicalID for matches.
+
+        A forgotten holder's identifier is omitted, exactly like an unknown one. A missing
+        key does not prove the identifier is unknown: check ``is_forgotten_identifier()``
+        before treating it as a new person.
+        """
         ...
 
     def get_person(self, canonical_id: CanonicalID) -> PersonSummary | None:
@@ -75,8 +89,9 @@ class PersonResolver(Protocol):
     # ── person-forget predicate (RZI-022) — the ONE forgotten reader ───────────────
     # Every derivation channel + read choke-point consults THESE, never a local
     # `WHERE forgotten_at` filter of its own (RZI-012 single read-model). `resolve()`
-    # stays pure (returns the canonical for joins/provenance); suppression is this
-    # separate explicit predicate, never masquerading as `counterparty_unresolved`.
+    # and `resolve_batch()` answer None / omit the key for a forgotten holder, so a consumer
+    # tells "forgotten" from "unknown" ONLY through `is_forgotten_identifier()` — it must
+    # ask before creating a person for an unresolved identifier.
 
     def is_forgotten(self, canonical_id: CanonicalID) -> bool:
         """True when the owner has forgotten this canonical identity (tombstone present).
@@ -93,8 +108,10 @@ class PersonResolver(Protocol):
     def is_forgotten_identifier(self, identifier: RawIdentifier) -> bool:
         """True when a raw identifier is in the forget suppression set.
 
-        Consulted pre-resolution so a re-sync that re-observes the same handle/email/phone under
-        a *fresh* canonical id cannot resurrect a forgotten person.
+        The tombstone-aware counterpart of ``resolve()``, which answers None for a forgotten
+        holder. Consult it whenever ``resolve()`` is None and the caller would otherwise
+        create a person, so a re-observed handle/email/phone cannot resurrect a forgotten
+        person under a fresh canonical id.
         """
         ...
 

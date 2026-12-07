@@ -16,6 +16,50 @@ from universal_contacts.schemas.phone import normalize_phone_e164
 # are the same delivery address.
 _GMAIL_DOMAINS = frozenset({"gmail.com", "googlemail.com"})
 
+#: Every identifier type that carries an email address. An address is one mailbox whichever
+#: system observed it, so the whole family shares ONE normalizer (:func:`normalize_email`).
+EMAIL_FAMILY_TYPES: frozenset[IdentifierType] = frozenset(
+    {
+        IdentifierType.email,
+        IdentifierType.slack_email,
+        IdentifierType.zoom_email,
+        IdentifierType.calendar_email,
+    }
+)
+_EMAIL_FAMILY_VALUES = frozenset(member.value for member in EMAIL_FAMILY_TYPES)
+
+
+# One "@", a non-empty local part, and a dotted domain with no empty label or whitespace.
+_EMAIL_KEY_RE = re.compile(r"[^@\s]+@[^@\s.]+(\.[^@\s.]+)+")
+
+# Fillers a source writes when it has no value. None of them identifies anyone.
+_PLACEHOLDER_KEYS = frozenset(
+    {"unknown", "none", "null", "nil", "n/a", "na", "undefined", "-", "?"}
+)
+
+
+def is_usable_key(identifier_type: str, normalized: str) -> bool:
+    """Whether a normalized value is fit to be an identity key at all.
+
+    The shared ingest and lookup boundary: a value that fails here is neither looked up nor
+    attached, whatever its declared type — a provider that sends ``email="unknown"`` for
+    every sender it could not read has not observed one shared mailbox. An email-family key
+    must be a well-formed address; every other key must be a real value, not a filler.
+    """
+    if identifier_type in _EMAIL_FAMILY_VALUES:
+        return _EMAIL_KEY_RE.fullmatch(normalized) is not None
+    return bool(normalized.strip()) and normalized.strip().lower() not in _PLACEHOLDER_KEYS
+
+
+def current_key(identifier_type: str, stored_key: str) -> str:
+    """A stored normalized key as today's normalizer writes it.
+
+    Append-only audit rows (owner removals, releases, transfers) keep the key that was current
+    when they were written. An email-family key recorded by the older lowercase-only rule is
+    read back through :func:`normalize_email`, which is idempotent on a key it produced.
+    """
+    return normalize_email(stored_key) if identifier_type in _EMAIL_FAMILY_VALUES else stored_key
+
 
 def normalize_email(email: str) -> str:
     """Return the canonical form of an email address.
@@ -57,15 +101,8 @@ def normalize(identifier: RawIdentifier) -> str:
 def normalize_identifier_value(itype: IdentifierType, value: str) -> str:
     """Normalize an identifier value without requiring an observation."""
 
-    if itype == IdentifierType.email:
+    if itype in EMAIL_FAMILY_TYPES:
         return normalize_email(value)
-
-    if itype in (
-        IdentifierType.zoom_email,
-        IdentifierType.slack_email,
-        IdentifierType.calendar_email,
-    ):
-        return value.strip().lower()
 
     if itype == IdentifierType.phone_e164:
         # The single canonical normalizer (phonenumbers-backed): storage and every provider

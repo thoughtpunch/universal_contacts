@@ -32,7 +32,7 @@ import universal_contacts.merge as merge_ops
 from universal_contacts import matching, storage
 from universal_contacts.name_normalization import normalize_name_for_scoring
 from universal_contacts.name_utils import best_preferred_name
-from universal_contacts.normalization import normalize
+from universal_contacts.normalization import is_usable_key, normalize
 from universal_contacts.public_domains import public_mail_domains
 from universal_contacts.schemas.evidence import IdentitySignal
 from universal_contacts.schemas.identity import (
@@ -875,15 +875,17 @@ def generate_name_collision_merge_candidates(
     return summary
 
 
-def _is_same_record(
+def _still_holds_record(
     conn: sqlite3.Connection,
     existing_id: str,
     normalized_pairs: list[tuple[RawIdentifier, str]],
-    person_name: str,
 ) -> bool:
-    """True when the signal IS a record this person already holds: every identifier it
-    carries is theirs and its name is one they are already known by. Re-observing a record
-    changes no membership, so it resolves to its holder instead of minting a duplicate."""
+    """True when ``existing_id`` still holds every identifier of a record it was projected from.
+
+    Guards the replay of a soft-only observation: its earlier projection answers again only
+    while that person still carries all of the record's values. Agreement on soft values is
+    never, by itself, record identity — the caller must already know this is a replay.
+    """
     held = _identifier_key_set(conn, existing_id)
     incoming = {
         _identifier_review_key(
@@ -891,13 +893,7 @@ def _is_same_record(
         )
         for ident, normalized in normalized_pairs
     }
-    if not incoming <= held:
-        return False
-    person = storage.get_person(conn, existing_id) or {}
-    known_names = {str(person.get("preferred_name") or "")} | {
-        str(v["variant"]) for v in storage.get_name_variants(conn, existing_id)
-    }
-    return person_name in known_names
+    return incoming <= held
 
 
 def resolve_soft_matches(
@@ -909,22 +905,27 @@ def resolve_soft_matches(
     now: str,
     fts_available: bool = True,
     deferred: DeferredSoftPairs | None = None,
+    replay_of: str | None = None,
 ) -> str:
     """A signal that shares only SOFT keys with existing people. Never attaches, never merges.
 
     A soft key (an organisation, a URL, an iMessage handle) is shared by many people, so it
-    cannot say who a signal belongs to. Unless the signal is a record one of the holders
-    already has (``_is_same_record``), it becomes a NEW person, and each holder is scored
-    against it by the probabilistic matcher — using the signal's own identifiers, since the
-    shared key stays with its holder. Pairs at or above the review threshold are queued for
-    the owner; vetoed pairs are never queued. No model call happens here.
+    cannot say who a signal belongs to — not even together with a matching name, which two
+    providers' different records can share. The signal becomes a NEW person, and each holder
+    is scored against it by the probabilistic matcher — using the signal's own identifiers,
+    since the shared key stays with its holder. Pairs at or above the review threshold are
+    queued for the owner; vetoed pairs are never queued. No model call happens here.
 
     Inside a batch the pairs are only collected (``deferred``) and scored once the batch is
     in; called on its own, the signal is scored at once against the store as it stands.
+
+    The one exception is an exact replay: ``replay_of`` is the person this very observation
+    was projected to before (the caller's projection log says so). It answers again while
+    that person still holds the record's values, so re-resolving a stale cache row does not
+    mint a duplicate.
     """
-    for existing_id in unique_soft:
-        if _is_same_record(conn, existing_id, normalized_pairs, person_name):
-            return existing_id
+    if replay_of in unique_soft and _still_holds_record(conn, replay_of, normalized_pairs):
+        return replay_of
 
     new_person_id = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
     signal_evidence = _signal_evidence(signal, normalized_pairs, person_name)
@@ -1016,15 +1017,20 @@ def _quarantine_disputed_identifiers(
     claimants: list[str],
     now: str,
     fts_available: bool,
+    source: str,
 ) -> str | None:
     """Move a multi-claimed identifier to a neutral cardless holder (the address entity).
 
     A value claimed by two incompatible Contacts cards (a household address, a reassigned
-    corporate address, a shared line) is proof of NEITHER person. The disputed identifier
-    rows are repointed to a neutral stub person named by the value, and canonical-level veto
-    pairs pin the stub against each claimant so a later bare re-observation can never fold it
-    back into an arbitrary claimant. Returns the stub id, or ``None`` when the signal shares
-    nothing with the claimants.
+    corporate address, a shared line) is proof of NEITHER person. Its CURRENT tenure (the
+    open rows) is repointed to a neutral stub person named by the value, and canonical-level
+    veto pairs pin the stub against each claimant so a later bare re-observation can never
+    fold it back into an arbitrary claimant. Returns the stub id, or ``None`` when the signal
+    shares nothing with the claimants.
+
+    History is never rewritten: a closed tenure is someone's recorded past ownership and
+    stays exactly as it is. Each open row moves on its own (rowcount-verified) and leaves an
+    ``identifier_quarantine`` audit row naming who held it and where it went.
     """
     claimant_values: dict[str, set[str]] = {
         cid: {
@@ -1053,20 +1059,29 @@ def _quarantine_disputed_identifiers(
         else:
             types = (ident.identifier_type.value,)
         placeholders = ",".join("?" for _ in types)
-        holders = [
-            str(r[0])
-            for r in conn.execute(
-                "SELECT DISTINCT canonical_id FROM identifiers "
-                f"WHERE normalized_value = ? AND identifier_type IN ({placeholders})",
-                (norm, *types),
-            ).fetchall()
-        ]
-        conn.execute(
-            "UPDATE identifiers SET canonical_id = ? "
-            f"WHERE normalized_value = ? AND identifier_type IN ({placeholders})",
-            (stub_id, norm, *types),
-        )
-        touched.update(holders)
+        open_rows = conn.execute(
+            "SELECT seq, canonical_id, identifier_type FROM identifiers "
+            f"WHERE normalized_value = ? AND identifier_type IN ({placeholders}) "
+            "AND valid_until IS NULL ORDER BY seq",
+            (norm, *types),
+        ).fetchall()
+        for seq, holder, identifier_type in open_rows:
+            storage.move_identifier_row(
+                conn, int(seq), str(holder), stub_id, now, step="quarantine_disputed_identifier"
+            )
+            storage.write_correction(
+                conn,
+                correction_type="identifier_quarantine",
+                entity_canonical_id=str(holder),
+                entity_b_canonical_id=stub_id,
+                reason="disputed shared identifier",
+                source=source,
+                now=now,
+                field=str(identifier_type),
+                old_value=norm,
+                corrected_by="system",
+            )
+            touched.add(str(holder))
     for cid in set(claimants) | touched:
         if cid != stub_id:
             storage.veto_pair(conn, stub_id, cid, "disputed shared identifier", now)
@@ -1088,17 +1103,22 @@ def _resolve_blocked_hard(
     new_contact_ids: list[str],
     now: str,
     fts_available: bool,
+    contested_key: bool = False,
 ) -> str | None:
-    """Resolve a hard-key match set that contains a vetoed or card-ambiguous link.
+    """Resolve a hard-key match set that contains a vetoed, card-ambiguous or contested link.
 
     Returns ``None`` when nothing is blocked (caller proceeds with the normal hard-key
-    absorb/merge). Otherwise NO merge happens at all; the ambiguity is queued as a reviewable
-    ``merge_candidates`` row (never silent); a card-ambiguous SHARED identifier is quarantined
-    onto a neutral address-entity stub (so relationship attribution never picks an arbitrary
-    claimant — ID-011/ID-016); and the signal attaches to:
+    absorb/merge). Otherwise — an owner veto, two incompatible Contacts cards, or ONE key
+    answering for several people (``contested_key``) — NO merge happens at all and no
+    existing membership moves. Every pair involved is queued as a reviewable
+    ``merge_candidates`` row (never silent; a vetoed pair is never re-proposed); a
+    card-ambiguous SHARED identifier is quarantined onto a neutral address-entity stub (so
+    relationship attribution never picks an arbitrary claimant — ID-011/ID-016); and the
+    signal attaches to:
       1. the canonical sharing the signal's own ``apple_contact_id`` (its own card), else
-      2. a NEW person when the signal carries its own card (the second household card), else
-      3. an existing CARDLESS matched canonical (the shared-address stub), else a new person.
+      2. a NEW stand-alone person — never an arbitrary claimant.
+    Either way only the values nobody else holds are attached: a contested key stays with
+    its holders (``insert_identifier`` records nothing for a value that is already held).
     """
     infos: dict[str, dict[str, Any]] = {}
     for cid in unique_hard:
@@ -1133,7 +1153,7 @@ def _resolve_blocked_hard(
         if reason is not None:
             signal_blocked[cid] = reason
 
-    if not blocked_pairs and not signal_blocked:
+    if not blocked_pairs and not signal_blocked and not contested_key:
         return None
 
     # A card-ambiguous shared identifier is proof of neither claimant — quarantine it to a
@@ -1142,7 +1162,7 @@ def _resolve_blocked_hard(
     quarantine_stub: str | None = None
     if ambiguous_claimants and new_contact_ids:
         quarantine_stub = _quarantine_disputed_identifiers(
-            conn, normalized_pairs, ambiguous_claimants, now, fts_available
+            conn, normalized_pairs, ambiguous_claimants, now, fts_available, signal.source
         )
 
     exact = next(
@@ -1153,20 +1173,8 @@ def _resolve_blocked_hard(
         merge_ops.add_identifiers_from_signal(
             conn, target, signal, normalized_pairs, now, fts_available
         )
-    elif new_contact_ids:
-        target = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
     else:
-        cardless = next(
-            (cid for cid in unique_hard if not infos[cid]["cards"] and cid not in signal_blocked),
-            None,
-        )
-        if cardless is not None:
-            target = cardless
-            merge_ops.add_identifiers_from_signal(
-                conn, target, signal, normalized_pairs, now, fts_available
-            )
-        else:
-            target = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
+        target = _create_person(conn, signal, normalized_pairs, person_name, now, fts_available)
 
     if quarantine_stub is not None and quarantine_stub != target:
         # Pin the neutral holder against the NEW claimant too — a later re-observation of the
@@ -1191,17 +1199,24 @@ def _resolve_blocked_hard(
             },
         )
 
-    for id_a, id_b, reason in blocked_pairs:
+    pair_reasons = {frozenset((id_a, id_b)): reason for id_a, id_b, reason in blocked_pairs}
+    if contested_key:
+        # One key, several holders: every pair of claimants is a question, blocked or not.
+        for id_a, id_b in combinations(unique_hard, 2):
+            pair_reasons.setdefault(frozenset((id_a, id_b)), "contested_key")
+    for id_a, id_b in combinations(unique_hard, 2):
+        reason = pair_reasons.get(frozenset((id_a, id_b)), "veto")
         if reason == "veto":
-            continue  # explicitly rejected — do not re-propose what the owner rejected
+            continue  # unblocked, or explicitly rejected — never re-propose a rejection
         _queue(
             id_a,
             id_b,
             reason,
             sorted(set(infos[id_a]["shared_types"]) | set(infos[id_b]["shared_types"])),
         )
-    for cid, reason in signal_blocked.items():
-        if reason == "veto" or cid == target:
+    for cid in unique_hard:
+        reason = signal_blocked.get(cid, "contested_key" if contested_key else "veto")
+        if reason == "veto" or target in unique_hard:
             continue
         _queue(cid, target, reason, infos[cid]["shared_types"])
 
@@ -1224,12 +1239,81 @@ def process_signal(
     fts_available: bool = False,
     relationship_context_reader: Any | None = None,
     deferred: DeferredSoftPairs | None = None,
+    replay_of: str | None = None,
+) -> str:
+    """Resolve one signal to its canonical, then raise any name-stub review question.
+
+    Must be called inside a transaction, and NEVER makes a model or network call
+    (first-run-critical-path D3). No score, however high, attaches or merges.
+    ``relationship_context_reader`` is accepted for call compatibility and ignored.
+    ``replay_of`` is the person this exact observation was projected to earlier, when the
+    caller's projection log knows one — see :func:`resolve_soft_matches`.
+    """
+    canonical_id_str = _resolve_signal(
+        conn, signal, now, fts_available, deferred=deferred, replay_of=replay_of
+    )
+    _queue_name_stub_candidates(conn, signal, canonical_id_str, now)
+    return canonical_id_str
+
+
+def _queue_name_stub_candidates(
+    conn: sqlite3.Connection,
+    signal: IdentitySignal,
+    canonical_id_str: str,
+    now: str,
+) -> None:
+    """Ask the owner about people NAMED by a raw handle this signal carries as an identifier.
+
+    A person whose only name is a raw handle (a Slack ``U0…`` minted while the provider's auth
+    was incomplete) may be the identity that handle belongs to — but a display name stores no
+    provider namespace or account key, so equality with it proves nothing and never joins the
+    hard-match set. The pair goes to review instead; an owner veto still wins. A value whose
+    ownership is time-sliced is skipped: someone named by a transferred address is its prior
+    holder, already known to be a different person.
+    """
+    stubs: list[str] = []
+    for ident in signal.identifiers:
+        if MERGE_TIER[ident.identifier_type] != "hard" or not is_opaque_identity_name(ident.value):
+            continue
+        if storage.value_has_sliced_ownership(
+            conn, ident.identifier_type.value, normalize_identifier(ident)
+        ):
+            continue
+        stubs.extend(storage.lookup_opaque_name_stubs(conn, ident.value))
+    stubs = [
+        stub
+        for stub in dict.fromkeys(stubs)
+        if stub != canonical_id_str and not storage.is_person_forgotten(conn, stub)
+    ]
+    if not stubs:
+        return
+    context = match_context(conn)
+    for stub in stubs:
+        queue_scored_pair(
+            conn,
+            context,
+            canonical_id_str,
+            stub,
+            now,
+            producer="opaque_name_stub",
+            force=True,
+            extra={"source": "opaque_name_stub", "match_type": "name_equals_identifier"},
+        )
+
+
+def _resolve_signal(
+    conn: sqlite3.Connection,
+    signal: IdentitySignal,
+    now: str,
+    fts_available: bool,
+    *,
+    deferred: DeferredSoftPairs | None,
+    replay_of: str | None,
 ) -> str:
     """Main per-signal dispatch. Returns canonical_id string.
 
-    Must be called inside a transaction, and NEVER makes a model or network call
-    (first-run-critical-path D3): soft matches are PARKED as pending merge candidates — the
-    resolve path holds no model handle. No score, however high, attaches or merges.
+    Soft matches are PARKED as pending merge candidates — the resolve path holds no model
+    handle. ``replay_of`` is consulted only on the soft-key path.
 
     Routing:
     1. Normalize all identifiers.
@@ -1239,9 +1323,21 @@ def process_signal(
        producer and can only ever reach the review queue.
     5. After resolving canonical, extract and record name variant.
     """
+    observed_pairs = [(ident, normalize_identifier(ident)) for ident in signal.identifiers]
+    # The shared ingest boundary: a malformed value (an "email" that is not an address, a
+    # filler account id) is neither looked up nor attached. The observation stays, as
+    # evidence, in the append-only candidate log this signal was just written to.
     normalized_pairs: list[tuple[RawIdentifier, str]] = [
-        (ident, normalize_identifier(ident)) for ident in signal.identifiers
+        (ident, norm_val)
+        for ident, norm_val in observed_pairs
+        if is_usable_key(ident.identifier_type.value, norm_val)
     ]
+    if len(normalized_pairs) != len(observed_pairs):
+        held = [i.identifier_type.value for i, v in observed_pairs if (i, v) not in normalized_pairs]
+        logger.info(
+            "malformed_identifiers_held",
+            extra={"count": len(held), "identifier_types": sorted(set(held)), "source": signal.source},
+        )
 
     hard_pairs = [(i, v) for i, v in normalized_pairs if MERGE_TIER[i.identifier_type] == "hard"]
     soft_pairs = [(i, v) for i, v in normalized_pairs if MERGE_TIER[i.identifier_type] == "soft"]
@@ -1249,6 +1345,7 @@ def process_signal(
     # ── Hard-key path ──────────────────────────────────
     hard_matched: list[str] = []
     attribution_matched: list[str] = []
+    contested_key = False
     for ident, norm_val in hard_pairs:
         # Time-sliced ownership: a value that has provably changed hands is ATTRIBUTION-grade
         # only. It still resolves as-of the observation's instant — a signal whose only key is
@@ -1265,10 +1362,13 @@ def process_signal(
         if ident.identifier_type.value in storage._EMAIL_IDENTIFIER_TYPES:
             # Email is email — match across all email identifier types.
             # Returns a list because the same address can live under different types
-            # across two canonical IDs (split-record case); all are hard-key matches.
-            hard_matched.extend(
-                storage.lookup_email_any_type(conn, norm_val, as_of=iso_utc(ident.observed_at))
+            # across two canonical IDs (split-record case). One key answering for several
+            # people identifies none of them: the holders are claimants, never merged.
+            holders = storage.lookup_email_any_type(
+                conn, norm_val, as_of=iso_utc(ident.observed_at)
             )
+            contested_key = contested_key or len(holders) > 1
+            hard_matched.extend(holders)
         else:
             cid = storage.lookup_identifier(
                 conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
@@ -1276,17 +1376,15 @@ def process_signal(
             if cid:
                 hard_matched.append(cid)
 
-    # Release/collapse opaque day_pass stubs (provider-auth-completeness-alarm, RZI-018): a person
-    # whose ONLY name is a raw opaque handle (e.g. a Slack 'U08SD2RDWNS') arriving now as a typed
-    # hard identifier IS that identity. Pull such stubs into the hard-match set so the resolved real
-    # person absorbs them (and the held record releases to its real name). Scoped to opaque-shaped
-    # identifier values so a real-named person is never collapsed.
-    stub_matched: list[str] = []
-    for ident, _norm_val in hard_pairs:
-        if is_opaque_identity_name(ident.value):
-            stub_matched.extend(storage.lookup_opaque_name_stubs(conn, ident.value))
-
-    unique_hard = list(dict.fromkeys(hard_matched + stub_matched))
+    unique_hard = list(dict.fromkeys(hard_matched))
+    forgotten = [cid for cid in unique_hard if storage.is_person_forgotten(conn, cid)]
+    if forgotten:
+        # A tombstoned key authorizes no merge. With a live holder present the record is
+        # theirs and the forgotten person's value stays where it is (a held value is never
+        # attached to someone else). A record of forgotten people only stays on one
+        # tombstone, so the suppression binding survives and nobody is revived or merged.
+        unique_hard = [cid for cid in unique_hard if cid not in forgotten] or forgotten[:1]
+        contested_key = contested_key and len(unique_hard) > 1
     if not unique_hard and attribution_matched:
         unique_attr = list(dict.fromkeys(attribution_matched))
         if len(unique_attr) == 1:
@@ -1308,6 +1406,7 @@ def process_signal(
             ],
             now=now,
             fts_available=fts_available,
+            contested_key=contested_key,
         )
         if blocked_target is not None:
             _record_name_variant(conn, blocked_target, signal, now, fts_available=fts_available)
@@ -1331,20 +1430,8 @@ def process_signal(
                 now,
                 fts_available=fts_available,
             )
-        # Task 2.9: hard-key confirmation — update any pending candidates for this canonical
-        norm_vals = [v for _, v in normalized_pairs]
-        pending_cands = storage.get_pending_candidates_matching_identifiers(conn, norm_vals)
-        for cand in pending_cands:
-            if cand["a_canonical_id"] == canonical_id_str and cand["status"] == "pending":
-                confirm_entry = {
-                    "ts": now,
-                    "source": signal.source,
-                    "kind": "hard_key_confirm",
-                    "score": 1.0,
-                    "detail": "hard-key identifier match confirmed same person",
-                }
-                storage.append_candidate_evidence(conn, cand["id"], confirm_entry, 1.0)
-                storage.update_candidate_status(conn, cand["id"], "merged")
+        # A review candidate is closed as ``merged`` only by ``execute_merge``, for the exact
+        # pair, inside the merge transaction — never by a value two live people share.
         _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
         return canonical_id_str
 
@@ -1357,7 +1444,11 @@ def process_signal(
         if cid:
             soft_matched.append(cid)
 
-    unique_soft = list(dict.fromkeys(soft_matched))
+    unique_soft = [
+        cid
+        for cid in dict.fromkeys(soft_matched)
+        if not storage.is_person_forgotten(conn, cid)
+    ]
 
     if not unique_soft:
         # ── Create new person ──────────────────────────
@@ -1385,6 +1476,7 @@ def process_signal(
         now,
         fts_available,
         deferred,
+        replay_of=replay_of,
     )
     _record_name_variant(conn, canonical_id_str, signal, now, fts_available=fts_available)
     return canonical_id_str
@@ -1492,7 +1584,10 @@ def _record_name_variant(
     # still recorded ABOVE (provenance the owner can inspect), but no promotion path may overwrite
     # the owner's chosen name — accretion, greeting corroboration, or opaque-stub upgrade alike.
     # Before this guard a source name seen three times silently replaced the correction.
-    if storage.owner_asserted_preferred_name(conn, canonical_id) is not None:
+    # The correction may have been made on a person since merged into this one: it is read
+    # through the merge lineage, and a disagreement inside the lineage blocks promotion too.
+    owner_name, _inherited, held = storage.effective_owner_preferred_name(conn, canonical_id)
+    if owner_name is not None or held:
         return
 
     if _is_greeting_name_candidate(signal):

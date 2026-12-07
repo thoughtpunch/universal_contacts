@@ -14,12 +14,18 @@ import sqlite3
 import typing
 import unicodedata
 import uuid
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from typing import Any, ClassVar
 
 from nameparser import HumanName
 
+from universal_contacts.normalization import (
+    current_key,
+    is_usable_key,
+    normalize,
+    normalize_email,
+)
 from universal_contacts.schemas.db import BaseDB, TableCategory
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.evidence import IdentitySignal
@@ -31,6 +37,7 @@ from universal_contacts.schemas.name_inference import (
     name_candidate_fingerprint,
 )
 from universal_contacts.schemas.phone import normalize_phone_e164
+from universal_contacts.schemas.timestamps import iso_utc
 
 logger = logging.getLogger("universal_contacts.storage")
 
@@ -881,6 +888,33 @@ _PEOPLE_DB = PeopleDB(":memory:")
 # ── Persons ───────────────────────────────────────────────────────────────────
 
 
+#: Upper bound on the bound variables one statement's ``IN`` list may carry. SQLite refuses a
+#: statement with more variables than the connection limit (999 on older builds), so every
+#: variable-length ``IN`` list goes through :func:`in_chunks`.
+SQL_IN_CHUNK = 500
+
+_T = typing.TypeVar("_T")
+
+
+# PEP 695 type parameters break beartype's import hook here, hence the TypeVar.
+def in_chunks(  # noqa: UP047
+    values: Iterable[_T], size: int = SQL_IN_CHUNK
+) -> Iterator[list[_T]]:
+    """Yield ``values`` in order, in batches no statement's variable limit can refuse."""
+    batch: list[_T] = []
+    for value in values:
+        batch.append(value)
+        if len(batch) == size:
+            yield batch
+            batch = []
+    if batch:
+        yield batch
+
+
+def _marks(count: int) -> str:
+    return ",".join("?" * count)
+
+
 def create_person(conn: sqlite3.Connection, person_id: str, preferred_name: str, now: str) -> None:
     conn.execute(
         "INSERT INTO persons (id, preferred_name, created_at, updated_at) VALUES (?, ?, ?, ?)",
@@ -1142,28 +1176,28 @@ def list_identity_candidate_findings(
     unprojected_only: bool = True,
 ) -> list[dict[str, Any]]:
     """Return identity-candidate findings in deterministic append order."""
-    params: list[Any] = []
     where: list[str] = []
     join = ""
     if unprojected_only:
         join = " LEFT JOIN identity_projection_state ips ON ips.finding_id = icf.id"
         where.append("ips.finding_id IS NULL")
-    if finding_ids is not None:
-        if not finding_ids:
-            return []
-        where.append(f"icf.id IN ({','.join('?' * len(finding_ids))})")
-        params.extend(finding_ids)
-    sql = (
-        "SELECT icf.id, icf.signal_json, icf.source, icf.observed_at, icf.emitted_at"
+    select = (
+        "SELECT icf.id, icf.signal_json, icf.source, icf.observed_at, icf.emitted_at, icf.rowid"
         f" FROM identity_candidate_findings icf{join}"
     )
-    if where:
-        sql += " WHERE " + " AND ".join(where)
     # Append order: within one ``emitted_at`` (a batch shares its clock) the insertion order
     # decides, as it did live. Ordering by the content-hash ID instead would replay a signal
     # that links two records before the signals that created them.
-    sql += " ORDER BY icf.emitted_at ASC, icf.rowid ASC"
-    rows = conn.execute(sql, params).fetchall()
+    if finding_ids is None:
+        sql = select + (" WHERE " + " AND ".join(where) if where else "")
+        rows = conn.execute(sql + " ORDER BY icf.emitted_at ASC, icf.rowid ASC").fetchall()
+    else:
+        rows = []
+        for chunk in in_chunks(dict.fromkeys(finding_ids)):
+            clauses = [*where, f"icf.id IN ({_marks(len(chunk))})"]
+            rows.extend(conn.execute(select + " WHERE " + " AND ".join(clauses), chunk).fetchall())
+        # One global append order across batches — the order replay folds findings in.
+        rows.sort(key=lambda row: (row[4], row[5]))
     return [
         {
             "id": row[0],
@@ -1179,7 +1213,11 @@ def list_identity_candidate_findings(
 # Resolver/projection logic version (identity-projection-replay-contract). Bump this ONLY when a
 # resolver/projection change can alter the canonical outcome for an unchanged input signal —
 # a version mismatch is the single automatic reprocess trigger for already-projected findings.
-IDENTITY_PROJECTION_VERSION = 1
+#
+# 2: ambiguous hard matches no longer merge, malformed values are not keys, the email family
+#    shares one normalizer, and a sliced value's digest is bound to the as-of tenure (the
+#    date-only form let two same-day observations either side of a transfer share an outcome).
+IDENTITY_PROJECTION_VERSION = 2
 
 
 def identity_signal_input_digest(
@@ -1193,23 +1231,26 @@ def identity_signal_input_digest(
     semantic content at a later time MUST digest identically or the replay cache never hits.
 
     Time-sliced exception: for a value whose ownership has provably changed hands
-    (``value_has_sliced_ownership``), the observation's DAY became output-determining — the
-    same address observed in June and in August resolves to different people, so those two
-    observations must never share a digest (the June outcome would replay for the August
-    signal). Un-sliced values keep the stamp-free digest, so ordinary re-sync replay is
-    untouched. ``conn=None`` (no store in scope) keeps the stamp-free form.
+    (``value_has_sliced_ownership``), WHEN it was observed became output-determining — the
+    same address resolves to different people either side of the transfer, even within one
+    day. The digest is therefore bound to the tenure the observation falls in (that
+    interval's bounds, or none), so two observations share an outcome only when the same
+    holder answers for both. The value is probed under its lookup key (``normalize``), so an
+    alias spelling of a transferred mailbox is caught too. Un-sliced values keep the
+    stamp-free digest, so ordinary re-sync replay is untouched. ``conn=None`` (no store in
+    scope) keeps the stamp-free form.
     """
     from universal_contacts.schemas.work_ledger import compute_semantic_input_digest
 
     payload = signal.model_dump(mode="json")
     payload.pop("observed_at", None)
-    for identifier in payload.get("identifiers", []):
-        observed = identifier.pop("observed_at", None)
-        if conn is not None and observed:
-            raw = str(identifier.get("value", "")).strip().lower()
-            id_type = str(identifier.get("identifier_type", ""))
-            if raw and value_has_sliced_ownership(conn, id_type, raw):
-                identifier["observed_day"] = str(observed)[:10]
+    for raw, identifier in zip(signal.identifiers, payload["identifiers"], strict=True):
+        identifier.pop("observed_at")
+        if conn is None:
+            continue
+        id_type, key = raw.identifier_type.value, normalize(raw)
+        if value_has_sliced_ownership(conn, id_type, key):
+            identifier["tenure"] = tenure_at(conn, id_type, key, iso_utc(raw.observed_at))
     return compute_semantic_input_digest(payload)
 
 
@@ -1258,9 +1299,6 @@ IDENTITY_PROJECTION_DIGEST_PROBE_SQL = (
     "WHERE ips.input_digest IN (?)"
 )
 
-_BULK_LOAD_CHUNK = 500
-
-
 def bulk_load_identity_projection_states(
     conn: sqlite3.Connection,
     input_digests: list[str],
@@ -1278,9 +1316,8 @@ def bulk_load_identity_projection_states(
     unique = list(dict.fromkeys(input_digests))
     out: dict[str, dict[str, Any]] = {}
     base = IDENTITY_PROJECTION_DIGEST_PROBE_SQL
-    for start in range(0, len(unique), _BULK_LOAD_CHUNK):
-        chunk = unique[start : start + _BULK_LOAD_CHUNK]
-        sql = base.replace("IN (?)", f"IN ({','.join('?' * len(chunk))})")
+    for chunk in in_chunks(unique):
+        sql = base.replace("IN (?)", f"IN ({_marks(len(chunk))})")
         sql += " ORDER BY ips.projected_at ASC, ips.finding_id ASC"
         for row in conn.execute(sql, chunk).fetchall():
             out[str(row[1])] = {
@@ -1356,14 +1393,16 @@ def invalidate_identity_projections_for_canonicals(
     match what the resolver would decide — the honest cache answer is "unknown": delete the rows
     so the next assertion re-resolves. Returns the number of invalidated rows.
     """
-    if not canonical_ids:
-        return 0
-    placeholders = ",".join("?" * len(canonical_ids))
-    cur = conn.execute(
-        f"DELETE FROM identity_projection_state WHERE canonical_id IN ({placeholders})",
-        canonical_ids,
+    return sum(
+        int(
+            conn.execute(
+                "DELETE FROM identity_projection_state "
+                f"WHERE canonical_id IN ({_marks(len(chunk))})",
+                chunk,
+            ).rowcount
+        )
+        for chunk in in_chunks(dict.fromkeys(canonical_ids))
     )
-    return int(cur.rowcount)
 
 
 def identity_projection_replay_stats(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1468,25 +1507,17 @@ def trim_identity_candidate_findings(
     # Oldest by emitted_at (stable tiebreak on id) — the same order list_identity_candidate_findings
     # replays. Delete their projection-state rows first (identity_projection_state.finding_id FKs
     # identity_candidate_findings.id), then the findings.
-    doomed = [
-        str(r[0])
-        for r in conn.execute(
-            "SELECT id FROM identity_candidate_findings ORDER BY emitted_at ASC, id ASC LIMIT ?",
-            (overflow,),
-        ).fetchall()
-    ]
-    if not doomed:
-        return 0
-    placeholders = ",".join("?" * len(doomed))
-    conn.execute(
-        f"DELETE FROM identity_projection_state WHERE finding_id IN ({placeholders})",
-        doomed,
+    # The doomed set is a subquery, never a bound list: retention must work at any overflow.
+    doomed = (
+        "SELECT id FROM identity_candidate_findings ORDER BY emitted_at ASC, id ASC LIMIT ?"
     )
     conn.execute(
-        f"DELETE FROM identity_candidate_findings WHERE id IN ({placeholders})",
-        doomed,
+        f"DELETE FROM identity_projection_state WHERE finding_id IN ({doomed})", (overflow,)
     )
-    return len(doomed)
+    cur = conn.execute(
+        f"DELETE FROM identity_candidate_findings WHERE id IN ({doomed})", (overflow,)
+    )
+    return int(cur.rowcount)
 
 
 def people_store_stats(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1896,7 +1927,12 @@ def lookup_identifier(
     the ONE lookup seam. The value resolves only when every family match agrees on one canonical
     id; a cross-family divergence fails closed to no-match (never an arbitrary winner) and is
     surfaced by the write-path merge-candidate machinery.
+
+    A value that is not a usable key (``normalization.is_usable_key`` — a malformed address,
+    a filler such as "unknown") holds nobody: a legacy row that stores one never answers.
     """
+    if not is_usable_key(identifier_type, normalized_value):
+        return None
     if identifier_type in EMAIL_FAMILY_IDENTIFIER_TYPES:
         placeholders = ",".join("?" for _ in EMAIL_FAMILY_IDENTIFIER_TYPES)
         rows = conn.execute(
@@ -1922,6 +1958,28 @@ def lookup_identifier(
         (identifier_type, normalized_value, as_of, as_of),
     ).fetchone()
     return row[0] if row else None
+
+
+def tenure_at(
+    conn: sqlite3.Connection, identifier_type: str, normalized_value: str, as_of: str
+) -> list[list[str | None]]:
+    """Bounds ``[valid_from, valid_until]`` of every ownership interval containing ``as_of``.
+
+    Empty when nobody held the value at that instant. Email-family types collapse like the
+    lookup seam. This is the identity of "which tenure an observation falls in".
+    """
+    types = (
+        EMAIL_FAMILY_IDENTIFIER_TYPES
+        if identifier_type in EMAIL_FAMILY_IDENTIFIER_TYPES
+        else (identifier_type,)
+    )
+    rows = conn.execute(
+        "SELECT DISTINCT valid_from, valid_until FROM identifiers "
+        f"WHERE identifier_type IN ({_marks(len(types))}) AND normalized_value = ? "
+        f"AND {_AS_OF_PREDICATE} ORDER BY valid_from, valid_until",
+        (*types, normalized_value, as_of, as_of),
+    ).fetchall()
+    return [[row[0], row[1]] for row in rows]
 
 
 def lookup_opaque_name_stubs(conn: sqlite3.Connection, raw_value: str) -> list[str]:
@@ -1959,8 +2017,10 @@ def lookup_email_any_type(
     containing the supplied instant match (time-sliced-identifier-ownership).
 
     Returns a list because the same normalized_value can live under different types
-    for different canonical IDs (split-record case). Callers merge all returned IDs.
+    for different canonical IDs (split-record case). A malformed address matches nobody.
     """
+    if not is_usable_key("email", normalized_email):
+        return []
     rows = conn.execute(
         f"""SELECT DISTINCT canonical_id FROM identifiers
             WHERE identifier_type IN ({",".join("?" * len(_EMAIL_IDENTIFIER_TYPES))})
@@ -2180,13 +2240,13 @@ def list_merge_events(
 
 def person_names(conn: sqlite3.Connection, canonical_ids: Collection[str]) -> dict[str, str]:
     """``canonical_id -> preferred_name`` for any person row, live or merged away."""
-    ids = sorted(set(canonical_ids))
-    if not ids:
-        return {}
-    rows = conn.execute(
-        f"SELECT id, preferred_name FROM persons WHERE id IN ({','.join('?' * len(ids))})", ids
-    ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
+    names: dict[str, str] = {}
+    for chunk in in_chunks(sorted(set(canonical_ids))):
+        rows = conn.execute(
+            f"SELECT id, preferred_name FROM persons WHERE id IN ({_marks(len(chunk))})", chunk
+        ).fetchall()
+        names.update((str(row[0]), str(row[1])) for row in rows)
+    return names
 
 
 def get_merge_history_for_canonical(
@@ -2577,15 +2637,16 @@ def select_name_poor_candidates(
     email-family identifier and a stable fingerprint over identifier + evidence ids.
     """
     if canonical_ids is not None:
-        if not canonical_ids:
-            return []
-        placeholders = ",".join("?" for _ in canonical_ids)
-        rows = conn.execute(
-            f"""SELECT id, preferred_name, created_at FROM persons
-                WHERE is_active = 1 AND is_owner = 0 AND id IN ({placeholders})
-                ORDER BY created_at, id""",
-            canonical_ids,
-        ).fetchall()
+        rows = []
+        for chunk in in_chunks(dict.fromkeys(canonical_ids)):
+            rows.extend(
+                conn.execute(
+                    f"""SELECT id, preferred_name, created_at FROM persons
+                        WHERE is_active = 1 AND is_owner = 0 AND id IN ({_marks(len(chunk))})""",
+                    chunk,
+                ).fetchall()
+            )
+        rows.sort(key=lambda row: (row[2], row[0]))
     else:
         rows = conn.execute(
             """SELECT id, preferred_name, created_at FROM persons
@@ -2713,12 +2774,8 @@ def _migrate_merge_candidate_canonical_pair_key(conn: sqlite3.Connection) -> Non
             """,
         ).fetchall()
     ]
-    if doomed:
-        placeholders = ",".join("?" * len(doomed))
-        conn.execute(
-            f"DELETE FROM merge_candidates WHERE id IN ({placeholders})",
-            doomed,
-        )
+    for chunk in in_chunks(doomed):
+        conn.execute(f"DELETE FROM merge_candidates WHERE id IN ({_marks(len(chunk))})", chunk)
     conn.executescript(
         """
         CREATE UNIQUE INDEX IF NOT EXISTS idx_merge_candidates_pair
@@ -2792,6 +2849,26 @@ def insert_merge_candidate(
         ),
     )
     return cursor.rowcount > 0
+
+
+def held_self_claim(conn: sqlite3.Connection, owner_id: str, source: str) -> str | None:
+    """The live record a source's earlier self-stamp was held on, awaiting the owner's answer.
+
+    A self-stamp that could not be proven to be the owner parks its record beside the owner as
+    a review pair. The same source's next stamp belongs on that same record, whatever the
+    owner answered since, so one unanswered claim never becomes one stray record per sync.
+    """
+    row = conn.execute(
+        """SELECT p.id FROM merge_candidates mc
+           JOIN persons p ON p.id = CASE WHEN mc.a_canonical_id = ?
+                                         THEN mc.b_canonical_id ELSE mc.a_canonical_id END
+           WHERE ? IN (mc.a_canonical_id, mc.b_canonical_id)
+             AND json_extract(mc.reasons, '$.owner_stamp_blocked') = ?
+             AND p.is_active = 1 AND p.forgotten_at IS NULL
+           ORDER BY mc.created_at ASC, mc.rowid ASC LIMIT 1""",
+        (owner_id, owner_id, source),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
 
 
 def list_pending_merge_candidates(
@@ -3024,52 +3101,37 @@ def count_veto_pairs(conn: sqlite3.Connection) -> int:
     return row[0] if row else 0
 
 
-def get_pending_candidates_matching_identifiers(
-    conn: sqlite3.Connection,
-    identifier_values: list[str],
-) -> list[dict[str, Any]]:
-    """Return merge_candidates rows where entity_b has any of the given identifier values.
+def reopen_unbacked_merged_candidates(conn: sqlite3.Connection) -> int:
+    """Return to review every ``merged`` candidate that no merge ever backed.
 
-    Looks up canonical IDs that own any of the identifier_values, then finds
-    pending candidates where b_canonical_id matches any of those canonical IDs.
+    Ingest used to mark a pending pair ``merged`` when a later record carried a value both
+    people held, without merging them. Such a row names two people who are both still live
+    and has no merge event between them. It goes back to ``pending`` — unless the owner has
+    already vetoed the pair, which is their decision and stays as it is. Idempotent. Does NOT
+    commit: the caller owns the transaction.
     """
-    if not identifier_values:
-        return []
-    placeholders = ",".join("?" * len(identifier_values))
-    canonical_ids = [
-        row[0]
-        for row in conn.execute(
-            f"SELECT DISTINCT canonical_id FROM identifiers"
-            f" WHERE normalized_value IN ({placeholders})",
-            identifier_values,
-        ).fetchall()
-    ]
-    if not canonical_ids:
-        return []
-    cid_placeholders = ",".join("?" * len(canonical_ids))
-    rows = conn.execute(
-        f"""SELECT id, a_canonical_id, b_canonical_id, score, reasons, status, created_at,
-                   evidence_log, re_evaluated_at, veto_reason
-            FROM merge_candidates
-            WHERE b_canonical_id IN ({cid_placeholders}) AND status = 'pending'
-            ORDER BY score DESC""",
-        canonical_ids,
-    ).fetchall()
-    return [
-        {
-            "id": r[0],
-            "a_canonical_id": r[1],
-            "b_canonical_id": r[2],
-            "score": r[3],
-            "reasons": json.loads(r[4]) if r[4] else {},
-            "status": r[5],
-            "created_at": r[6],
-            "evidence_log": json.loads(r[7]) if r[7] else [],
-            "re_evaluated_at": r[8],
-            "veto_reason": r[9],
-        }
-        for r in rows
-    ]
+    live = _live_person_sql
+    cursor = conn.execute(
+        f"""UPDATE merge_candidates SET status = 'pending'
+            WHERE status = 'merged'
+              AND EXISTS (SELECT 1 FROM persons a
+                          WHERE a.id = merge_candidates.a_canonical_id AND {live("a")})
+              AND EXISTS (SELECT 1 FROM persons b
+                          WHERE b.id = merge_candidates.b_canonical_id AND {live("b")})
+              AND NOT EXISTS (
+                  SELECT 1 FROM merge_log m
+                  WHERE (m.merged_from_canonical_id = merge_candidates.a_canonical_id
+                         AND m.merged_into_canonical_id = merge_candidates.b_canonical_id)
+                     OR (m.merged_from_canonical_id = merge_candidates.b_canonical_id
+                         AND m.merged_into_canonical_id = merge_candidates.a_canonical_id))
+              AND NOT EXISTS (
+                  SELECT 1 FROM veto_pairs v
+                  WHERE v.a_canonical_id = min(merge_candidates.a_canonical_id,
+                                               merge_candidates.b_canonical_id)
+                    AND v.b_canonical_id = max(merge_candidates.a_canonical_id,
+                                               merge_candidates.b_canonical_id))"""
+    )
+    return int(cursor.rowcount)
 
 
 def append_candidate_evidence(
@@ -3759,8 +3821,13 @@ def write_correction(
     old_value: str | None = None,
     new_value: str | None = None,
     entity_b_canonical_id: str | None = None,
+    corrected_by: str = "owner",
 ) -> str:
-    """Insert one correction audit row. Returns the generated correction_id (UUID4)."""
+    """Insert one correction audit row. Returns the generated correction_id (UUID4).
+
+    ``corrected_by`` is ``owner`` for everything the owner asserted; an audit row the
+    resolver writes for its own act (an identifier quarantine) says ``system``.
+    """
     correction_id = str(uuid.uuid4())
     conn.execute(
         """INSERT INTO corrections
@@ -3768,9 +3835,10 @@ def write_correction(
             entity_canonical_id, entity_b_canonical_id,
             field, old_value, new_value, reason, source, applied_at,
             created_at, updated_at)
-           VALUES (?, 'owner', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             correction_id,
+            corrected_by,
             correction_type,
             entity_canonical_id,
             entity_b_canonical_id,
@@ -3804,12 +3872,12 @@ def standing_identifier_releases(conn: sqlite3.Connection, canonical_id: str) ->
         (canonical_id,),
     ).fetchall()
     times: dict[str, str] = {}
-    for ctype, _field, old_value, new_value, _applied_at in rows:
+    for ctype, field, old_value, new_value, _applied_at in rows:
         if ctype == "identifier_release":
             if old_value:
-                times[str(old_value)] = str(new_value)
+                times[current_key(str(field or ""), str(old_value))] = str(new_value)
         elif new_value:
-            times.pop(str(new_value), None)
+            times.pop(current_key(str(field or ""), str(new_value)), None)
     return times
 
 
@@ -3844,7 +3912,8 @@ def standing_identifier_removals(
         value = old_value if ctype == "identifier_remove" else new_value
         if not value or not field:
             continue
-        value_str, field_str = str(value), str(field)
+        field_str = str(field)
+        value_str = current_key(field_str, str(value))
         if ctype == "identifier_remove":
             if field_str in _EMAIL_IDENTIFIER_TYPES:
                 removed_emails.add(value_str)
@@ -3877,6 +3946,146 @@ def owner_asserted_preferred_name(conn: sqlite3.Connection, canonical_id: str) -
     if row is None or not row[0]:
         return None
     return str(row[0])
+
+
+def lineage_members(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
+    """Everyone merged into this person, directly or through an earlier survivor."""
+    rows = conn.execute(
+        """WITH RECURSIVE gone(id) AS (
+               SELECT id FROM persons WHERE merged_into_canonical_id = ? AND is_active = 0
+               UNION
+               SELECT p.id FROM persons p JOIN gone g ON p.merged_into_canonical_id = g.id
+               WHERE p.is_active = 0)
+           SELECT id FROM gone ORDER BY id""",
+        (canonical_id,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def _effective(own: str | None, inherited: set[str]) -> tuple[str | None, bool, bool]:
+    """One owner assertion read through a merge lineage: ``(value, inherited, held)``.
+
+    The person's own assertion always stands. Without one, the absorbed people's assertion
+    applies when they all agree. Any disagreement is held: nothing new is applied.
+    """
+    if own is not None:
+        return own, False, bool(inherited - {own})
+    if len(inherited) == 1:
+        return next(iter(inherited)), True, False
+    return None, False, bool(inherited)
+
+
+def effective_owner_preferred_name(
+    conn: sqlite3.Connection, canonical_id: str
+) -> tuple[str | None, bool, bool]:
+    """The owner's display-name correction for a person, read through their merge lineage.
+
+    Corrections stay attached to the id they were made on (so an undo separates them again);
+    the surviving person inherits an absorbed person's correction through this reader.
+    Returns ``(name, inherited, held)``; ``held`` means the lineage disagrees.
+    """
+    inherited = {
+        name
+        for member in lineage_members(conn, canonical_id)
+        if (name := owner_asserted_preferred_name(conn, member)) is not None
+    }
+    return _effective(owner_asserted_preferred_name(conn, canonical_id), inherited)
+
+
+def effective_entity_kind_assertions(
+    conn: sqlite3.Connection,
+) -> tuple[dict[str, tuple[str, bool]], set[str]]:
+    """Owner entity-kind assertions read through merge lineage.
+
+    Returns ``({person: (entity_kind, inherited)}, held)`` keyed by the person each assertion
+    counts for today; ``held`` names the people whose lineage disagrees.
+    """
+    own: dict[str, str] = {}
+    inherited: dict[str, set[str]] = {}
+    for asserted_on, kind in sorted(get_entity_kind_assertions(conn).items()):
+        target = live_canonical(conn, asserted_on)
+        if target == asserted_on:
+            own[target] = kind
+        else:
+            inherited.setdefault(target, set()).add(kind)
+    applied: dict[str, tuple[str, bool]] = {}
+    held: set[str] = set()
+    for target in sorted(own.keys() | inherited.keys()):
+        kind_value, was_inherited, is_held = _effective(
+            own.get(target), inherited.get(target, set())
+        )
+        if kind_value is not None:
+            applied[target] = (kind_value, was_inherited)
+        if is_held:
+            held.add(target)
+    return applied, held
+
+
+def inherited_name_targets(conn: sqlite3.Connection) -> list[str]:
+    """People whose display name may be owed to, or left over from, a merge lineage."""
+    absorbed = conn.execute(
+        """SELECT DISTINCT c.entity_canonical_id FROM corrections c
+           JOIN persons p ON p.id = c.entity_canonical_id
+           WHERE c.correction_type = 'identity' AND c.field = 'preferred_name'
+             AND p.is_active = 0 AND p.merged_into_canonical_id IS NOT NULL"""
+    ).fetchall()
+    marked = conn.execute(
+        "SELECT DISTINCT entity_canonical_id FROM corrections "
+        "WHERE correction_type = 'inherited_name'"
+    ).fetchall()
+    targets = {live_canonical(conn, str(row[0])) for row in absorbed}
+    targets.update(str(row[0]) for row in marked)
+    return sorted(targets)
+
+
+def standing_inherited(
+    conn: sqlite3.Connection, canonical_id: str, kind: str
+) -> tuple[str, str] | None:
+    """``(value_before, inherited_value)`` while an inherited assertion is in force.
+
+    ``kind`` is ``inherited_name`` or ``inherited_entity_kind``; its ``_withdrawn`` twin
+    closes it. The audit trail is the only record of what the person had before.
+    """
+    row = conn.execute(
+        "SELECT correction_type, old_value, new_value FROM corrections "
+        "WHERE entity_canonical_id = ? AND correction_type IN (?, ?) "
+        "ORDER BY rowid DESC LIMIT 1",
+        (canonical_id, kind, f"{kind}_withdrawn"),
+    ).fetchone()
+    if row is None or row[0] != kind:
+        return None
+    return str(row[1]), str(row[2])
+
+
+def entity_kind_stamp(conn: sqlite3.Connection, canonical_id: str) -> tuple[str, str | None]:
+    """``(entity_kind, entity_kind_source)`` as stamped on the person row."""
+    row = conn.execute(
+        "SELECT COALESCE(entity_kind, 'person'), entity_kind_source FROM persons WHERE id = ?",
+        (canonical_id,),
+    ).fetchone()
+    return (str(row[0]), row[1]) if row is not None else ("person", None)
+
+
+def restore_entity_kind_stamp(
+    conn: sqlite3.Connection, canonical_id: str, entity_kind: str, source: str | None
+) -> None:
+    """Put back the exact facet stamp a person had (no ``updated_at`` bump: it is a restore)."""
+    conn.execute(
+        "UPDATE persons SET entity_kind = ?, entity_kind_source = ? WHERE id = ?",
+        (entity_kind, source, canonical_id),
+    )
+
+
+def persons_with_entity_kind_source(conn: sqlite3.Connection, source: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT id FROM persons WHERE entity_kind_source = ? AND is_active = 1 ORDER BY id",
+        (source,),
+    ).fetchall()
+    return [str(row[0]) for row in rows]
+
+
+def merge_log_high_water(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("SELECT COALESCE(MAX(seq), 0) FROM merge_log").fetchone()[0])
 
 
 def get_correction_idempotency(conn: sqlite3.Connection, key: str) -> str | None:
@@ -4414,6 +4623,78 @@ def renormalize_phone_identifiers(
     return counts
 
 
+def _ordered_pair(a_canonical_id: str, b_canonical_id: str) -> tuple[str, str]:
+    lo, hi = sorted((a_canonical_id, b_canonical_id))
+    return lo, hi
+
+
+def rekey_email_family_identifiers(conn: sqlite3.Connection, now: str) -> dict[str, Any]:
+    """Re-key stored email-family identifiers through the one family normalizer.
+
+    Rows written when only the ``email`` type folded mailbox aliases (and by the owner
+    confirmation path, which lowercased only) carry a key today's lookups never ask for.
+    Each such row's ``normalized_value`` is recomputed from its raw ``value``; the raw value,
+    the identifier type and the tenure are untouched. Idempotent — a second run changes
+    nothing. Does NOT commit: the caller owns the transaction.
+
+    A row is left exactly as it is when the new key is already held, under the same type
+    and for an overlapping tenure, by another row: ``redundant`` when that row is the same
+    person's, a collision when it is someone else's. ``collisions`` lists every pair of
+    people who turn out to hold one mailbox (same type, or across family types) so the
+    caller can queue them for review. Nothing is merged here.
+    """
+    rows = conn.execute(
+        f"""SELECT seq, canonical_id, identifier_type, value, normalized_value,
+                   valid_from, valid_until
+            FROM identifiers
+            WHERE identifier_type IN ({_marks(len(EMAIL_FAMILY_IDENTIFIER_TYPES))})
+              AND (normalized_value LIKE '%@gmail.com'
+                   OR normalized_value LIKE '%@googlemail.com'
+                   OR normalized_value <> lower(trim(value)))
+            ORDER BY seq""",
+        EMAIL_FAMILY_IDENTIFIER_TYPES,
+    ).fetchall()
+    overlap = (
+        "SELECT DISTINCT canonical_id FROM identifiers WHERE seq <> ? AND normalized_value = ? "
+        "AND (? IS NULL OR valid_from < ?) AND (valid_until IS NULL OR ? < valid_until) "
+    )
+    rekeyed = redundant = 0
+    collisions: set[tuple[str, str]] = set()
+    for seq, canonical_id, identifier_type, value, stored_key, valid_from, valid_until in rows:
+        new_key = normalize_email(str(value))
+        if new_key == stored_key:
+            continue
+        interval = (seq, new_key, valid_until, valid_until, valid_from)
+        same_type = {
+            str(row[0])
+            for row in conn.execute(
+                overlap + "AND identifier_type = ?", (*interval, identifier_type)
+            ).fetchall()
+        }
+        others = same_type - {str(canonical_id)}
+        if others:
+            collisions.update(_ordered_pair(str(canonical_id), other) for other in others)
+            continue
+        if same_type:
+            redundant += 1
+            continue
+        conn.execute(
+            "UPDATE identifiers SET normalized_value = ?, updated_at = ? WHERE seq = ?",
+            (new_key, now, seq),
+        )
+        rekeyed += 1
+        family = conn.execute(
+            overlap + f"AND identifier_type IN ({_marks(len(EMAIL_FAMILY_IDENTIFIER_TYPES))})",
+            (*interval, *EMAIL_FAMILY_IDENTIFIER_TYPES),
+        ).fetchall()
+        collisions.update(
+            _ordered_pair(str(canonical_id), str(row[0]))
+            for row in family
+            if str(row[0]) != str(canonical_id)
+        )
+    return {"rekeyed": rekeyed, "redundant": redundant, "collisions": sorted(collisions)}
+
+
 def _phone_geo_residuals(conn: sqlite3.Connection) -> dict[str, int]:
     rows = conn.execute(
         """
@@ -4727,18 +5008,16 @@ def repair_title_name_pollution(
     blob_variants = {str(r[0]) for r in blob_rows}
     bad_variants = title_variants | blob_variants
 
-    affected = (
-        conn.execute(
-            f"""
-        SELECT id, preferred_name FROM persons
-        WHERE is_active = 1
-          AND preferred_name IN ({",".join("?" for _ in bad_variants) or "''"})
-        """,
-            tuple(bad_variants),
+    bad_chunks = list(in_chunks(sorted(bad_variants)))
+    affected = [
+        row
+        for chunk in bad_chunks
+        for row in conn.execute(
+            "SELECT id, preferred_name FROM persons WHERE is_active = 1 "
+            f"AND preferred_name IN ({_marks(len(chunk))}) ORDER BY id",
+            chunk,
         ).fetchall()
-        if bad_variants
-        else []
-    )
+    ]
 
     counts = {
         "title_variants": len(title_variants),
@@ -4751,22 +5030,20 @@ def repair_title_name_pollution(
     if not bad_variants:
         return counts
 
-    placeholders = ",".join("?" for _ in bad_variants)
-    counts["variant_rows_deleted"] = conn.execute(
-        f"SELECT COUNT(*) FROM name_variants WHERE variant IN ({placeholders})",
-        tuple(bad_variants),
-    ).fetchone()[0]
-
-    stale_candidates = conn.execute(
-        f"""
-        SELECT COUNT(*) FROM merge_candidates
-        WHERE status = 'pending'
-          AND lower(COALESCE(json_extract(reasons, '$.normalized_name'), '')) IN
-              ({",".join("lower(?)" for _ in bad_variants)})
-        """,
-        tuple(bad_variants),
-    ).fetchone()[0]
-    counts["merge_candidates_rejected"] = int(stale_candidates)
+    stale_name = "lower(COALESCE(json_extract(reasons, '$.normalized_name'), ''))"
+    for chunk in bad_chunks:
+        marks = _marks(len(chunk))
+        counts["variant_rows_deleted"] += conn.execute(
+            f"SELECT COUNT(*) FROM name_variants WHERE variant IN ({marks})", chunk
+        ).fetchone()[0]
+    # Spellings that fold to one lowercase key are matched once, not once per spelling.
+    stale_keys = sorted({variant.lower() for variant in bad_variants})
+    for chunk in in_chunks(stale_keys):
+        counts["merge_candidates_rejected"] += conn.execute(
+            f"SELECT COUNT(*) FROM merge_candidates WHERE status = 'pending' "
+            f"AND {stale_name} IN ({_marks(len(chunk))})",
+            chunk,
+        ).fetchone()[0]
 
     if not apply:
         # Dry-run: report what a real run would rename.
@@ -4774,22 +5051,15 @@ def repair_title_name_pollution(
             counts["persons_renamed"] += 1
         return counts
 
-    conn.execute(
-        f"DELETE FROM name_variants WHERE variant IN ({placeholders})",
-        tuple(bad_variants),
-    )
-    conn.execute(
-        f"""
-        UPDATE merge_candidates
-        SET status = 'rejected',
-            veto_reason = 'title-name pollution repair',
-            updated_at = ?
-        WHERE status = 'pending'
-          AND lower(COALESCE(json_extract(reasons, '$.normalized_name'), '')) IN
-              ({",".join("lower(?)" for _ in bad_variants)})
-        """,
-        (now, *bad_variants),
-    )
+    for chunk in bad_chunks:
+        conn.execute(f"DELETE FROM name_variants WHERE variant IN ({_marks(len(chunk))})", chunk)
+    for chunk in in_chunks(stale_keys):
+        conn.execute(
+            "UPDATE merge_candidates SET status = 'rejected', "
+            "veto_reason = 'title-name pollution repair', updated_at = ? "
+            f"WHERE status = 'pending' AND {stale_name} IN ({_marks(len(chunk))})",
+            (now, *chunk),
+        )
 
     for pid, _old_name in affected:
         pid = str(pid)
@@ -5134,13 +5404,39 @@ def demote_person_row(conn: sqlite3.Connection, canonical_id: str, now: str) -> 
 
 
 def revive_person_row(conn: sqlite3.Connection, canonical_id: str, now: str) -> int:
-    """Re-activate a demoted person (the inverse of demote; forget stays tombstoned)."""
+    """Re-activate a demoted person (the inverse of demote; forget stays tombstoned).
+
+    A merged-away person is inactive too, but is not demoted: they are part of their
+    survivor now, and only an undo brings them back. They never revive here.
+    """
     cur = conn.execute(
         "UPDATE persons SET is_active = 1, updated_at = ? "
-        "WHERE id = ? AND is_active = 0 AND forgotten_at IS NULL",
+        "WHERE id = ? AND is_active = 0 AND forgotten_at IS NULL "
+        "AND merged_into_canonical_id IS NULL",
         (now, canonical_id),
     )
     return int(cur.rowcount)
+
+
+def live_canonical(conn: sqlite3.Connection, canonical_id: str) -> str:
+    """The person ``canonical_id`` is part of today: the end of its merge chain.
+
+    Follows ``merged_into_canonical_id`` from each merged-away row to its survivor. An id
+    that was never merged (or is unknown) answers with itself. A corrupt loop stops at the
+    first repeat instead of spinning.
+    """
+    seen = {canonical_id}
+    current = canonical_id
+    while True:
+        row = conn.execute(
+            "SELECT merged_into_canonical_id FROM persons WHERE id = ? AND is_active = 0",
+            (current,),
+        ).fetchone()
+        survivor = str(row[0]) if row is not None and row[0] else None
+        if survivor is None or survivor in seen:
+            return current
+        seen.add(survivor)
+        current = survivor
 
 
 def clear_activation_stamps_for_canonical(conn: sqlite3.Connection, canonical_id: str) -> int:
@@ -5292,7 +5588,8 @@ def reapply_identifier_transfers(conn: sqlite3.Connection, now: str) -> int:
         if not field:
             continue
         if ctype == "identifier_release":
-            identifier_type, value = str(field), str(old_value or "")
+            identifier_type = str(field)
+            value = current_key(identifier_type, str(old_value or ""))
             boundary = str(new_value or "")
             if not value or not boundary:
                 continue
@@ -5316,6 +5613,7 @@ def reapply_identifier_transfers(conn: sqlite3.Connection, now: str) -> int:
         if ":" not in str(field):
             continue  # a legacy row without the value cannot be replayed
         identifier_type, value = str(field).split(":", 1)
+        value = current_key(identifier_type, value)
         to_canonical = str(entity_b) if entity_b else str(entity)
         boundary = str(new_value or "")
         if not value or not boundary or not to_canonical:
@@ -5754,14 +6052,16 @@ def candidate_statuses_naming(
     conn: sqlite3.Connection, canonical_ids: Collection[str]
 ) -> dict[str, str]:
     """``candidate_id -> status`` for every merge candidate naming any of these people."""
-    ids = sorted(set(canonical_ids))
-    marks = ",".join("?" * len(ids))
-    rows = conn.execute(
-        f"SELECT id, status FROM merge_candidates WHERE a_canonical_id IN ({marks}) "
-        f"OR b_canonical_id IN ({marks}) ORDER BY id",
-        (*ids, *ids),
-    ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
+    statuses: dict[str, str] = {}
+    for chunk in in_chunks(sorted(set(canonical_ids)), SQL_IN_CHUNK // 2):
+        marks = _marks(len(chunk))
+        rows = conn.execute(
+            f"SELECT id, status FROM merge_candidates WHERE a_canonical_id IN ({marks}) "
+            f"OR b_canonical_id IN ({marks})",
+            (*chunk, *chunk),
+        ).fetchall()
+        statuses.update((str(row[0]), str(row[1])) for row in rows)
+    return dict(sorted(statuses.items()))
 
 
 def owner_fact_ids_naming(conn: sqlite3.Connection, canonical_id: str) -> list[str]:
@@ -5843,12 +6143,21 @@ def restore_name_variants(
     conn: sqlite3.Connection, canonical_id: str, variants: list[dict[str, Any]]
 ) -> None:
     """Make a person's ``name_variants`` equal the snapshotted rows."""
-    keep = [str(v["variant"]) for v in variants]
-    marks = ",".join("?" * len(keep))
-    conn.execute(
-        f"DELETE FROM name_variants WHERE canonical_id = ? AND variant NOT IN ({marks})",
-        (canonical_id, *keep),
-    )
+    # The set difference is computed first: independent ``NOT IN`` batches would each delete
+    # the rows another batch means to keep.
+    keep = {str(v["variant"]) for v in variants}
+    current = [
+        str(row[0])
+        for row in conn.execute(
+            "SELECT variant FROM name_variants WHERE canonical_id = ? ORDER BY variant",
+            (canonical_id,),
+        ).fetchall()
+    ]
+    for chunk in in_chunks([variant for variant in current if variant not in keep]):
+        conn.execute(
+            f"DELETE FROM name_variants WHERE canonical_id = ? AND variant IN ({_marks(len(chunk))})",
+            (canonical_id, *chunk),
+        )
     for variant in variants:
         conn.execute(
             """INSERT INTO name_variants

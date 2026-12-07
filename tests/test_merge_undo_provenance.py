@@ -209,16 +209,20 @@ def test_automatic_merge_leaves_a_vetoed_person_alone():
 @pytest.mark.unit
 def test_owner_fold_checks_vetoes_and_records_a_merge_event():
     engine = make_engine()
-    owner = add(engine, "Quenby Hollis", ["quenby@example.com"])
+    owner = assert_one(
+        engine, signal("Quenby Hollis", emails=("quenby@example.com",), cards=("card-owner",))
+    )
     engine.confirm_owner(engine.resolve_reference(owner).canonical_id)
-    stray = add(engine, "Q. Hollis", ["q.hollis@example.org"])
+    assert_one(engine, signal("Ysolde Marrow", phones=("+15550100188",), cards=("card-other",)))
 
-    # A high-trust source says the stray record is the owner: it folds in.
+    # A self-stamp carrying an address only the owner holds lands on its own record (two
+    # incompatible cards block the link) and is then folded into the owner.
     resolved = assert_one(
         engine,
-        signal("Q. Hollis", emails=("q.hollis@example.org",), source="apple_contacts",
-               is_self=True),
+        signal("Q. Hollis", emails=("quenby@example.com",), phones=("+15550100188",),
+               source="apple_contacts", is_self=True),
     )
+    stray = _only_event(engine)["merged_from_canonical_id"]
 
     assert resolved == owner
     event = _only_event(engine)

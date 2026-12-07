@@ -177,15 +177,23 @@ def test_identical_name_on_soft_key_no_longer_auto_merges() -> None:
 
 
 @pytest.mark.unit
-def test_same_record_seen_again_resolves_to_its_holder() -> None:
-    """Re-observing a record the person already holds (same key, same name) is not a merge."""
+def test_same_soft_key_and_name_is_a_new_person_unless_it_is_a_known_replay() -> None:
+    """A soft key plus a matching name is not record identity: it is a review question.
+
+    Only an observation the caller knows it already projected (``replay_of``) answers with
+    its earlier holder.
+    """
     conn = _make_db()
     existing_id = _seed_person(conn, "Gabe Rivera", "grivera9")
+    signal = _soft_signal("Gabe Rivera", "grivera9")
 
-    result_id = process_signal(conn, _soft_signal("Gabe Rivera", "grivera9"), now=_NOW_STR)
-
-    assert result_id == existing_id
+    replayed = process_signal(conn, signal, now=_NOW_STR, replay_of=existing_id)
+    assert replayed == existing_id
     assert conn.execute("SELECT COUNT(*) FROM persons").fetchone()[0] == 1
+
+    result_id = process_signal(conn, signal, now=_NOW_STR)
+    assert result_id != existing_id
+    assert _pending_between(conn, existing_id, result_id) == 1
 
 
 @pytest.mark.unit

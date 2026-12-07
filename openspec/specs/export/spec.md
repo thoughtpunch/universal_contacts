@@ -12,7 +12,8 @@ The engine SHALL expose resolved canonical people, identifiers, search results, 
 #### Scenario: Exact lookup and batch resolution
 - **WHEN** a consumer calls `resolve(identifier)` or `resolve_batch(identifiers)` on `PeopleEngine`
 - **THEN** the engine normalizes each identifier through `normalization.normalize()` and performs an `as_of = iso_utc(identifier.observed_at)` lookup in `identifiers`
-- **AND** `resolve()` returns `CanonicalID | None` (remaining pure even for forgotten canonicals so provenance joins work) while `resolve_batch()` returns a mapping of `normalized_value -> CanonicalID` for matched entries
+- **AND** `resolve()` returns `CanonicalID | None` while `resolve_batch()` returns a mapping of `normalized_value -> CanonicalID` for matched entries
+- **AND** an identifier held by a forgotten person is answered exactly like an unknown one (`None`, or no key in the batch map), so the forgotten canonical ID is never exposed; a consumer SHALL call `is_forgotten_identifier()` before treating an unresolved identifier as a new person, and SHALL create nothing when it returns true
 
 #### Scenario: Active person, full directory, and fuzzy search queries
 - **WHEN** a consumer calls `get_person()`, `get_active_person()`, `get_all_known()`, or `search(query, limit)`

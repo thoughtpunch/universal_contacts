@@ -334,9 +334,13 @@ EXPECTED_LOOKUP_CALL_SITES = {
     # to invalidate both parties' replay outcomes.
     ("universal_contacts/engine.py", "record_identifier_transfer"),
     ("universal_contacts/engine.py", "resolve_batch"),
+    # The tombstone-aware suppression probe: as-of the observation, like resolve.
+    ("universal_contacts/engine.py", "is_forgotten_identifier"),
     ("universal_contacts/engine.py", "_resolve_owner_target"),
+    # Owner-fold evidence: does the self-stamp carry a key the owner held at that moment?
+    ("universal_contacts/engine.py", "_self_stamp_carries_owner_key"),
     ("universal_contacts/engine.py", "find_or_activate_person"),
-    ("universal_contacts/resolution.py", "process_signal"),
+    ("universal_contacts/resolution.py", "_resolve_signal"),
     ("universal_contacts/bootstrap/bootstrap.py", "_build_owner_candidates"),
 }
 

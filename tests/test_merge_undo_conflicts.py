@@ -201,7 +201,8 @@ def test_undone_automatic_merge_is_not_redone_by_the_same_import():
     # The exact same signal again: the projection cache must not serve the old merged answer.
     resolved = assert_one(engine, linking)
     assert live(engine, first) and live(engine, second)
-    assert resolved in (first, second)
+    # The vetoed link names two claimants: the record joins neither, it stands alone.
+    assert resolved not in (first, second) and live(engine, resolved)
     assert identifier_rows(engine, second) == second_rows
     assert [e["merge_type"] for e in merge_events(engine)] == ["hard", "undo"]
     assert engine.merges_since(0) == []

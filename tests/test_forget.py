@@ -68,7 +68,7 @@ def test_forget_sets_tombstone_and_predicate() -> None:
 
 
 @pytest.mark.unit
-def test_forgotten_person_excluded_from_read_surfaces_but_resolve_stays_pure() -> None:
+def test_forgotten_person_excluded_from_read_surfaces_and_public_resolution() -> None:
     e = _engine()
     cid = _make_person(e, "alice@example.com")
     e.forget_person(cid, reason=None, scope=ForgetScope.whole_person, now=NOW)
@@ -76,8 +76,10 @@ def test_forgotten_person_excluded_from_read_surfaces_but_resolve_stays_pure() -
     # Read choke-points exclude the forgotten person.
     assert cid not in [p.canonical_id for p in e.get_all_known()]
     assert e.search("alice") == []
-    # resolve() stays pure — it still returns the canonical for joins/provenance.
-    assert e.resolve(_email("alice@example.com")) == cid
+    # Public resolution exposes neither the forgotten person nor their id; the
+    # tombstone-aware suppression check is is_forgotten_identifier.
+    assert e.resolve(_email("alice@example.com")) is None
+    assert e.is_forgotten_identifier(_email("alice@example.com")) is True
 
 
 @pytest.mark.unit

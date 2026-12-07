@@ -15,6 +15,7 @@ import httpx
 from universal_contacts.providers.phone_enrichment._http import PhoneEnrichmentHTTPClient
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.errors import ProviderError
+from universal_contacts.schemas.http import safe_error_fields
 from universal_contacts.schemas.providers import ProviderAccessTier, ProviderManifest, ProviderType
 from universal_contacts.schemas.secrets import SecretStore
 
@@ -62,7 +63,7 @@ class TwilioLookupProvider:
                 url, params={"Fields": "line_type_intelligence"}, auth=(sid, token)
             )
         except (httpx.HTTPError, ProviderError) as exc:
-            logger.warning("twilio lookup failed", extra={"error": str(exc)})
+            logger.warning("twilio lookup failed", extra=safe_error_fields(exc))
             return None
         lti = data.get("line_type_intelligence") or {}
         line_type = lti.get("type")

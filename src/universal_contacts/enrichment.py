@@ -161,7 +161,7 @@ class PhoneEnrichmentEngine:
             if spam_confirmed and skippable:
                 logger.info(
                     "phone_enrichment: skipping name provider after spam",
-                    extra={"provider": cls, "number": number},
+                    extra={"provider": cls},
                 )
                 continue
             try:
@@ -169,7 +169,7 @@ class PhoneEnrichmentEngine:
             except Exception as exc:
                 logger.warning(
                     "phone_enrichment: provider raised; continuing",
-                    extra={"provider": cls, "error": str(exc)},
+                    extra={"provider": cls, "error_type": type(exc).__name__},
                 )
                 continue
             if result is None:

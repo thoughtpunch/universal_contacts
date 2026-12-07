@@ -300,6 +300,13 @@ Configurable source priorities and more owner-fact integration for downstream
 applications. The current public API is `PeopleEngine`, with `IdentitySink`,
 `PersonResolver`, and other boundary protocols in `schemas/protocols.py`.
 
+`PersonResolver.resolve()` and `resolve_batch()` answer a forgotten person's
+identifier exactly like an unknown one (`None`, or no key), so a forgotten ID is
+never exposed. "No match" therefore does not mean "new": before creating a person
+for an unresolved identifier, call `is_forgotten_identifier()` and create nothing
+when it returns true. The engine's own ingest, file import and MCP paths already
+do this.
+
 ## Related projects
 
 Stars, licenses and last-push dates from the GitHub API on 2026-12-06. Commercial products are marked **proprietary/paid**.

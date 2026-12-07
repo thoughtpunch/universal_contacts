@@ -1,14 +1,15 @@
-"""Single-owner invariant: an owner self-stamp always consolidates into the one owner.
+"""Single-owner invariant: exactly one is_owner=1, never zero, never two.
 
-Regression guard for the provider-identity-parity QA finding — a low-trust soft-only is_self
-signal (WhatsApp's owner_self marker) must never spawn an orphan/ghost "self" canonical when
-the owner is already established. Exactly one is_owner=1, never zero, never two, no orphan.
+A provider self-stamp is a claim, not proof. Once the owner is established, a self-stamp that
+carries none of the owner's hard identifiers (WhatsApp's soft owner_self marker, or a record
+with its own keys) is never merged in automatically: it is held on ONE record beside the owner
+as a review question, however often the source repeats it.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -68,8 +69,8 @@ _OWNER_CONTACT = [
 
 
 @pytest.mark.unit
-def test_whatsapp_self_after_owner_folds_no_orphan() -> None:
-    """Soft-only WhatsApp self after a high-trust owner is set folds in — no orphan, no warning."""
+def test_whatsapp_self_after_owner_is_held_for_review_not_folded() -> None:
+    """Soft-only WhatsApp self after the owner is set is one held record and one question."""
     eng, steward = _engine()
     [owner] = eng.assert_identities([_sig(_OWNER_CONTACT, "apple_contacts", is_self=True)])
     owner = str(owner)
@@ -79,13 +80,14 @@ def test_whatsapp_self_after_owner_folds_no_orphan() -> None:
     active = _active_persons(eng)
     owners = [cid for cid, is_owner in active if is_owner == 1]
     assert owners == [owner], "exactly one owner, unchanged"
-    assert len(active) == 1, f"no orphan 'self' canonical; got {active}"
-    assert _owner_blocked_issues(steward) == 0, "no owner_stamp_blocked warning raised"
+    assert len(active) == 2, f"the unproven self record is held, not merged; got {active}"
+    assert _owner_blocked_issues(steward) == 1
+    assert len(eng.list_pending_merge_candidates()) == 1
 
 
 @pytest.mark.unit
 def test_whatsapp_self_before_owner_then_contacts_one_owner() -> None:
-    """Soft-only self seeds the owner; a later real-identifier self yields ONE owner."""
+    """Soft-only self seeds the owner; a later real-identifier self never makes a second owner."""
     eng, _ = _engine()
     [seed] = eng.assert_identities([_sig(_WA_SELF, "whatsapp", is_self=True)])
     seed = str(seed)
@@ -95,23 +97,38 @@ def test_whatsapp_self_before_owner_then_contacts_one_owner() -> None:
 
     active = _active_persons(eng)
     owners = [cid for cid, is_owner in active if is_owner == 1]
-    assert len(owners) == 1, "exactly one owner"
-    assert len([c for c, _ in active]) == 1, f"no second owner-identity canonical; got {active}"
+    assert owners == [seed], "exactly one owner, unchanged"
+    assert len(active) == 2, f"the contact card is held for the owner to link; got {active}"
+    assert len(eng.list_pending_merge_candidates()) == 1
 
 
 @pytest.mark.unit
 def test_repeated_whatsapp_self_is_idempotent() -> None:
-    """Repeated WhatsApp self-stamps after the owner is set never accumulate orphans or warnings."""
+    """Repeated WhatsApp self-stamps land on the one held record: no pile of stray records."""
     eng, steward = _engine()
     [owner] = eng.assert_identities([_sig(_OWNER_CONTACT, "apple_contacts", is_self=True)])
     owner = str(owner)
-    for _ in range(4):
-        eng.assert_identities([_sig(_WA_SELF, "whatsapp", is_self=True)])
+    held = set()
+    for day in range(4):
+        later = NOW + timedelta(days=day)
+        stamp = IdentitySignal(
+            identifiers=[
+                RawIdentifier(identifier_type=t, value=v, source="whatsapp", observed_at=later)
+                for t, v in _WA_SELF
+            ],
+            co_occurrence_context="whatsapp signal",
+            source="whatsapp",
+            observed_at=later,
+            is_self=True,
+        )
+        held.update(str(c) for c in eng.assert_identities([stamp]))
 
     active = _active_persons(eng)
     assert [cid for cid, o in active if o == 1] == [owner]
-    assert len(active) == 1, f"one owner, no orphan after repeats; got {active}"
-    assert _owner_blocked_issues(steward) == 0
+    assert len(held) == 1 and owner not in held
+    assert len(active) == 2, f"one owner and one held record after repeats; got {active}"
+    assert len(eng.list_pending_merge_candidates()) == 1
+    assert _owner_blocked_issues(steward) == 1
 
 
 @pytest.mark.unit
@@ -152,8 +169,8 @@ def test_owner_projection_is_deterministic() -> None:
     b_owner, b_state = run()
     # Owner is one canonical in both; the person-set shape is identical run to run.
     assert (a_owner is not None) and (b_owner is not None)
-    assert len(a_state) == len(b_state) == 1
-    assert {o for _, o in a_state} == {1} and {o for _, o in b_state} == {1}
+    assert len(a_state) == len(b_state) == 2
+    assert sorted(o for _, o in a_state) == sorted(o for _, o in b_state) == [0, 1]
 
 
 @pytest.mark.unit

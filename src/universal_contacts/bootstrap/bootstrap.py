@@ -29,6 +29,7 @@ from universal_contacts import storage
 from universal_contacts.bootstrap.contacts_me_proactive import MeCardData
 from universal_contacts.bootstrap.family_sharing import FamilySharingParticipant
 from universal_contacts.bootstrap.signals import HeldOwnerSignal, OwnerSignal, OwnerSignalReader
+from universal_contacts.normalization import normalize_email
 from universal_contacts.schemas.owner_profile import OwnerCandidate
 from universal_contacts.schemas.timestamps import iso_utc
 
@@ -200,7 +201,7 @@ class OwnerGroundTruthBootstrap:
                 norm_email,
             )
             canonical_id = storage.lookup_identifier(
-                conn, "email", norm_email, as_of=iso_utc(datetime.fromisoformat(self._now))
+                conn, "email", normalize_email(norm_email), as_of=iso_utc(datetime.fromisoformat(self._now))
             )
             candidates.append(
                 OwnerCandidate(

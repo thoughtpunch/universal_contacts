@@ -270,23 +270,18 @@ def test_reset_projection_with_owner_holding_only_unknown_types_appends_no_seed(
     assert storage.count_identity_candidates(conn) == before
 
 
-def test_low_trust_self_stamp_on_unknown_typed_record_folds_into_owner() -> None:
+def test_soft_only_self_stamp_is_held_beside_the_owner_not_folded() -> None:
     engine = _engine()
     owner = _person(engine, (E, "owner@quill.example"), name="Ada Quorn")
     engine.set_owner(_cid(owner))
-    # A soft-only candidate (plus a legacy unknown-typed row) has no independent hard identity.
-    [cand] = engine.assert_identities(
-        [_sig([(URL, "https://q.example/me")], source="apple_calendar")]
-    )
-    cand_id = str(cand.value)
-    _raw_identifier_row(engine, cand_id, "fax", "5550199")
-    conn = engine._conn_or_raise()
-    assert engine._has_independent_hard_key(conn, cand_id) is False
-
-    [folded] = engine.assert_identities(
+    # A soft-only self-stamp proves nothing about who the owner is.
+    [held] = engine.assert_identities(
         [_sig([(URL, "https://q.example/me")], source="apple_calendar", is_self=True)]
     )
-    assert str(folded.value) == owner
+    assert str(held.value) != owner
+    conn = engine._conn_or_raise()
+    assert storage.held_self_claim(conn, owner, "apple_calendar") == str(held.value)
+    assert storage.held_self_claim(conn, owner, "other_source") is None
 
 
 # ── owner confirmation ────────────────────────────────────────────────────────

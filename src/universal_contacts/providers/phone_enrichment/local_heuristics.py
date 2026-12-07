@@ -97,7 +97,7 @@ class LocalHeuristicsProvider:
         # None means the number is unparseable or not a possible number.
         normalized = normalize_phone_e164(number, default_region=self._default_country)
         if normalized is None:
-            logger.debug("local_heuristics: unparseable number", extra={"number": number})
+            logger.debug("local_heuristics: unparseable number")
             return None
         # Same input + region the normalizer just parsed successfully, so this cannot raise.
         # parsed feeds the geo/carrier/tz lookups (not E.164 formatting, not centralized).

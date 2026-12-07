@@ -23,6 +23,7 @@ from universal_contacts.providers.phone_enrichment._common import (
 from universal_contacts.providers.phone_enrichment._http import PhoneEnrichmentHTTPClient
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.errors import ProviderError
+from universal_contacts.schemas.http import safe_error_fields
 from universal_contacts.schemas.providers import ProviderAccessTier, ProviderManifest, ProviderType
 from universal_contacts.schemas.secrets import SecretStore
 
@@ -95,7 +96,7 @@ class CallerNameProvider:
                 params={"type": "caller-name"},
             )
         except (httpx.HTTPError, ProviderError) as exc:
-            logger.warning("telnyx CNAM lookup failed", extra={"error": str(exc)})
+            logger.warning("telnyx CNAM lookup failed", extra=safe_error_fields(exc))
             return None
         caller = (data.get("data") or {}).get("caller_name") or {}
         value = caller.get("caller_name")
@@ -106,7 +107,7 @@ class CallerNameProvider:
         try:
             data = self._http.get_json(url, params={"Fields": "caller_name"}, auth=(sid, token))
         except (httpx.HTTPError, ProviderError) as exc:
-            logger.warning("twilio CNAM lookup failed", extra={"error": str(exc)})
+            logger.warning("twilio CNAM lookup failed", extra=safe_error_fields(exc))
             return None
         caller = data.get("caller_name") or {}
         value = caller.get("caller_name")

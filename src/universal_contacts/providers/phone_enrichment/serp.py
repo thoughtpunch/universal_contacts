@@ -18,6 +18,7 @@ import phonenumbers
 from universal_contacts.providers.phone_enrichment._http import PhoneEnrichmentHTTPClient
 from universal_contacts.schemas.enrichment import EnrichmentResult, PhoneEntityType
 from universal_contacts.schemas.errors import ProviderError
+from universal_contacts.schemas.http import safe_error_fields
 from universal_contacts.schemas.phone import normalize_phone_e164
 from universal_contacts.schemas.providers import ProviderAccessTier, ProviderManifest, ProviderType
 from universal_contacts.schemas.secrets import SecretStore
@@ -112,7 +113,7 @@ class SerpEnrichmentProvider:
             logger.warning("serpapi lookup failed", extra={"status": exc.response.status_code})
             return None
         except (httpx.HTTPError, ProviderError) as exc:
-            logger.warning("serpapi request error", extra={"error": str(exc)})
+            logger.warning("serpapi request error", extra=safe_error_fields(exc))
             return None
 
     def _extract_best(self, payload: dict[str, Any]) -> tuple[str | None, float, str, str | None]:
