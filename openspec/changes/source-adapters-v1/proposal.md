@@ -1,138 +1,103 @@
 # Proposal: Source adapters for 1.0 (`source-adapters-v1`)
 
-**Supersedes `add-universal-source-adapters`**, which is deleted in this commit. That change
-specified 21 adapters and had completed 0 of its 32 tasks. Its contract ideas are kept below.
-The rest is cut to what 1.0 needs.
-
-## Why
-
-Two roadmap roles need sources: the **Linker** (more evidence for "is this this person?") and the
-**Exporter** (vCard, CardDAV write-back, ID maps). The three agent questions are answered better
-with **a few deep sources** than with many shallow ones:
-
-- **Address books** carry the curated names, numbers and dates that answer question 3.
-- **msgvault** carries the handles that people actually message from.
-- **A push format** lets Hermes, OpenClaw and other tools report handles they observe, without
-  us writing a reader for every app.
-
-Writing back the survivorship card closes the loop. The owner's phone and the agent's vault then
-agree.
-
-## What Changes
-
-- **Adapter contract** (kept from the superseded change):
-  - a `SourceAdapter` protocol (`manifest`, `check_health`, `sync`) and an optional
-    `WritableSourceAdapter` (`plan_write_back`, `apply_write_back`);
-  - an `AdapterManifest` that adds `trust_rank` (used by `contact-facts-ledger` survivorship),
-    `supports_incremental`, `supports_write_back`, `required_credentials` and `extra_dependency`;
-  - the cursor kept as JSON in `sync_state.watermark`;
-  - typed `SyncResult` aggregates;
-  - lazy optional extras.
-- **Apple Contacts** conforms to the contract and maps every Claim field: nicknames, postal
-  addresses, birthday, dates, URLs, social and IM handles, organisation, title, department and
-  relations. It stays read-only in 1.0.
-- **Files**: the existing vCard/CSV/JSON import learns the full `ContactFields`:
-  - vCard 2.1, 3.0 and 4.0 through vobject, including the Apple `itemN.X-ABLabel` and
-    `X-ABRELATEDNAMES` forms;
-  - extra optional CSV and JSON columns.
-- **Generic CardDAV, read and write-back**, one adapter for iCloud, Fastmail, Nextcloud and
-  Google:
-  - discovery (RFC 6764);
-  - `sync-collection` tokens (RFC 6578), with a full resync when a token expires;
-  - ETags and `If-Match`/`If-None-Match` on every write.
-- **Google**: CardDAV covers Google in 1.0. There is **no People API adapter** (see Decisions).
-- **msgvault as a source**: curated profiles and their participants are read through msgvault's
-  local HTTP API, gated on its API schema version. Display names arrive as candidates only.
-- **msgvault as an export target**: a vCard 4.0 export, or a CardDAV collection msgvault
-  subscribes to, carrying `UID:urn:uuid:<person_id>`. msgvault adopts a subscribed card's UUID
-  UID, so the ID stays the same in both tools.
-- **JSONL identity-signal push format** (`uc.identity-signal/1`): a documented line format with
-  CLI import. It is previewed by default, gives per-line typed errors, and holds `is_self` lines
-  unless the owner opts in.
-- **Write-back rules**:
-  - write the survivorship card;
-  - never write a forgotten person;
-  - never write `agent` or `inferred` values unless the owner opts in per target;
-  - preserve remote properties we do not model;
-  - stop agent values being laundered into source claims by recording write-back receipts;
-  - dry-run plan first, with an apply bound to the plan digest.
-- **Post-1.0 list** (explicit and out of scope): CRMs (HubSpot, Salesforce, Pipedrive, Twenty,
-  Monica), Microsoft Graph, Google People API, Gmail and calendar headers, CalDAV attendees,
-  Slack, Signal, Telegram, LinkedIn exports, WhatsApp and iMessage readers, and Apple Contacts
-  write-back.
-
-## Capabilities
-
-### Modified Capabilities
-- `source-ingest`: the adapter contract, Apple Contacts field mapping, files, CardDAV, msgvault,
-  the JSONL push format, and the connector inventory.
-- `export`: CardDAV write-back, the msgvault export target, and removal of the stale "no file
-  exporters" baseline requirement.
-- `universal-schema`: the `write_back_receipts` table.
-
-No new capability. The superseded change's `source-adapters` and `source-integrations` fold into
-`source-ingest`.
-
-## Impact
-
-- New `providers/base.py`, `providers/carddav.py`, `providers/msgvault.py` and
-  `signals_jsonl.py`; `apple_contacts.py` and `file_contacts.py` extended; CLI commands `sources`,
-  `sync carddav`, `writeback plan|apply`, `import --format signals-jsonl`.
-- Dependencies: none new in the core. CardDAV uses `httpx` (already a dependency) and stdlib
-  `xml.etree` with expat ≥ 2.4.1; vCard stays in the `vcard` extra.
-- Requires `contact-facts-ledger` (Claims, `ContactFields`, survivorship) and `stable-person-ids`.
+**This change supersedes `add-universal-source-adapters`**, which has been deleted. That change
+specified 21 adapters and completed none of its 32 tasks. Its adapter contract idea is kept.
+After review, direct CardDAV and Google write-back, OAuth and write-back receipts are cut from
+1.0. The roadmap lists them under "Cut from 1.0".
 
 ## Prior Art
 
 Research: [entity resolution and standards](../../../docs/research/2026-12-07-entity-resolution-and-standards.md)
-§2.1–2.4; [msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2, §1.5
-and §6. Repositories checked with `gh api` on 2026-12-07.
+§2.1–2.3 ("reuse vdirsyncer's vdir format rather than writing a DAV client");
+[msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2 and §1.5.
+Repositories were checked with `gh api` on 2026-12-07.
 
 **Reused:**
-- `py-vobject/vobject` (58★, Apache-2.0, pushed 2026-12-07), already the `vcard` extra; the low
-  star count is accepted because it is the maintained fork.
-- `encode/httpx` (16,036★, BSD-3-Clause), already a dependency.
-- The stdlib `xml.etree`.
-- `Kozea/Radicale` (5,284★, GPL-3.0), as an external test server only.
-- msgvault's documented HTTP API: `kenn-io/msgvault` (2,237★, MIT).
-- From this repository: `IdentitySink`, `DirectoryCardSink`, `SourceRecordRetractor`,
-  `sync_state`, the `SecretStore` env-only credential rule, and the `same_person.py` plan-token
-  pattern.
-
-**Considered and not adopted:**
-- `pimutils/vdirsyncer` (1,925★, licence NOASSERTION): a sync application with its own state.
-  It hides sync tokens and ETags, which our write-back must own.
-- `python-caldav/caldav` (415★): CalDAV only.
-- `tiran/defusedxml` (560★, last push 2024-09): stdlib expat already defends against entity
-  expansion.
-- `google-api-python-client` (8,994★): only needed for the People API, which is not adopted.
+- **`pimutils/vdirsyncer`** (1,925★, BSD-3-Clause per its LICENSE; GitHub reports
+  NOASSERTION; pushed 2026-11) runs as the owner's own tool. It syncs iCloud, Fastmail,
+  Nextcloud or Google into a local, read-only **vdir**, which is one `.vcf` file per card. We
+  never import it and never speak DAV.
+- **`py-vobject/vobject`** (Apache-2.0), already the `vcard` extra, parses vCard 3.0.
+- **The existing file importer** (`file_contacts.py`), `DirectoryCardSink`,
+  `SourceRecordRetractor` and `sync_state`.
+- **msgvault's documented local HTTP API** (`kenn-io/msgvault`, 2,237★, MIT).
+- **The `contact-facts-ledger` writers**, which supply Claims, authority stamping, the vCard 4.0
+  serializer and JSContact.
 
 **Built, and why:**
-- A thin CardDAV client (about 4 REPORT/PROPFIND shapes), because no maintained permissive Python
-  CardDAV client library exists.
-- The write-back planner, because survivorship and receipt rules are ours.
+- A complete-snapshot check, because vdir has no completeness marker.
 - The msgvault mapping.
-- The JSONL format, because no standard covers pushed identity observations.
+- The `uc.identity-signal/1` line format, because no standard covers identity observations
+  pushed by agents.
 
-## Decisions
+**Not adopted for 1.0:** a CardDAV client, the Google People API, OAuth, and write-back. These
+add a second commit boundary that cannot be made safe cheaply (Codex review 20).
 
-- **Google through CardDAV, not the People API.** Google CardDAV has sync tokens, ETags and
-  `If-Match` writes. The People API would add a heavy SDK and a second write path for little gain
-  (design.md §4).
-- **Apple Contacts stays read-only.** iCloud users get write-back through CardDAV.
+## Why
+
+The **Linker** needs more evidence for question 1, and the **Exporter** needs files keyed by
+`person_id`. This change delivers both with the least new code:
+- address books arrive as trusted source records through a snapshot the owner controls;
+- msgvault and agents contribute evidence that, under the roadmap's Authority rule, cannot link
+  or merge on its own.
+
+## What Changes
+
+- **Lean adapter contract.** A `SourceAdapter` with `manifest`, `check_health` and `sync`.
+  `AdapterManifest` carries `source_name`, `authority` (`source` or `agent`), `trust_rank`,
+  `required_credentials` and `extra_dependency`. The cursor lives in `sync_state.watermark`.
+  There is no writable adapter in 1.0.
+- **Apple Contacts** is trusted. It maps every Claim field.
+- **Files and vdir snapshots** are trusted.
+  - `ucontacts import vdir PATH --source vdir:<name>` reads one card per file. The card's
+    identity is the file name, which is the vdir item ID.
+  - vCard 3.0 and 4.0 are supported, including Apple `itemN.X-ABLabel`. CSV and JSON gain
+    optional columns.
+  - Absent cards are retired only with **complete-snapshot evidence**: every file parsed, no
+    partial or temporary files, and a directory that did not change during the read. An empty
+    snapshot, or a large drop, needs an explicit owner confirmation.
+- **msgvault is an agent-authority evidence source.** Profiles and participants are read
+  through its API after a schema-version gate. They may locate a person by an existing linkable
+  key; every new value becomes an `agent` Claim.
+- **The JSONL push format** (`uc.identity-signal/1`) carries agent authority. It previews by
+  default and applies with `--yes`. Errors are reported per line, without values. `is_self` is
+  refused, and a line that bridges two people is held for review.
+- **File exports are keyed by `person_id`.**
+  - vCard 4.0 and JSContact (from the ledger) carry `uid` = `urn:uuid:<person_id>`.
+  - CSV and JSON gain a `person_id` column.
+  - Any consumer, msgvault included, can import those files. Dedicated downstream maps come
+    after 1.0.
+- **Post-1.0 list:** CardDAV and Google write-back, OAuth, the Google People API, CRMs,
+  Microsoft Graph, Gmail and calendar headers, Slack, Signal, Telegram, LinkedIn exports,
+  WhatsApp and iMessage readers, Apple Contacts write-back, and downstream ID maps.
+
+## Capabilities
+
+### Modified Capabilities
+- `source-ingest`: the contract, Apple Contacts fields, files and vdir, msgvault, JSONL, and the
+  connector inventory.
+- `export`: `person_id` in every file format; removes the stale "no file exporters" baseline.
+
+## Impact
+
+- New `providers/base.py`, `providers/vdir.py` (a thin wrapper over `file_contacts`),
+  `providers/msgvault.py` and `signals_jsonl.py`.
+- `apple_contacts.py`, `file_contacts.py` and `cli.py` change.
+- No new dependency.
+- Requires `contact-facts-ledger`. The bridge holds and `observe` semantics are
+  `agent-identity-api`'s. Forget blocking is `vault-security`'s.
 
 ## Out of scope
 
-Everything in the post-1.0 list. Hosted OAuth brokers. Background sync daemons; sync runs when
-invoked. Deleting remote cards, except a confirmed plan item for a card UC created for a person
-who is now forgotten.
+Everything in the post-1.0 list. Background sync. Running vdirsyncer for the owner. Any write to
+a remote address book or to msgvault.
 
 ## Open questions
 
-1. Google OAuth: 1.0 reads a bearer token from `UNIVERSAL_CONTACTS_SECRET_<KEY>`. Should we ship
-   an installed-app OAuth flow, which needs a registered client ID?
-2. msgvault participant enumeration: the API documents `/api/v1/people/directory` and
-   `/api/v1/participants/{id}`. Pin the listing route against v0.26 in task 1.2, or fall back to
-   the CLI's `--json`?
-3. Default trust ranks. The proposal is: address books 10, files 20, msgvault 30, pushed signals
-   40.
+1. msgvault participant enumeration: the documented routes are `/api/v1/people/directory` and
+   `/api/v1/participants/{id}`. Should the listing route be pinned against v0.26, or should we
+   fall back to the CLI's `--json`?
+2. Default trust ranks. Proposed: Apple Contacts and vdir 10, files 20. msgvault and pushed
+   lines are `agent` tier, so the rank does not apply to them.
+3. What large-drop threshold should require confirmation? Proposed: retiring more than
+   max(5, 20%) of a source's cards.

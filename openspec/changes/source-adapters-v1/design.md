@@ -2,247 +2,155 @@
 
 ## Context
 
-Today there is one connector: `AppleContactsProvider`, the only entry in `providers.REGISTRY`.
-`file_contacts.py` imports and exports name, emails and phones as JSON, CSV and vCard.
-
-`contact-facts-ledger` adds:
-- `ContactFields` on `DirectoryCard` and `IdentitySignal`;
-- source Claims;
-- survivorship by trust rank.
-
-This change gives those Claims real sources and writes the card back out.
+Today there is one connector, `AppleContactsProvider`. `file_contacts.py` imports and exports
+name, emails and phones. `contact-facts-ledger` adds Claims, authority stamping,
+`ContactFields`, `is_linkable_key`, a vCard 4.0 serializer and JSContact. The roadmap fixes two
+rules:
+- only the owner and owner-configured address books hold **linking authority**;
+- every ingest path holds a record that would bridge two people.
 
 ## Goals / Non-Goals
 
 **Goals:**
-- One adapter contract.
-- Deep coverage of address books, through Apple Contacts and CardDAV.
-- msgvault in both directions.
-- A push format for agents.
-- Write-back that cannot leak agent guesses or forgotten people.
+- Trusted address-book ingest without DAV code.
+- msgvault and agent evidence that never links on its own.
+- File exports keyed by `person_id`.
 
 **Non-Goals:**
-- The post-1.0 list in proposal.md.
-- Background schedulers.
-- Two-way merge of unknown remote edits into owner Claims: a remote edit is a source Claim, and
-  survivorship decides.
+- Any remote write.
+- OAuth.
+- Background sync.
+- Downstream ID maps.
 
 ## Decisions
 
-### 1. Contract (`providers/base.py`, `schemas/providers.py`)
+### 1. Contract
 
-- `AdapterManifest(ProviderManifest)` adds:
-  - `source_name`;
-  - `trust_rank: int`;
-  - `supports_incremental`, `supports_directory_mode` and `supports_write_back`;
-  - `required_credentials: tuple[str, ...]`, which holds `SecretStore` keys, never values;
-  - `extra_dependency: str | None`.
-- `SourceAdapter`:
-  - `manifest()`;
-  - `check_health(secrets, now) -> ProviderHealth`;
-  - `sync(ctx: AdapterSyncContext) -> SyncResult`.
-- `AdapterSyncContext` injects `identity_sink`, `directory_sink`, `retractor`, `secrets`, the
-  stored `watermark`, `default_phone_region` and `now`.
-- `SyncResult` holds aggregates only: `cards_upserted`, `signals_emitted`, `retracted`,
-  `new_watermark` and `cursor_reset`.
-- `WritableSourceAdapter`:
-  - `plan_write_back(people, ctx) -> WriteBackPlan`;
-  - `apply_write_back(plan, plan_token, ctx) -> WriteBackResult`.
-- The registry imports adapters lazily. A missing extra raises `ProviderUnavailableError` with
-  `uv sync --extra <name>` in `user_action`.
-- The watermark is opaque JSON per `sync_state.source`, for example
-  `{"sync_token": "…", "books": {...}}`.
-
-### 2. Source naming
-
-| Adapter | `source` | `card_id` |
-|---|---|---|
-| Apple Contacts | `apple_contacts` | `CNContact.identifier` |
-| Files | `file:<label>` | vCard UID, else a digest of the record |
-| CardDAV | `carddav:<account>/<book>` | the resource href |
-| msgvault | `msgvault` | profile vCard UID, or `participant:<id>` |
-| JSONL push | `push:<tool>` | `content_hash` of the line |
-
-`<account>` is the owner-chosen slug and never an email address, so log lines stay free of
-personal data.
-
-### 3. CardDAV (`providers/carddav.py`)
-
-**Transport.** `httpx.Client` with timeouts. `Retry-After` is honoured on 429 and 503, with
-bounded backoff. Logs record counts only.
-
-**Discovery (RFC 6764).**
-1. `/.well-known/carddav`.
-2. `current-user-principal`.
-3. `addressbook-home-set`.
-4. A Depth-1 `PROPFIND` lists the books.
-
-The owner selects books by slug.
-
-**Initial read.**
-- `sync-collection` with an empty token where the server supports it.
-- Otherwise `PROPFIND getetag` at Depth 1, then `addressbook-multiget` in chunks of 100.
-- The new token is stored.
-
-**Incremental read.**
-- `sync-collection` with the stored token.
-- A 404 member is a deletion and goes to `retract_absent_directory_cards` for that href.
-- A `valid-sync-token` precondition failure (403 or 409) clears the token, runs a full read, and
-  sets `cursor_reset = true`.
-- A full read retracts absent cards only when at least one card was read. This keeps the existing
-  empty-read guard.
-
-**Parsing.** vobject parses vCard 3.0 and 4.0. A parse failure on one card skips that card: the
-href is counted and its card is not retracted. It never aborts the book.
-
-**Authentication** comes from `SecretStore` env keys only:
-- `basic`: user plus an app-specific password, for iCloud, Fastmail and Nextcloud;
-- `bearer`: an OAuth token, for Google.
-
-A 401 returns `ProviderHealth(status=unauthorized, user_action=…)`.
-
-**XML** is parsed with stdlib `xml.etree.ElementTree`. Python's bundled expat ≥ 2.4.1 refuses
-billion-laughs expansion, and a test pins that.
-
-### 4. Google
-
-Google CardDAV (developers.google.com/people/carddav):
-- requires OAuth 2.0;
-- serves vCard 3.0;
-- supports `sync-collection` with tokens valid for 29 days and `getetag`;
-- updates through `PUT` with `If-Match`;
-- creates through `POST`.
-
-The adapter detects the Google host and creates cards by `POST`. Elsewhere it uses `PUT
-<person_id>.vcf` with `If-None-Match: *`.
-
-The People API is not adopted:
-- it adds `google-api-python-client` and a second write path;
-- its `resourceName` drifts on link edits;
-- `otherContacts` are auto-saved strangers, not curated contacts;
-- its only gain is `metadata.verified`.
-
-Revisit after 1.0.
-
-### 5. Write-back (`writeback.py`)
-
-**Plan.** For each target card linked to a person (that is, the person's lineage holds a
-`directory_cards` row for this source), the plan diffs the survivorship card against the fetched
-remote vCard.
-
-**Items.** Each item is `update`, `create`, `delete` or `skip`, with a reason:
-- `create` is planned only for people the owner selects with `--create`; the default is none.
-- `delete` is planned only for a card that this tool created (it has a receipt) for a person who
-  is now forgotten. It is applied only when it is in the confirmed plan.
-
-**What is written.**
-- Current card values only.
-- A value whose governing Claims are all `agent` or `inferred` is excluded unless the target's
-  config lists those tiers in `write_back.include_asserted_by`.
-- A forgotten person is never written.
-
-**What is kept.**
-- Every remote property and parameter UC does not model: `NOTE`, `PHOTO`, `X-*`, groups.
-- The remote `UID` of an existing card. A created card gets `UID:urn:uuid:<person_id>`.
-
-**Plan token.** The plan returns a digest token in the `same_person.py` style, bound to the
-target, each item's ETag and the planned bytes. Apply rejects a stale token.
-
-**Apply.** Each write uses `If-Match: <etag>`.
-- 412 marks the item `conflict_remote_changed`, and the next sync re-plans it. There is no blind
-  retry.
-- Each success appends a `write_back_receipts` row.
-
-**Receipts.**
-
-```sql
-CREATE TABLE IF NOT EXISTS write_back_receipts (
-  receipt_id TEXT PRIMARY KEY NOT NULL CHECK (receipt_id <> ''),
-  source TEXT NOT NULL, card_id TEXT NOT NULL, person_id TEXT NOT NULL,
-  field TEXT NOT NULL, value_normalized TEXT NOT NULL,
-  written_claim_ids TEXT NOT NULL,          -- JSON list; asserted_by is read from these
-  etag_after TEXT, written_at TEXT NOT NULL,
-  created_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT ''
-);
+```python
+class AdapterManifest(ProviderManifest):
+    source_name: str
+    authority: Literal["source", "agent"]
+    trust_rank: int
+    required_credentials: tuple[str, ...]  # SecretStore keys only
+    extra_dependency: str | None
 ```
 
-When a later sync reads a value that matches a receipt for the same `(source, card_id)`, it
-records no new source Claim for that value, and the existing provenance stands. Without this,
-an agent's value written to iCloud would come back as a `source` Claim and outrank its own
-origin. Creating a card also appends a `field = '_card'` marker receipt whose `value_normalized` is
-the href. Forget deletes the person's value receipts and keeps only these markers, which hold no
-contact value. They are what lets a later plan offer to delete a card UC created.
+`SourceAdapter.sync(ctx) -> SyncResult` returns aggregates only: `cards_upserted`,
+`signals_emitted`, `retired`, `held_bridges`, `new_watermark`, `cursor_reset`. The adapter's
+`authority` is what the ledger stamps as `asserted_by`, and an adapter cannot override it per
+record. The registry imports adapters lazily; a missing extra raises `ProviderUnavailableError`
+naming `uv sync --extra <name>`.
 
-### 6. msgvault (`providers/msgvault.py`)
+| Adapter | `source` | `authority` | `card_id` |
+|---|---|---|---|
+| Apple Contacts | `apple_contacts` | source | `CNContact.identifier` |
+| File | `file:<label>` | source | vCard UID, else a record digest |
+| vdir snapshot | `vdir:<name>` | source | file name without `.vcf` |
+| msgvault | `msgvault` | agent | profile vCard UID, or `participant:<id>` |
+| JSONL push | `push:<tool>` | agent | content hash of the line |
 
-- **Version gate.** The adapter reads `GET /api/v1/health`, which needs a key when one is
-  configured, and requires `api_schema_version` ≥ the pinned minimum. Otherwise it returns
-  `ProviderUnavailableError` with an upgrade `user_action`.
-- **Profiles.** `GET /api/v1/people/directory`, paged, gives curated profiles. Each becomes a
-  directory card: `card_id` = the vCard UID, plus profile emails and phones and the display name.
-- **Participants.**
-  - Participants become `IdentitySignal`s, with handles mapped to `IdentifierType`s.
-  - The display name has `IdentityNameKind.candidate`, so it never becomes a curated name.
-    msgvault's rule "names alone never combine people" is kept by construction, because only
-    hard identifiers link.
-  - The participant listing route is pinned in task 1.2 (open question 2).
+### 2. vdir snapshot import
+
+The owner runs vdirsyncer, or any tool that writes the vdir layout (one item per file,
+written atomically), into a directory the owner configures. `ucontacts import vdir PATH --source
+vdir:<name>` parses each `*.vcf` with the existing file importer in directory mode, through
+`DirectoryCardSink`.
+
+**Complete-snapshot evidence.** Absent cards are retired only when all of these hold:
+1. every `.vcf` file parsed;
+2. there are no partial or temporary files (`*.tmp`, dotfiles other than `.vdirsyncer*` status
+   files);
+3. the directory listing and every file's mtime are unchanged between the start and the end of
+   the read;
+4. the read found at least one card, unless the owner passes `--confirm-empty`;
+5. the number of cards to retire is no more than max(5, 20%) of the source's last seen set,
+   unless the owner passes `--confirm-deletions`.
+
+If any check fails, the import still upserts what it read, retires nothing, and reports
+`incomplete_snapshot` with the failed check.
+
+A retired card's Claims are retired at the read time. They are not retracted (ledger §8).
+
+### 3. Apple Contacts and files
+
+Apple Contacts adds these fields to `ContactFields`:
+- `nickname`;
+- `postalAddresses` → `address`;
+- `birthday`, with year-less dates as `--MM-DD`;
+- anniversary `dates` → `anniversary`;
+- `urlAddresses`, `socialProfiles` and `instantMessageAddresses` → `url` or `handle`, through
+  the ledger's `HANDLE_SERVICE_MAP`;
+- organisation, title and department;
+- `contactRelations` → `relationship`.
+
+The file importer:
+- parses vCard 3.0 with vobject and 4.0 with the same reader;
+- maps `itemN.X-ABLabel` to `params.label`;
+- maps `X-ABRELATEDNAMES` to `relationship`;
+- drops vCard 2.1 from 1.0, with a typed error naming the version;
+- accepts optional CSV and JSON columns: `nicknames`, `organization`, `title`, `birthday`,
+  `urls`, `addresses`.
+
+Every hard value passes `is_linkable_key` before it can link (ledger §2).
+
+### 4. msgvault (agent authority)
+
+- **Version gate.** `GET /api/v1/health` must report an `api_schema_version` at or above the
+  pinned minimum. Otherwise the adapter raises `ProviderUnavailableError` with an upgrade
+  `user_action`.
 - **Credentials.** The API key comes from `SecretStore`. The base URL defaults to loopback.
-- **Export target.** `export --format vcard --target msgvault` writes 4.0 cards with
-  `UID:urn:uuid:<person_id>` into a file or a CardDAV collection that msgvault subscribes to. A
-  verification step reads `GET /api/v1/people/by-uid?uid=…` back and reports the profiles it
-  mapped. UC never writes to msgvault's database or write API.
+- **Profiles.** `GET /api/v1/people/directory`, paged, gives curated profiles.
+- **Participants.** Read through the route pinned in task 1.2.
+- **Each record** becomes an observation through `agent-identity-api`'s `observe` with
+  `source = msgvault`:
+  - it may locate a person by an existing linkable key;
+  - every new value becomes an `agent` Claim;
+  - display names are candidates;
+  - a record that reaches two people is held.
+- **The database is never opened.**
 
-### 7. JSONL identity-signal format (`signals_jsonl.py`)
-
-One JSON object per line:
+### 5. JSONL push format (`uc.identity-signal/1`, agent authority)
 
 ```json
 {"schema":"uc.identity-signal/1","source":"push:hermes","observed_at":"2026-12-07T10:00:00Z",
- "identifiers":[{"type":"email","value":"carol@example.com"},
-                {"type":"whatsapp_jid","value":"1234567@lid"}],
- "display_name":"Carol","context":"Hermes WhatsApp gateway","is_self":false}
+ "identifiers":[{"type":"email","value":"carol@example.com"}],
+ "display_name":"Carol","context":"Hermes gateway"}
 ```
 
 **Validation.**
-- `type` must be an `IdentifierType` value.
-- `source` must start with `push:`.
-- `observed_at` must be timezone-aware.
-- Unknown keys are refused, matching `IdentitySignal`'s strictness.
+- `type` is an `IdentifierType` value.
+- `source` matches `push:[a-z0-9_.-]{1,48}`.
+- `observed_at` is timezone-aware.
+- Unknown keys, including `is_self`, are refused.
 - An error names the line number and the field, never the value.
 
-**Ingest.**
-- `import --format signals-jsonl FILE|-` previews by default (counts, would-link, would-create,
-  errors) and applies with `--apply`.
-- Re-pushing a file is cheap and idempotent through the existing input-digest replay cache.
-- `display_name` becomes a candidate name.
-- `is_self: true` lines are held and reported. They apply only with
-  `--trust-self push:<tool>`, so a tool can never silently re-stamp the owner.
+**Applying.**
+- `ucontacts import signals-jsonl FILE|-` previews by default (would-locate, would-create, held,
+  errors) and applies with `--yes`.
+- Each line goes through `observe` exactly as for msgvault.
+- Re-pushing the same file is idempotent.
+- `docs/signals-jsonl.md` documents the format, with a JSON Schema.
 
-### 8. Apple Contacts mapping additions
+### 6. Exports
 
-The adapter adds these to `ContactFields`:
-- `nickname`;
-- `postalAddresses` → `address`;
-- `birthday` → `birthday`, with year-less dates as `--MM-DD`;
-- `dates` labelled anniversary → `anniversary`;
-- `urlAddresses` → `url`, with social URLs also as `handle`;
-- `instantMessageAddresses` and `socialProfiles` → `handle`;
-- `organizationName`, `jobTitle` and `departmentName`;
-- `contactRelations` → `relationship`.
+The vCard 4.0 and JSContact exporters come from the ledger: `uid` = `urn:uuid:<person_id>`.
+`export --format csv|json` gains `person_id` as its first column or key. Exports are local
+files written through the CLI. MCP bulk export is out of 1.0. Forgotten people are never
+exported.
 
-Its existing identifier mapping is unchanged.
+## Review responses
+
+| Finding | Response |
+|---|---|
+| Codex 1 — agent evidence gains authority through JSONL and msgvault | Fixed: §1 `authority = agent`; §4 and §5 route through `observe`. |
+| Codex 2 — a single record fuses two people | §4 and §5 hold bridges through `observe`; trusted imports use the ingest bridge hold from `agent-identity-api`. |
+| Codex 20, agy 22 — unsafe write-back; Google OAuth | Cut: no CardDAV client, write-back, OAuth or receipts. vdir snapshot import with complete-snapshot evidence (§2). |
+| agy 17 — vobject and 4.0, 2.1 | 4.0 emission is the ledger's serializer; vCard 2.1 is dropped from 1.0 (§3). |
+| agy 28 — `--apply` vs `--yes` | Fixed: `--yes`, under the `ucontacts` CLI name. |
+| agy 29e — vdirsyncer licence, defusedxml | Licence corrected to BSD-3-Clause. defusedxml is moot because no XML is parsed. |
 
 ## Risks / Trade-offs
 
-- **CardDAV servers vary.** The adapter is tested against Radicale (an external process) and
-  recorded fixtures for iCloud, Google and Fastmail response shapes, all synthetic.
-- **Receipts suppress some genuine source edits.** If the owner retypes the exact value UC wrote,
-  it stays attributed to the original Claim. That is the honest attribution.
-- **The msgvault API is self-declared alpha.** The version gate makes a break loud, not silent.
-
-## Migration Plan
-
-1. Run the additive DDL for `write_back_receipts`.
-2. Run `git rm` on `add-universal-source-adapters`.
-3. Existing `apple_contacts` sync state keeps working; the first sync after this change fills
-   `fields_json`.
+- **Address-book freshness now depends on the owner's vdirsyncer schedule.** This is accepted
+  for 1.0, because a missed sync only delays updates and never loses data.
+- **vdirsyncer is invisible to us.** The snapshot checks stand in for its exit status.
