@@ -3,14 +3,15 @@
 - [ ] 1.2 Owner answers the two open questions in proposal.md
 
 ## 2. Registry, membership, feed tables
-- [ ] 2.1 Failing tests for the DDL: registry checks, `persons` insert trigger, `person_records` partial unique index, `change_events` kinds, single-row `feed_meta`, `created_at`/`updated_at` and `TABLE_CATEGORIES` entries for every new table
+- [ ] 2.1 Failing tests for the DDL: registry checks, `persons` insert trigger, `person_records` partial unique index, `change_events` kinds, single-row `feed_meta`, `claim_allocations`, `created_at`/`updated_at`, the D9 `TABLE_CATEGORIES` entries and reset behaviour for every new table
 - [ ] 2.2 Add the tables; `record_key(finding)`; migration (seed registry, bind membership, hold double-projected keys, new epoch and cursor key) with idempotency and populated-store tests
-- [ ] 2.3 `ids.mint_person_id` (RFC 9562 v7, §6.2 counter, collision retry); route every minting site through it
+- [ ] 2.3 `registry.bump_revision` as the only revision writer and `registry.claim_holder` as the only allocation reader, with tests
+- [ ] 2.4 `ids.mint_person_id` (RFC 9562 v7, §6.2 counter, collision retry); route every minting site through it
 
 ## 3. Lifecycle
 - [ ] 3.1 `execute_merge` writes the redirect, moves records, appends `merged`
 - [ ] 3.2 `undo_merge` restores the ID, moves records back, appends `unmerged`
-- [ ] 3.3 `preview_split` / split commit with ambiguous-claim allocation, `SplitAllocationRequiredError`, `UseUndoError`, revision bumps, events
+- [ ] 3.3 `preview_split` / split commit with ambiguous-claim allocation appended to `claim_allocations` (no `claims` update), `SplitAllocationRequiredError`, `UseUndoError`, revision bumps, events
 - [ ] 3.4 Whole-source deletion → `dormant`; same record key → `reactivated`; recycled email/phone never reactivates
 - [ ] 3.5 Forget marks `forgotten`, releases records, appends `forgotten` (erasure itself is `vault-security`)
 - [ ] 3.6 `resolve_person_id`; every person reference accepts merged-away IDs and reports `redirected_from`
@@ -22,9 +23,10 @@
 - [ ] 4.4 Tests: interrupted replay (kill between batches), validation failure, write during rebuild, reader during publish, against a populated upgraded store
 
 ## 5. Feed
-- [ ] 5.1 `baseline_snapshot` and `ucontacts changes baseline`
-- [ ] 5.2 `feed_cursor` codec (HMAC, epoch, filter, upper sequence) and `changes_since`; CLI `changes`
-- [ ] 5.3 `merges_since` deprecation; exports carry `urn:uuid:` uid
+- [ ] 5.1 `baseline_snapshot` with its signed cursor and `ucontacts changes baseline`
+- [ ] 5.2 `feed_cursor` codec (HMAC, epoch, filter, upper sequence) as the only minter; `changes_since` with `has_more` over eligible events and the signed delivered boundary; `FeedPage.truncate`; `agent` cause; CLI `changes`
+- [ ] 5.3 Tests: filtered walk ends with `has_more: false`, truncated page resumes with no skipped event, baseline cursor round-trip
+- [ ] 5.4 `merges_since` deprecation; exports carry `urn:uuid:` uid
 
 ## 6. Prove
 - [ ] 6.1 End-to-end: one `person_id` survives merge, undo, split and rebuild; a forgotten ID resolves like a never-issued UUID (release-gate test)

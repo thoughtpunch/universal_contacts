@@ -5,12 +5,24 @@ The store SHALL keep every `person_id` ever issued in `person_id_registry`, SHAL
 
 #### Scenario: Registry schema
 - **WHEN** `create_tables()` initializes the database
-- **THEN** `person_id_registry` has `person_id` (TEXT PK non-empty), `status` (CHECK in `live`, `merged`, `dormant`, `forgotten`), `redirect_to` (non-NULL exactly when `status = 'merged'`), `contact_revision` (INTEGER NOT NULL DEFAULT 0), `minted_at`, `status_changed_at`, `cause`, `created_at` and `updated_at`, and is registered as a ledger in `PeopleDB.TABLE_CATEGORIES`
+- **THEN** `person_id_registry` has `person_id` (TEXT PK non-empty), `status` (CHECK in `live`, `merged`, `dormant`, `forgotten`), `redirect_to` (non-NULL exactly when `status = 'merged'`), `contact_revision` (INTEGER NOT NULL DEFAULT 0), `minted_at`, `status_changed_at`, `cause`, `created_at` and `updated_at`, and is registered as `STATE_META` in `PeopleDB.TABLE_CATEGORIES`
 - **AND** inserting a `persons` row whose `id` has no registry row is rejected by a trigger
 
 #### Scenario: Person-scoped ledgers reference the registry
 - **WHEN** a table that records claims, review decisions or owner bindings about a person is created by any change
 - **THEN** its person column declares `REFERENCES person_id_registry(person_id)`, so deleting and re-creating `persons` rows with `foreign_keys = ON` never violates it
+
+#### Scenario: One contact_revision
+- **WHEN** a claim write, merge, undo or split changes a person's card
+- **THEN** the person's `person_id_registry.contact_revision` is incremented by `registry.bump_revision` in the same transaction, and no other table in the store holds a per-person revision
+
+#### Scenario: Split allocations are appended
+- **WHEN** a split moves claims to a new person
+- **THEN** `claim_allocations` (`allocation_id`, `claim_id`, `from_person_id`, `to_person_id`, `split_event_id`, `allocated_at`, `created_at`, `updated_at`; `LOG_APPEND`) gains one row per moved claim, and no row of it is updated or deleted
+
+#### Scenario: Every new table has a category and a reset rule
+- **WHEN** `assert_table_categories` runs on a migrated store
+- **THEN** `person_id_registry`, `person_records` and `feed_meta` are `STATE_META`, `change_events` and `claim_allocations` are `LOG_APPEND`, the staging tables are `DERIVED`, each has `created_at` and `updated_at`, and `reset_identity_projection()` leaves every row of the first five unchanged
 
 #### Scenario: Registry rows are never deleted
 - **WHEN** any operation, including rebuild, forget and migration, runs
