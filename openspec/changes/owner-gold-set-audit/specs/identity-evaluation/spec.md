@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Owner gold set is report-only and leaks nothing
-The evaluation SHALL keep owner labels in an encrypted store under `UNIVERSAL_CONTACTS_HOME/eval/`, opened through the keyed opener of `vault-encryption-and-lock`, as immutable labels between hashed durable record or observation keys with frozen decision-time features, and SHALL only report on them.
+The evaluation SHALL keep owner labels in a store under `UNIVERSAL_CONTACTS_HOME/eval/`, opened through the `connect_store` of `person-id-registry` so that it is encrypted exactly when the main store is, as immutable labels between hashed durable record or observation keys with frozen decision-time features, and SHALL only report on them.
 
 #### Scenario: Labels from decisions
 - **WHEN** `ucontacts eval labels build` runs
@@ -24,7 +24,7 @@ The evaluation SHALL keep owner labels in an encrypted store under `UNIVERSAL_CO
 - **THEN** they are printed next to the thresholds, separately for audit and decision origins, never change the exit code, and are never used to fit a calibration map
 
 ### Requirement: Owner labels are a forget_jobs consumer
-The label store SHALL register as a consumer of the `forget_jobs` protocol of `vault-forget-erasure`, apply each job in one `labels.db` transaction, and apply pending jobs before any read.
+The label store SHALL register as a consumer of the `forget_jobs` protocol of `forget-erasure`, apply each job in one `labels.db` transaction, and apply pending jobs before any read.
 
 #### Scenario: Forget reaches the gold set
 - **WHEN** a person is forgotten and the `eval_labels` job for that forget epoch is applied
@@ -32,4 +32,4 @@ The label store SHALL register as a consumer of the `forget_jobs` protocol of `v
 
 #### Scenario: Interrupted purge recovers before any read
 - **WHEN** the vault forget committed but the `eval_labels` job was not applied
-- **THEN** the next open of `labels.db` applies it before any read, or fails with the `ForgetPendingError` of `vault-forget-erasure` and its fix command, and applying an already applied job deletes nothing
+- **THEN** the next open of `labels.db` applies it before any read, or fails with the `ForgetPendingError` of `forget-erasure` and its fix command, and applying an already applied job deletes nothing

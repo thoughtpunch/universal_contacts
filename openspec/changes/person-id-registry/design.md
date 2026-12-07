@@ -79,7 +79,7 @@ person the card was archived from.
 Reactivation by ingest needs the same `record_key`; a new record that only shares an email or
 phone with a dormant ID resolves like any new record. Redirects collapse on read; a chain ending
 in `forgotten` resolves as unknown. `staged-rebuild-and-feed` (1b) appends one change event per row
-of this table; erasure on forget is `vault-forget-erasure` (2c).
+of this table; erasure on forget is `forget-erasure` (2c).
 
 ### D5. Split by records
 
@@ -111,7 +111,7 @@ sets `user_version` in the same transaction. A stored version above the newest k
 `MigrationError` naming it. Step 1 is the existing idempotent additive `create_tables` DDL (a
 store at version 0 runs it); step 2 is this change's seed (D8). Every later row appends steps and
 never edits or reorders shipped ones (a test pins shipped names and versions).
-`vault-encryption-and-lock` (2a) runs the runner under its exclusive maintenance lock.
+The runner runs under the exclusive maintenance lock (D10).
 
 ### D8. Seed migration
 
@@ -131,8 +131,35 @@ IDs minted before the newest rebuild marker no longer exist and resolve as unkno
 |---|---|---|
 | `person_id_registry` | `STATE_META` | kept; rows are never deleted |
 | `person_records` | `STATE_META` | kept; rows only gain `released_at` |
+| `vault_meta` | `STATE_META` | kept; rows are never deleted |
 
-Both have `created_at`/`updated_at` and `PeopleDB.TABLE_CATEGORIES` entries.
+All three have `created_at`/`updated_at` and `PeopleDB.TABLE_CATEGORIES` entries.
+
+### D10. One store connection and the maintenance lock
+
+```
+connect_store(path, *, read_only=False) -> sqlite3.Connection      (replaces connect_user_store)
+  ":memory:"                       → stdlib sqlite3, no lock (tests)
+  take <home>/db/.store.lock SHARED (fcntl.flock) for the life of the connection
+  any maintenance journal present  → StoreMaintenanceError (names the finishing command)
+  PRAGMA temp_store = MEMORY; secure_delete = ON; foreign_keys = ON
+  FTS5 with secure-delete missing  → StoreBuildError (no LIKE fallback)
+  pending migrations → run_migrations under LOCK_EX | LOCK_NB, else StoreBusyError
+  read_only → PRAGMA query_only = ON
+```
+
+Every SQLite file we write that holds person data opens through it: the people store, staging
+files, backups, and any later store (row 8b's labels store). An AST test fails on a
+`sqlite3.connect` outside `schemas/db.py` and the read-only external-source readers. Maintenance
+that replaces a store file or migrates it takes `LOCK_EX | LOCK_NB` and fails with
+`StoreBusyError` if any opener holds the lock. The seam is plain SQLite today; the optional
+`store-encryption` change (row 6) adds SQLCipher behind this same call when the owner enables
+encryption, so no caller changes. `secure_delete` and FTS5 `secure-delete` are plain SQLite
+features that forget (2c) relies on whether or not the store is encrypted.
+
+`vault_meta(key PK, value, created_at, updated_at)` holds store-wide settings; the seed step
+writes a random `vault_id`. Row 2b adds `decision_key`, row 2c `forget_salt`. The `vault_` prefix
+names the product's store, not encryption.
 
 ## Review responses (condensed)
 
@@ -140,7 +167,9 @@ Both have `created_at`/`updated_at` and `PeopleDB.TABLE_CATEGORIES` entries.
 - **Codex 7 (rebuild merges outside `execute_merge`).** D6: a rebuild never merges; a proposed
   join becomes a review candidate.
 - **agy 20 (table categories).** D9.
+- **Owner decision 2026-12-07 (no vault).** The maintenance lock, the one connection seam and
+  `vault_meta` moved here from the former `vault-encryption-and-lock`; encryption itself became the
+  optional, later `store-encryption` (row 6). No row before it depends on encryption.
 - **Order review (Codex P1-6, agy 2, 7, 12).** `claim_allocations` and `claims.source_record_id`
   moved to 3a, which is their sole owner; explicit-target binding added (D3) for W1's restore;
-  `PRAGMA user_version` runner added (D7); feed and staged rebuild split out to 1b, after the keyed
-  opener (2a) exists.
+  `PRAGMA user_version` runner added (D7); feed and staged rebuild split out to 1b.

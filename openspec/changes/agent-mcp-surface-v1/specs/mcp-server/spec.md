@@ -42,7 +42,7 @@ The server SHALL NOT register any of the 24 pre-1.0 tool names or the aliases `m
 - **THEN** the call fails as an unknown tool and nothing is read or written
 
 ### Requirement: Families rendered from the authorization matrix
-The set of listed tools, and whether each privileged tool may only preview or may also commit, SHALL be the output of the policy matrix of `vault-authorization-and-receipts` for the server's flags and token; `tools/list` SHALL equal the callable set. The catalogue alone decides which operations have a tool: set owner, import, promote, unforget and address-book writeback have none in 1.0, so their matrix cells are unreachable over MCP.
+The set of listed tools, and whether each privileged tool may only preview or may also commit, SHALL be the output of the policy matrix of `agent-permissions-and-receipts` for the server's flags and token; `tools/list` SHALL equal the callable set. The catalogue alone decides which operations have a tool: set owner, import, promote, unforget and address-book writeback have none in 1.0, so their matrix cells are unreachable over MCP.
 
 #### Scenario: Default server
 - **WHEN** `ucontacts mcp` starts with no flags and no token
@@ -57,14 +57,14 @@ The set of listed tools, and whether each privileged tool may only preview or ma
 - **THEN** the only added tool is `contacts_forget`, and no tool previews set owner, import, promote, unforget or writeback
 
 ### Requirement: The catalogue's own policy rows
-This change SHALL add one MCP row per catalogue tool to the policy matrix of `vault-authorization-and-receipts` and remove the rows of the retired pre-1.0 tools, so that the matrix's MCP rows equal this catalogue.
+This change SHALL add one MCP row per catalogue tool to the policy matrix of `agent-permissions-and-receipts` and remove the rows of the retired pre-1.0 tools, so that the matrix's MCP rows equal this catalogue.
 
 #### Scenario: Matrix follows the catalogue
 - **WHEN** the test suite compares the matrix's MCP rows with the catalogue
 - **THEN** every catalogue tool has exactly one row in its family, no retired tool has a row, `admin` over MCP covers only `contacts_forget`, and set owner, import, export, promote and unforget have no MCP row
 
 ### Requirement: Wire schemas imported from the engine
-Each tool's arguments and result SHALL embed the engine's own schema for the verb it calls (generated from the engine models of `agent-identity-api`, `contact-facts-core`, `location-enrichment`, `staged-rebuild-and-feed` and `vault-authorization-and-receipts`), adding only `content_warning`, `next_step`, `truncated` and field-page cursors; for the same input, the embedded object SHALL equal the engine's return value.
+Each tool's arguments and result SHALL embed the engine's own schema for the verb it calls (generated from the engine models of `agent-identity-api`, `contact-facts-core`, `location-enrichment`, `staged-rebuild-and-feed` and `agent-permissions-and-receipts`), adding only `content_warning`, `next_step`, `truncated` and field-page cursors; for the same input, the embedded object SHALL equal the engine's return value.
 
 #### Scenario: Abstention keeps its candidates
 - **WHEN** `contacts_resolve` and `identity_api.resolve` receive `{names: ["Bob"], org: "Acme"}` on a vault with two Bobs at Acme
@@ -230,7 +230,7 @@ The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_foun
 - **THEN** the claims are written with `asserted_by: agent`, and an op aimed at an owner value reports `outranked`
 
 ### Requirement: Privileged tools preview and hand off to the owner
-`contacts_decide`, `contacts_merge`, `contacts_unmerge` and `contacts_forget` SHALL return the engine preview, `summary`, the decision token of `vault-authorization-and-receipts` as `decision_token`, its `expires_at` (TTL owned by that row) and `next_step` naming `ucontacts decide <decision_token>`, the owner command that row owns.
+`contacts_decide`, `contacts_merge`, `contacts_unmerge` and `contacts_forget` SHALL return the engine preview, `summary`, the decision token of `agent-permissions-and-receipts` as `decision_token`, its `expires_at` (TTL owned by that row) and `next_step` naming `ucontacts decide <decision_token>`, the owner command that row owns.
 
 #### Scenario: Privileged arguments
 - **WHEN** the test suite reads the four input schemas
@@ -242,10 +242,10 @@ The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_foun
 
 #### Scenario: Owner commits
 - **WHEN** the owner runs `ucontacts decide <decision_token>` and answers yes
-- **THEN** the decision commits with `decided_by: owner` after the checks `vault-authorization-and-receipts` and `agent-identity-api` define, in that row's order
+- **THEN** the decision commits with `decided_by: owner` after the checks `agent-permissions-and-receipts` and `agent-identity-api` define, in that row's order
 
 #### Scenario: Expiry comes from the vault policy
-- **WHEN** the owner runs `ucontacts decide` after the TTL of `vault-authorization-and-receipts`
+- **WHEN** the owner runs `ucontacts decide` after the TTL of `agent-permissions-and-receipts`
 - **THEN** it fails with that row's `decision_expired` and commits nothing
 
 ### Requirement: Per-family delegation
@@ -261,7 +261,7 @@ With `--delegate-review` or `--delegate-merge` (and the matching `--allow-*` fla
 
 #### Scenario: Retry answered from the vault receipt
 - **WHEN** a delegated commit is retried with the same `idempotency_key` and request digest
-- **THEN** the receipt in the `operation_receipts` of `vault-authorization-and-receipts` is returned with `replayed: true` and nothing is written again
+- **THEN** the receipt in the `operation_receipts` of `agent-permissions-and-receipts` is returned with `replayed: true` and nothing is written again
 
 ### Requirement: Identity-only defaults and explicit fields
 Person summaries SHALL carry only `person_id`, `display_name` and `redirected_from`. Contact values SHALL be returned only for fields named in `fields`, at most `field_limit` values per field with a per-field cursor. `response_format: detailed` SHALL add explanations and provenance, never unrequested values.
@@ -303,7 +303,7 @@ A failed call SHALL return `isError: true` with one text block of at most 4,000 
 - **THEN** its text block is at most 4,000 characters and contains no name, address or number from the vault
 
 ### Requirement: Error codes
-`code` SHALL come from the error table of `vault-authorization-and-receipts`; this change SHALL add no code of its own, and every code the engine or vault can raise on an MCP path SHALL have exactly one mapped value.
+`code` SHALL come from the error table of `agent-permissions-and-receipts`; this change SHALL add no code of its own, and every code the engine or vault can raise on an MCP path SHALL have exactly one mapped value.
 
 #### Scenario: Ambiguous reference
 - **WHEN** `contacts_get` receives a first name two people share

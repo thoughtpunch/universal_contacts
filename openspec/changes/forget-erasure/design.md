@@ -1,11 +1,14 @@
-# Design: Vault forget erasure
+# Design: Forget erasure
 
 ## Context
 
 Forget today stamps `persons.forgotten_at` (`storage.set_person_forgotten`) and suppresses
-lookups; the values stay and a rebuild drops the stamp. After rows 1a, 2a and 2b there is a
-registry with `forgotten` status and `person_records`, a keyed opener with `secure_delete`,
-`vault_meta`, `pending_decisions` and `operation_receipts`.
+lookups; the values stay and a rebuild drops the stamp. After rows 1a and 2b there is a
+registry with `forgotten` status and `person_records`, the one store connection `connect_store`
+with `secure_delete` and FTS5 `secure-delete`, `vault_meta`, `pending_decisions` and
+`operation_receipts`. Erasure works the same whether or not the optional row 6 later encrypts the
+store. This change's capability is `forget`; the former `vault-security` capability name is not
+used.
 
 ## Decisions
 
@@ -75,7 +78,7 @@ forget_jobs(job_id PK, person_id, store, keys_json, attempts, last_error_code,
 An external store joins `FORGET_PURGERS` with `kind = external` by implementing
 `ExternalForgetStore`: `name`; `keys_for(record_keys) -> list[str]` (its own salted keys, computed
 before the erase so no plaintext leaves either store); `purge(conn, keys)` (idempotent, in one
-transaction of its own file, opened through `connect_user_store`).
+transaction of its own file, opened through `connect_store`).
 
 1. Before the erase, call `keys_for` for each registered external store.
 2. In the erase transaction, insert one job per store with those keys.
@@ -108,7 +111,7 @@ how many are pending.
 | `forget_tombstones` | `STATE_META` | kept | unforget deletes the lineage's |
 | `forget_jobs` | `STATE_META` | kept | deleted when the job completes |
 
-`forget_salt` is a `vault_meta` row (2a's table).
+`forget_salt` is a `vault_meta` row (1a's table).
 
 ## Review responses (condensed)
 

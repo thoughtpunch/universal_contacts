@@ -6,7 +6,8 @@
 verb. Today's CLI already has `resolve`, `show`, `history`, `merge`, `review` (interactive),
 `explain`, `split`, `correct`, `export` and others. Earlier rows add owner commands: `decide`
 (2b), `forget` (2c), promotion and `migrate origin` (3a), `changes baseline` (1b),
-`enrich location` (5), `push` (W1–W3), `vault` (2a), `eval` (8a, 8b).
+`enrich location` (5), `push` (W1–W3), `vault` (2b, 2c), `eval` (8a, 8b). Row 6 adds `vault encrypt|backup|restore|key` later
+under the same group.
 
 ## Decisions
 

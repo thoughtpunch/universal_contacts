@@ -1,6 +1,6 @@
 # Proposal: Owner gold set and audit (`owner-gold-set-audit`)
 
-Roadmap row **8b**. Depends on `vault-encryption-and-lock` (2a), `vault-forget-erasure` (2c)
+Roadmap row **8b**. Depends on `person-id-registry` (1a), `forget-erasure` (2c)
 and `identity-eval-and-calibration` (8a). Can run in parallel with `agent-mcp-surface-v1`.
 
 ## Prior Art
@@ -8,8 +8,9 @@ and `identity-eval-and-calibration` (8a). Can run in parallel with `agent-mcp-su
 ### Reused
 - **`identity-eval-and-calibration`**: metrics, applicability rules, report stamp and
   `ucontacts eval run`; this change adds the owner benchmark to them.
-- **`vault-encryption-and-lock`**: the keyed opener, so `labels.db` is encrypted like the vault.
-- **`vault-forget-erasure`**: record tombstones (`fgt:<hmac>` record-key HMAC) and the generic
+- **`person-id-registry`**: `connect_store`, so `labels.db` is encrypted exactly when the store
+  is (the optional `store-encryption`, row 6, converts it with the rest of the home).
+- **`forget-erasure`**: record tombstones (`fgt:<hmac>` record-key HMAC) and the generic
   `forget_jobs` protocol for stores in other files, with its `ForgetPendingError`; labels plug
   in as one consumer.
 - **Entity-centric estimates** (Binette, Steorts et al. 2024, arXiv 2404.05622) and the
@@ -44,7 +45,7 @@ recovery protocol as every other external store.
   probabilities, then pairs stratified over raw-posterior deciles.
 - **Report-only** owner benchmark (`ucontacts eval run --benchmark owner`): 8a's metrics by
   origin, candidate coverage, entity-centric estimates; never changes the exit code.
-- **Forget**: `labels.db` is a consumer of `vault-forget-erasure`'s `forget_jobs`.
+- **Forget**: `labels.db` is a consumer of `forget-erasure`'s `forget_jobs`.
 
 ## Capabilities
 
@@ -60,7 +61,7 @@ recovery protocol as every other external store.
 ## Out of scope
 
 Fitting a calibration map on owner labels; gating on the owner sample; the forget cascade
-and `forget_jobs` protocol themselves (`vault-forget-erasure`).
+and `forget_jobs` protocol themselves (`forget-erasure`).
 
 ## Open questions
 
@@ -70,7 +71,7 @@ and `forget_jobs` protocol themselves (`vault-forget-erasure`).
 
 Split out of `identity-eval-and-calibration` on 2026-12-07 after the Codex and agy order
 review (agy: "the evaluation change mixes gating calibration with report-only encrypted `labels.db`"; "align the gold set
-on `vault-forget-erasure`'s `forget_jobs`/`ForgetPendingError`"; Codex: "one recovery protocol for evaluation
+on `forget-erasure`'s `forget_jobs`/`ForgetPendingError`"; Codex: "one recovery protocol for evaluation
 labels"). Earlier rounds carried over: Codex 18 (immutable record-pair labels, undo
 unlabelled, person split first), agy 16 (encrypted labels), verify Codex 4 (labels purge).
 The label-specific `LabelPurgePendingError` and `label_purges` receipt are replaced by row 2c's

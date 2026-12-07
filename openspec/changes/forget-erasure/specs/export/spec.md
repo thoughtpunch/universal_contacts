@@ -12,8 +12,8 @@ The engine SHALL expose resolved canonical people, identifiers, search results, 
 #### Scenario: Active person, full directory, and fuzzy search queries
 - **WHEN** a consumer calls `get_person()`, `get_active_person()`, `get_all_known()`, or `search(query, limit)`
 - **THEN** `PersonSummary` objects carry `canonical_id`, `preferred_name`, `identifiers`, and `entity_kind`, with `get_active_person()` returning `None` for merged-away or inactive rows
-- **AND** `search()` queries `persons_fts` with no `LIKE` fallback (a store without FTS5 does not open), appends matches from `name_variants`, and excludes forgotten canonical IDs
+- **AND** `search()` queries `persons_fts` with no `LIKE` fallback (a store without FTS5 `secure-delete` does not open), appends matches from `name_variants`, and excludes forgotten canonical IDs
 
 #### Scenario: Privacy-safe forgotten person read model
 - **WHEN** a consumer calls `get_forgotten()`
-- **THEN** the engine returns `ForgetRecord` models containing `canonical_id`, a display-safe `label` (human preferred name, domain-scoped `"Someone from <domain>"`, or generic placeholder — never a raw email, phone, or handle), `forgotten_at`, `reason`, and `scope`
+- **THEN** the engine returns `ForgetRecord` models containing `canonical_id`, a generic `label` that carries no name, domain, email, phone or handle (the values were erased), `forgotten_at`, `reason`, and `scope`

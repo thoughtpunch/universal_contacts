@@ -1,7 +1,7 @@
 ## 0. Preconditions and verification
 
 - [ ] 0.1 Record the owner's licence and channel decision (ROADMAP owner decision 2); until then the channel is a private index, TestPyPI or a tag release asset and ClawHub publishing is blocked
-- [ ] 0.2 `vault-encryption-and-lock`, `vault-authorization-and-receipts`, `name-folding-and-scorer-v3`, `identity-eval-and-calibration`, `agent-mcp-surface-v1` and `cli-json-parity` archived (key custody, token files, `ucontacts decide`, `anyascii`, `synthetic-10k`, tool names, canonical guide sections, `schema --json`)
+- [ ] 0.2 `agent-permissions-and-receipts`, `store-encryption`, `name-folding-and-scorer-v3`, `identity-eval-and-calibration`, `agent-mcp-surface-v1` and `cli-json-parity` archived (token files, optional key custody, `ucontacts decide`, `anyascii`, `synthetic-10k`, tool names, canonical guide sections, `schema --json`)
 - [ ] 0.3 Verify and record in `design.md`: Hermes skills dir and plugin enable flag; OpenClaw `plugins install` from a repo subdir; Claude Code marketplace install; Codex skills dir and `codex mcp add` syntax (what each client forwards to the model was recorded by `agent-mcp-surface-v1`; re-check it in the manual acceptance)
 
 ## 1. Distribution
@@ -34,7 +34,7 @@
 - [ ] 5.1 `--print` for the four clients with `--source`, `--allow-*`, `--delegate-*`, `--read-only` and key-provisioning text; golden files for every combination
 - [ ] 5.1a Tests: every rendered config installs the hash-pinned wheel (no `git+`, no range); `--token-file` present whenever `--allow-*`/`--delegate-*` is; no `UNIVERSAL_CONTACTS_DB_KEY=` or key value in any output
 - [ ] 5.2 `--check` over fixture configs: configured/not, pinned and stale versions, families, old tool names, skill missing/stale/hand-edited, `key_reachable` true/false, Hermes `unchecked` without PyYAML; exit codes; no file modified
-- [ ] 5.3 README "Use with your agent": one command per client, setup, key provisioning (keychain, or `UNIVERSAL_CONTACTS_DB_KEY_FILE` for headless), token files for elevated families, `single_instance`, `ucontacts decide`
+- [ ] 5.3 README "Use with your agent": one command per client, setup, optional encryption (when it is worth it; key provisioning by keychain, or `UNIVERSAL_CONTACTS_DB_KEY_FILE` for headless), token files for elevated families, `single_instance`, `ucontacts decide`
 
 ## 6. Drift test, listing and acceptance
 

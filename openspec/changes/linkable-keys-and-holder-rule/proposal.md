@@ -66,7 +66,7 @@ correction, a transfer or a split. This row makes them agree.
   `resolution.py` (`_resolve_blocked_hard` loses the stub path), `storage.py`, `engine.py`.
 - `key_status` and `link_key` are exported for row 7a/7b blocking and scoring, which import
   rather than restate them.
-- Depends on row 3a (and through it 1a, 1b, 2a, 2b, 2c). Rows 4a, W2, 7a and 7b build on it.
+- Depends on row 3a (and through it 1a, 1b, 2b, 2c). Rows 4a, W2, 7a and 7b build on it.
 - No new dependency.
 
 ## Out of scope

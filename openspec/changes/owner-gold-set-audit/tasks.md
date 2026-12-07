@@ -1,10 +1,10 @@
 # Tasks
 
 ## 0. Preconditions
-- [ ] 0.1 `vault-encryption-and-lock`, `vault-forget-erasure` and `identity-eval-and-calibration` archived
+- [ ] 0.1 `person-id-registry`, `forget-erasure` and `identity-eval-and-calibration` archived
 
 ## 1. Label store
-- [ ] 1.1 `evaluation/gold.py`: `labels.db` through the keyed opener; schema with hashed record keys and frozen features; label fingerprint
+- [ ] 1.1 `evaluation/gold.py`: `labels.db` through `connect_store`; schema with hashed record keys and frozen features; label fingerprint
 - [ ] 1.2 Harvest (undo unlabelled unless `different`); transitive derivation and contradiction exclusion; idempotent re-run
 
 ## 2. Audit and report
@@ -12,7 +12,7 @@
 - [ ] 2.2 `--benchmark owner`: 8a's metrics by origin, candidate coverage, entity-centric estimates; never gating; label fingerprint in the stamp
 
 ## 3. Forget
-- [ ] 3.1 Register the `eval_labels` consumer with `vault-forget-erasure`'s `forget_jobs`; apply in one transaction; acknowledge
+- [ ] 3.1 Register the `eval_labels` consumer with `forget-erasure`'s `forget_jobs`; apply in one transaction; acknowledge
 - [ ] 3.2 Apply pending jobs on open; `ForgetPendingError` when they cannot be applied
 
 ## 4. CLI

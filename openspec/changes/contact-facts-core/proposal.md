@@ -11,12 +11,11 @@ adapter contract, the Apple mapping and the vCard 4.0 / JSContact codecs.
 - `normalize_email`, `normalize_phone_e164` and the transliteration `matching.py` uses.
 - `corrections` as the audit log; `merge_candidates` for review.
 - Row 1a (`person-id-registry`): `person_id_registry`, its `contact_revision`, merge lineage,
-  the split primitive.
+  the split primitive, `connect_store` and the maintenance lock.
 - Row 1b (`staged-rebuild-and-feed`): the change-event writer (`claim_changed`).
-- Row 2a (`vault-encryption-and-lock`): the keyed opener and maintenance lock.
-- Row 2b (`vault-authorization-and-receipts`): `operation_receipts`, the authorization matrix,
+- Row 2b (`agent-permissions-and-receipts`): `operation_receipts`, the authorization matrix,
   the error table.
-- Row 2c (`vault-forget-erasure`): the `FORGET_PURGERS` registry and tombstones.
+- Row 2c (`forget-erasure`): the `FORGET_PURGERS` registry and tombstones.
 
 **Reused as ideas** (see [entity resolution](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §3, [agent memory](../../../docs/research/2026-12-07-agent-memory-systems.md) §1, [msgvault](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.2–1.3):
 - Graphiti's bitemporal facts, invalidated rather than deleted.
@@ -92,7 +91,7 @@ when it was true, or whether an agent guessed it. This is not a CRM.
   and `--yes` for writes.
 - The MCP mapping (`contacts_update`, `contacts_history`) and the `content_warning` wire field
   belong to row 9a (`agent-mcp-surface-v1`).
-- Depends on rows 1a, 1b (change-event writer), 2a, 2b, 2c. Rows 3b, 4a, 5, W2, W3, 7b and 9a
+- Depends on rows 1a, 1b (change-event writer), 2b, 2c. Rows 3b, 4a, 5, W2, W3, 7b and 9a
   build on it.
 - No new runtime dependency.
 

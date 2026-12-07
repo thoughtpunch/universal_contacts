@@ -1,11 +1,15 @@
-# Design: Vault authorization and receipts
+# Design: Agent permissions and receipts
 
 ## Context
 
 `mcp_server.create_server` registers 24 tools: seven read tools, then — unless `read_only` — every
 write tool, each taking a `confirmation_token` the agent itself can supply.
-`correction_idempotency_keys` keys on a global `idempotency_key`. After rows 1a and 2a there is a
-registry with `contact_revision`, a keyed opener and `vault_meta`.
+`correction_idempotency_keys` keys on a global `idempotency_key`. After row 1a there is a
+registry with `contact_revision`, the one store connection `connect_store` with its maintenance
+lock, and `vault_meta`. Nothing here depends on encryption, which is the optional row 6. This
+change's capability is `permissions`; the former `vault-security` capability name is not used.
+The `vault` CLI group, the `vault.*` Python package and `vault_meta` keep their names: they name
+the product's store, not encryption.
 
 ## Decisions
 
@@ -51,7 +55,8 @@ expired → `agent_token_revoked` / `agent_token_expired`, no effect; `read` kee
 revoked_at, last_used_at, updated_at)`; the principal is `token:<token_id>`, so a reused name is a
 different principal. `ucontacts vault token create --name N --family F… [--expires 30d]` prints
 `uct_` + 43 base64url chars once. `mcp --token-file PATH` (or
-`UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE`) reads it under the key-file permission rules (2a). An
+`UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE`) reads it under the **private-file rule** owned here (`vault.private_file.check`: a regular file
+owned by the user with no group or other permission bits; row 6 reuses it for its key file). An
 option value starting with `uct_`, or `UNIVERSAL_CONTACTS_AGENT_TOKEN` set in the environment, is
 refused naming the file variable. SHA-256 without salt suffices for a 256-bit secret; comparison
 uses `hmac.compare_digest`.

@@ -80,7 +80,7 @@ as derived in `PeopleDB.TABLE_CATEGORIES`, rebuilt inside the projection rebuild
 staged rebuild of `staged-rebuild-and-feed`), updated in the same transaction as every claim,
 merge, undo, split and forget that changes their inputs, and cleared by a projection reset.
 They hold no value that is not already in a claim or name variant. A purger,
-`identity_api.purge_forgotten_index`, is registered in `vault-forget-erasure`'s purger registry
+`identity_api.purge_forgotten_index`, is registered in `forget-erasure`'s purger registry
 and deletes every row of a forgotten lineage in the forget transaction. The tables and their
 reset are a `universal-schema` delta.
 

@@ -12,7 +12,7 @@ Agent and inferred Claims on hard fields SHALL NOT hold tenures until the owner 
 - **THEN** the card does not attach to A
 
 ### Requirement: Ledger stores join the forget registry
-`claims` and `claim_allocations` SHALL be registered in `vault-forget-erasure`'s `FORGET_PURGERS`. A forget SHALL delete the forgotten lineage's Claims, their allocations, and inbound `relationship` Claims that resolve into it, and SHALL pass the lineage's own Claim keys to the tombstone step scoped by Claim interval. Claim writes SHALL refuse a forgotten lineage.
+`claims` and `claim_allocations` SHALL be registered in `forget-erasure`'s `FORGET_PURGERS`. A forget SHALL delete the forgotten lineage's Claims, their allocations, and inbound `relationship` Claims that resolve into it, and SHALL pass the lineage's own Claim keys to the tombstone step scoped by Claim interval. Claim writes SHALL refuse a forgotten lineage.
 
 #### Scenario: Forgetting a previous holder of a transferred number
 - **WHEN** a number moved from F to G in 2024 and F is forgotten

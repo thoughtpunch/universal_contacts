@@ -230,7 +230,7 @@ provider fills is row 4a's.
 
 ### 10. Backfill and `ucontacts migrate origin`
 
-One idempotent run under row 2a's maintenance lock. It never raises authority:
+One idempotent run under row 1a's maintenance lock. It never raises authority:
 
 | Evidence for an `identifiers` row or owner correction | Claim |
 |---|---|
@@ -283,8 +283,8 @@ One idempotent run under row 2a's maintenance lock. It never raises authority:
 
 ## Migration Plan
 
-1. Additive DDL: `claims`, `claim_allocations`, `fields_json`. Requires rows 1a, 1b, 2a, 2b,
-   2c on `main`.
+1. Additive DDL: `claims`, `claim_allocations`, `fields_json`. Requires rows 1a, 1b, 2b, 2c on
+   `main`.
 2. The backfill (§10), under the maintenance lock.
 3. Switch readers to the card; `preferred_name` from the card (§4).
 4. Re-express `correct_person`, `add_identifier` and `assert_fact` (alias, relationship) as

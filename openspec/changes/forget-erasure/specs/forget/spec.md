@@ -22,8 +22,8 @@ Every table that holds a person-scoped row SHALL be covered by an entry in `FORG
 - **WHEN** the test suite inspects the schema
 - **THEN** a test fails if any table with a person column is covered by no purger
 
-#### Scenario: Decrypted copy after forget
-- **WHEN** a decrypted copy of the store is scanned after forgetting a person with synthetic names and identifier values
+#### Scenario: Raw file scan after forget
+- **WHEN** the raw store file (or, if the optional store encryption is on, a decrypted copy) is scanned after forgetting a person with synthetic names and identifier values
 - **THEN** none of those values appears in any table, FTS shadow table or the WAL
 
 ### Requirement: Forget reaches stores in other files

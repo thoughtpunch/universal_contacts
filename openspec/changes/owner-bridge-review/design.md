@@ -18,7 +18,7 @@ people other than the card's own person, or by one other person when the hold ru
 link (veto, card-ambiguous, contested key). One item per `(source, card_id, content_digest)`.
 Signals without a card (agent evidence, messages) keep today's behaviour; they are out of scope.
 
-### D2. Tables (additive, encrypted store once `vault-encryption-and-lock` lands)
+### D2. Tables (additive, in the store)
 
 | Table | Category | Columns |
 |---|---|---|

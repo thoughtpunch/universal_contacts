@@ -38,7 +38,7 @@ The wheel SHALL provide console scripts `ucontacts` and `universal-contacts` and
 - **THEN** the generated `--from` points at the wheel attached to the tag's release, never at `git+<repo>`
 
 ### Requirement: Generated configs reference key and token files
-Generated configs SHALL reference the vault key only as `UNIVERSAL_CONTACTS_DB_KEY_FILE=<path>` or not at all (keychain), SHALL never contain `UNIVERSAL_CONTACTS_DB_KEY` or a key value, and SHALL emit `--token-file <path>` whenever they emit any `--allow-*` or `--delegate-*` flag.
+Generated configs SHALL reference the store key only as `UNIVERSAL_CONTACTS_DB_KEY_FILE=<path>`, and only when the owner has turned on the optional encryption of `store-encryption`, or not at all (plain store or keychain), SHALL never contain `UNIVERSAL_CONTACTS_DB_KEY` or a key value, and SHALL emit `--token-file <path>` whenever they emit any `--allow-*` or `--delegate-*` flag.
 
 #### Scenario: Elevated config is startable
 - **WHEN** the owner runs `ucontacts agent setup --print --agent hermes --allow-review`
@@ -60,7 +60,7 @@ The repository SHALL commit `plugin/` with Agent Plugins v1 `plugin.json` and `m
 - **THEN** it is byte-identical to the committed `plugin/`
 
 ### Requirement: Shared vault across clients
-Packaged configurations SHALL NOT redirect the vault into a per-plugin directory or carry the vault key; every client SHALL use the vault at `UNIVERSAL_CONTACTS_HOME` with the key from `vault-encryption-and-lock` custody.
+Packaged configurations SHALL NOT redirect the vault into a per-plugin directory or carry the vault key; every client SHALL use the vault at `UNIVERSAL_CONTACTS_HOME` with the key, if encryption is on, from `store-encryption` custody.
 
 #### Scenario: Two clients, one vault
 - **WHEN** a person is observed through the Hermes configuration and then resolved through the Claude Code configuration
@@ -122,8 +122,8 @@ Packaged configurations SHALL NOT redirect the vault into a per-plugin directory
 - **THEN** `--check` reports `old_tool_names: ["whois"]` with `contacts_resolve` as the replacement and exits non-zero
 
 #### Scenario: Key not reachable
-- **WHEN** the configured command cannot open the vault because no key is provisioned
-- **THEN** `--check` reports `key_reachable: false` and names the provisioning step of `vault-encryption-and-lock`
+- **WHEN** the home is encrypted and the configured command cannot open the store because no key is provisioned
+- **THEN** `--check` reports `key_reachable: false` and names the provisioning step of `store-encryption`; in a plain home `key_reachable` is `true` with no key
 
 #### Scenario: YAML reader absent
 - **WHEN** the `[agent]` extra is not installed
@@ -162,11 +162,11 @@ Each release candidate SHALL serve the `synthetic-10k` fixture of `identity-eval
 - **THEN** its report carries the evaluation stamp, CPU model, call counts and p50, p95 and p99 per tool, and promotion is refused when any p95 exceeds 250 ms or cold start exceeds 3 s
 
 ### Requirement: Pre-1.0 store upgrades to 1.0
-Each release candidate SHALL upgrade a committed synthetic pre-1.0 plaintext store through the one-command migration of `vault-encryption-and-lock` and then pass the three-question script with every pre-1.0 person keeping its `person_id`.
+Each release candidate SHALL upgrade a committed synthetic pre-1.0 plaintext store through the migration runner of `person-id-registry` and then pass the three-question script with every pre-1.0 person keeping its `person_id`, both as a plain store and after the optional `ucontacts vault encrypt` of `store-encryption`.
 
 #### Scenario: Upgrade then answer
 - **WHEN** the staged wheel upgrades the pre-1.0 fixture under the maintenance lock
-- **THEN** the store is encrypted, every pre-1.0 person resolves to the same `person_id`, and the scripted session passes
+- **THEN** every pre-1.0 person resolves to the same `person_id` and the scripted session passes, and both still hold after `ucontacts vault encrypt`
 
 ### Requirement: Ordered archive rehearsal
 Before promotion, every roadmap row SHALL be archived in roadmap order on a scratch branch with `openspec validate --all --strict` passing after each archive.

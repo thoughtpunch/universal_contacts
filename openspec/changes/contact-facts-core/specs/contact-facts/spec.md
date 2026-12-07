@@ -84,7 +84,7 @@ A `deny` Claim SHALL state that a value is not true over its interval and SHALL 
 - **THEN** the op returns `outranked` and nothing changes
 
 ### Requirement: update_contact batch with CAS, idempotency, and dry run
-The engine SHALL expose `update_contact(reference, changes, source_note, expected_revision, idempotency_key, dry_run)` with ops `add`, `replace`, `retire`, `retract`, applied atomically, returning per-op results, the registry's `contact_revision`, and the ETag `"<person_id>:<contact_revision>"`. Receipts SHALL be stored only in `vault-authorization-and-receipts`' `operation_receipts` with `operation = "update_contact"`.
+The engine SHALL expose `update_contact(reference, changes, source_note, expected_revision, idempotency_key, dry_run)` with ops `add`, `replace`, `retire`, `retract`, applied atomically, returning per-op results, the registry's `contact_revision`, and the ETag `"<person_id>:<contact_revision>"`. Receipts SHALL be stored only in `agent-permissions-and-receipts`' `operation_receipts` with `operation = "update_contact"`.
 
 #### Scenario: Compare-and-swap
 - **WHEN** a request with `replace`, `retire`, or `retract` carries a stale or missing `expected_revision`

@@ -98,7 +98,7 @@ active learning or m/u re-estimation (after 1.0); the MCP stdio latency budget
 
 Earlier rounds (Codex 14, 15, 17, 18, 24; agy 16, 21, 26, 29g; verify 13, 14) are answered in
 `design.md`. The 2026-12-07 order review split the owner gold set into `owner-gold-set-audit`
-(wired to the generic `forget_jobs` of `vault-forget-erasure`), added wrongful-attachment
+(wired to the generic `forget_jobs` of `forget-erasure`), added wrongful-attachment
 counting at commit across sync, import, activation and replay, added the location families
 now that `location-enrichment` precedes this row, and moved the MCP stdio latency budget to
 `agent-packaging`.

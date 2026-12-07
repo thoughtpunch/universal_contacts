@@ -6,8 +6,9 @@
 `directory_cards` (`source = apple_contacts`, `card_id` = unified `CNContact.identifier`). Many
 directory cards are never activated into a person. `person-id-registry` (1a) binds record keys
 `rec:apple_contacts:<card id>` to a `person_id` in `person_records` and offers an explicit-target
-rebind. `vault-encryption-and-lock` (2a) gives the keyed opener and the maintenance lock;
-`vault-authorization-and-receipts` (2b) gives the CLI-only `push.*` policy table (owner commit, no
+rebind; it also gives `connect_store` and the maintenance lock. Nothing here needs encryption
+(the optional row 6 lands later and encrypts these tables with the rest of the store);
+`agent-permissions-and-receipts` (2b) gives the CLI-only `push.*` policy table (owner commit, no
 MCP, not delegable), `operation_receipts` and the audit log. `writeback-feasibility-spike` (0s)
 gives a per-macOS-major, per-container-type verdict for `delete`.
 
@@ -122,7 +123,7 @@ next apply of the same plan after re-validation.
 
 `<home>/db/.addressbook.lock` (`fcntl.flock`, exclusive) is held by every push command and every
 Apple Contacts sync for its whole run; a second holder waits 30 seconds then fails
-`AddressBookBusyError` naming the running command. It is in addition to 2a's maintenance lock.
+`AddressBookBusyError` naming the running command. It is in addition to 1a's maintenance lock.
 
 **Reconcile** runs first in every push command and every Apple Contacts sync. For each intent with
 no outcome:
@@ -173,7 +174,7 @@ rebind, as a recorded operation with the undo item as cause. An undo of an undo 
   `attested`;
 - otherwise `unverified`.
 
-Verification never writes to the address book and holds no contact values outside the encrypted
+Verification never writes to the address book and holds no contact values outside the
 store.
 
 ### 10. Tally
@@ -193,7 +194,7 @@ in that registry. Deleting a forgotten person's cards is W3.
 
 ### 12. Tables
 
-All in the encrypted store, additive DDL, categorized, with `created_at`/`updated_at`; a projection
+All in the store (encrypted iff row 6 is enabled), additive DDL, categorized, with `created_at`/`updated_at`; a projection
 reset keeps all but the derived inventory.
 
 | Table | Category | Holds | Contact values? |

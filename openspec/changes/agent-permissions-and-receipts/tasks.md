@@ -1,5 +1,5 @@
 ## 1. Preconditions
-- [ ] 1.1 Rows 1a (`person-id-registry`) and 2a (`vault-encryption-and-lock`) are archived and synced; owner answers the open questions in proposal.md
+- [ ] 1.1 Row 1a (`person-id-registry`) is archived and synced; owner answers the open questions in proposal.md
 
 ## 2. Policy
 - [ ] 2.1 Failing tests: registered MCP tools equal `MCP_MATRIX` keys; no `CLI_ONLY` prefix is an MCP tool; default server lists exactly the seven read tools
@@ -7,7 +7,7 @@
 - [ ] 2.3 `--allow-*` × token intersection, `AgentTokenRequiredError`, `--delegate-review` / `--delegate-merge`, `never_delegable`, `--read-only` conflicts
 
 ## 3. Tokens
-- [ ] 3.1 `agent_tokens`, `vault token create|list|revoke`, token file with permission rules, `uct_` option and env refusal, per-call re-check
+- [ ] 3.1 `agent_tokens`, `vault token create|list|revoke`, token file under the private-file rule (`vault.private_file.check`, tested here), `uct_` option and env refusal, per-call re-check
 
 ## 4. Decisions
 - [ ] 4.1 `vault_meta.decision_key`; `pending_decisions`; `vault.decisions.preview`; `DECISION_TTL` as the only preview expiry

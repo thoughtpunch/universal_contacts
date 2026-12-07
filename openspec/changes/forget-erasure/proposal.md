@@ -1,4 +1,4 @@
-# Proposal: Vault forget erasure (`vault-forget-erasure`, roadmap row 2c)
+# Proposal: Forget erasure (`forget-erasure`, roadmap row 2c)
 
 ## Prior Art
 
@@ -8,7 +8,7 @@ Research: [entity resolution and standards](../../../docs/research/2026-12-07-en
 **Reused as ideas:** salted identifier-hash tombstones with purge and backup rotation instead of
 crypto-shredding; SQLite `secure_delete` and FTS5 `secure-delete` for erasure; the transactional
 outbox pattern for a purge that must reach a second database file. **Reused code:** stdlib
-`hmac`; SQLCipher settings from row 2a.
+`hmac`; row 1a's `connect_store` settings (`secure_delete`, FTS5 `secure-delete`).
 
 **Built here:** the tombstone block, the purger registry and the external-store job protocol,
 because each binds to our own tables and record keys.
@@ -39,7 +39,7 @@ shared value.
 
 ## Capabilities
 
-- **Modified `vault-security`**: tombstones, purgers, external-store jobs.
+- **New `forget`** (formerly planned as `vault-security`): tombstones, purgers, external-store jobs.
 - **Modified `identity-resolution`**: forget erasure and re-import block.
 - **Modified `universal-schema`**: a forgotten `persons` row is scrubbed, not merely stamped.
 - **Modified `export`**: `get_forgotten()` labels never carry a human name.
@@ -47,7 +47,7 @@ shared value.
 ## Impact
 
 `engine.py` and every ingest path (block), `storage.py` (new tables, purgers), `cli.py`
-(`transfer-key`, `unforget`, `vault forget-*`), new `vault/forget.py`. Depends on rows 1a, 2a, 2b.
+(`transfer-key`, `unforget`, `vault forget-*`), new `vault/forget.py`. Depends on rows 1a, 2b.
 Forget becomes irreversible for data. No new dependency. Platform: POSIX (macOS and Linux).
 
 ## Out of scope

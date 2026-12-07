@@ -3,17 +3,18 @@
 ## Context
 
 `identity-eval-and-calibration` (8a) gates on synthetic and FEBRL data and defines the metrics,
-applicability rules and report stamp. `vault-forget-erasure` (2c) writes record tombstones as
+applicability rules and report stamp. `forget-erasure` (2c) writes record tombstones as
 the record-key HMAC (`fgt:<hmac>`) and runs a generic `forget_jobs` protocol for stores in
 other files: a forget enqueues one job per registered consumer and forget epoch; the consumer
 applies it and acknowledges; until it has, reads of that store fail with `ForgetPendingError`
-naming 2c's replay command. `vault-encryption-and-lock` (2a) provides the keyed opener.
+naming 2c's replay command. `person-id-registry` (1a) provides `connect_store`.
 
 ## Decisions
 
 ### D1. Label store
 
-`UNIVERSAL_CONTACTS_HOME/eval/labels.db`, opened only through 2a's keyed opener. A label is
+`UNIVERSAL_CONTACTS_HOME/eval/labels.db`, opened only through 1a's `connect_store`, so it is encrypted
+exactly when the store is (row 6, optional). A label is
 **immutable** and joins two durable record or observation keys (`source` +
 `source_record_id`, claim ID or observation ID), stored as 2c's record-key HMAC so a tombstone
 matches a label without reversing either; never person IDs, so merges and splits do not rewrite
@@ -37,8 +38,8 @@ labels.
 
 ### D4. Report-only owner benchmark
 
-`ucontacts eval run --benchmark owner` opens the vault read-only and `labels.db` through the
-keyed opener and prints, never gating and never fitting: 8a's metrics as aggregates,
+`ucontacts eval run --benchmark owner` opens the vault read-only and `labels.db` through
+`connect_store` and prints, never gating and never fitting: 8a's metrics as aggregates,
 separately for audit and decision origins; candidate coverage (share of labelled `same` pairs
 ever retrieved or queued); entity-centric estimates (Binette et al. 2024, inverse-inclusion
 weights, seeded bootstrap). The report adds the label fingerprint to 8a's stamp.
@@ -58,7 +59,7 @@ deletes nothing. The count-only receipt is 2c's job record; this change adds no 
 | Finding | Response |
 |---|---|
 | Codex 18 (labels erase distinctions) | D1 immutable record-pair labels with frozen features; D2 undo unlabelled; D3 person split first. |
-| agy 16 (plain `mode=ro`, unencrypted labels) | D1/D4 keyed opener, encrypted. |
+| agy 16 (plain `mode=ro`, unencrypted labels) | D1/D4 `connect_store`; encrypted iff the store is (row 6). |
 | Verify Codex 4 (labels purge) | D5. |
 | Order review: one recovery protocol (Codex), align on `forget_jobs`/`ForgetPendingError` (agy) | D5 replaces `LabelPurgePendingError` and `label_purges`. |
 | agy 24 (drop 100% coverage) | Rejected: 100% line and branch coverage on new and changed modules. |
