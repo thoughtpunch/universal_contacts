@@ -1,69 +1,5 @@
 # Proposal: Vault security (`vault-security`)
 
-## Why
-
-Agents will ask the vault the three questions ("Is this this person?", "Are these two the same
-person?", "Update what we know about this person") all day, and the answers are about real
-people. The roadmap's principles 7 and 8 (contact text is untrusted; local and private,
-encrypted at rest) and the 1.0 gate ("encrypted at rest by default; a plaintext store is
-migrated by one command") are not met today:
-
-- `schemas.db.connect_user_store` opens plain SQLite; AGENTS.md calls the owner's store
-  "unencrypted plain SQLite".
-- Any MCP client that can start `universal-contacts mcp` gets every write tool, including
-  `merge_people`, `split`, `set_owner` and `import`. Only `--read-only` narrows it.
-- Nothing records which agent made which write.
-- `forget_person` sets a reversible tombstone on the `persons` row and keeps every value. A
-  rebuild deletes `persons`, so the tombstone, and with it the re-import block, is lost.
-- Nothing in tool output marks names and notes as text written by other people.
-
-## What Changes
-
-- **Encryption at rest by default.** `connect_user_store` opens the store with SQLCipher via
-  `sqlcipher3`. A new store is encrypted when created. Opening a plaintext store on disk fails
-  closed with `PlaintextStoreError` naming the fix command. In-memory stores (tests) stay
-  plain.
-- **Key custody.** A random 256-bit raw key, read from `UNIVERSAL_CONTACTS_DB_KEY` (hex) if
-  set, else from the OS keychain via `keyring`. The key never appears in logs, argv, the
-  store or error text.
-- **One-command migration.** `universal-contacts vault encrypt` copies a plaintext store into
-  an encrypted one with `sqlcipher_export`, verifies it, swaps it in atomically and deletes the
-  plaintext file and its WAL. It lists, but does not delete, other plaintext copies it finds.
-- **Encrypted backups.** `vault backup` writes an encrypted copy with the same key; every hint
-  that today prints `sqlite3 … ".backup …"` points to it instead.
-- **Write families on MCP.** Every tool belongs to one family: `read`, `observe`, `review`,
-  `merge`, `admin`. `read` and `observe` are on by default; the rest are registered only when
-  enabled, so they are absent from `tools/list` and fail as unknown tools.
-- **Scoped agent tokens.** `vault token create --name hermes --family review` prints a secret
-  once and stores only its SHA-256 hash. `mcp --token-file PATH` enables the token's families.
-  An unknown, expired or revoked token stops the server from starting.
-- **Audit log.** An append-only `audit_log` records every write from MCP and the CLI: actor,
-  surface, tool, family, outcome, error code, `person_id`s and counts. No names, identifier
-  values, arguments or hashes of them.
-- **Forget that sticks.** Forget purges the person's values, records salted hashes
-  (HMAC-SHA-256 with a per-vault secret) of every identity key the person held in
-  `forget_tombstones`, and blocks any re-import that carries one of those keys. The tombstones
-  survive a rebuild. Unforget lifts the block only; nothing comes back.
-- **Untrusted content labelling.** MCP responses that carry contact text include a fixed
-  `content_notice`; the server `instructions` say the same; error messages never quote
-  contact text.
-- **No network listener.** MCP is stdio only.
-
-## Capabilities
-
-- **New `vault-security`**: encryption, key custody, migration, backups, write families,
-  agent tokens, audit log, untrusted labelling, no listener, forget tombstones.
-- **Modified `identity-resolution`**: forget purges and blocks re-import; unforget lifts the
-  block without restoring.
-
-## Impact
-
-- `schemas/db.py`, `storage.py` (four new tables), `engine.py` and ingest paths (forget),
-  `mcp_server.py`, `cli.py` (`vault` group).
-- New dependencies: `sqlcipher3` and `keyring`.
-- Behaviour change: forget becomes irreversible for data. Existing reversible tombstones are
-  converted by the migration (see design D6).
-
 ## Prior Art
 
 Research: [entity resolution and standards](../../../docs/research/2026-12-07-entity-resolution-and-standards.md)
@@ -75,39 +11,83 @@ Research: [entity resolution and standards](../../../docs/research/2026-12-07-en
 | Need | Choice | Stars / licence / last push |
 |---|---|---|
 | Cipher engine | `sqlcipher/sqlcipher` | 7,347 / BSD-3-Clause / 2026-12-01 |
-| Python binding | `coleifer/sqlcipher3` (PyPI `sqlcipher3` 0.6.5, wheels with SQLCipher bundled for CPython 3.10–3.13+ on macOS, Linux and Windows) | 128 / Zlib / 2026-11-23 |
-| Keychain | `jaraco/keyring` (25.7.0) | 1,522 / MIT / 2026-10-29 |
+| Python binding | `coleifer/sqlcipher3` (PyPI 0.6.5, bundled SQLCipher wheels for CPython 3.10–3.13+, macOS/Linux/Windows) | 128 / Zlib / 2026-11-23 |
+| Keychain | `jaraco/keyring` 25.7.0 | 1,522 / MIT / 2026-10-29 |
+| Cross-process lock | stdlib `fcntl.flock` | — |
 
-Rejected: `rogerbinns/apsw` (960) is not a drop-in for stdlib `sqlite3`, so all of
-`storage.py` would change; `utelle/SQLite3MultipleCiphers` (709, MIT) reaches Python only via
-`apsw-sqlite3mc` (16); `rigglemania/pysqlcipher3` (154) is idle since 2023. `sqlcipher3` is
-below our 500-star bar; we accept it because it is a thin DB-API 2 binding mirroring `sqlite3`
-(the swap is one function) and the security comes from SQLCipher. We pin it and test its
-wheel in CI.
+Rejected: `rogerbinns/apsw` (960) is not DB-API compatible with `sqlite3`;
+`utelle/SQLite3MultipleCiphers` (709) reaches Python only via `apsw-sqlite3mc` (16);
+`rigglemania/pysqlcipher3` (154) is idle since 2023. `sqlcipher3` is below our 500-star bar;
+we accept it because it mirrors the `sqlite3` DB-API and the security comes from SQLCipher.
+It is not a drop-in at the type level (its classes do not subclass `sqlite3`'s), so this
+change adds one connection type and one set of error tuples (design D1).
 
-**Reused as ideas:** msgvault's hidden-until-enabled write families, SHA-256 agent tokens
-shown once, loopback-only HTTP and "treat archive content as untrusted"; gogcli's
-`--wrap-untrusted`; server-side enforcement because MCP annotations are only hints; salted
-identifier-hash tombstones with purge plus backup rotation; an audit log with no values.
+**Reused as ideas:** msgvault's write families hidden until enabled, agent tokens stored as
+SHA-256 and shown once, "a model's tool arguments do not count as human approval"; MCP
+annotations are hints only, so the server enforces; salted identifier-hash tombstones with
+purge and backup rotation instead of crypto-shredding; an audit log without values; SQLite
+`secure_delete` and FTS5 `secure-delete` for erasure.
 
-**Built here:** the family table and token check (a few dozen lines around `FastMCP`), the
-audit table, and the forget purge, because they bind to our own schema.
+**Built here:** the authorization matrix, operation receipts, the audit log and the forget
+cascade, because each binds to our own schema.
+
+## Why
+
+Agents ask the vault the three questions all day, about real people. Today:
+
+- `schemas.db.connect_user_store` opens plain SQLite.
+- Any MCP client gets every write tool unless `--read-only`, and an agent can supply both a
+  confirmation token and the "approval" for a merge.
+- Nothing records which agent wrote what; retries share one global idempotency key space.
+- `forget_person` keeps every value behind a reversible tombstone that a rebuild deletes.
+
+## What Changes
+
+- **Encryption at rest by default** through SQLCipher, for the store and every other SQLite
+  file we write that holds person data. A plaintext store fails closed with the fix command.
+- **Key custody**: a random raw key from a permission-checked key file
+  (`UNIVERSAL_CONTACTS_DB_KEY_FILE`, for headless agents) or the OS keychain.
+- **`ucontacts vault encrypt`** migrates under a cross-process maintenance lock that every
+  opener honours, with staged export, verification, durable rename and recovery.
+  **`vault backup`** writes encrypted copies.
+- **One authorization matrix** (family × surface → `none` | `preview` | `commit`), with
+  per-family delegation, token re-check at every call, preview tokens bound to the exact
+  operation, and operation receipts keyed by vault, principal, operation and key
+  (`idempotency_key_reused` on mismatch).
+- **Scoped agent tokens**, hashed, shown once.
+- **Append-only audit log** of writes and previews-to-commit, with no personal data.
+- **Forget** erases the person's values from every store we write and blocks re-import,
+  scoped by source record and tenure over lookup-equivalent key families, never touching a
+  current holder of a transferred or shared value. Never delegable.
+- **No contact text in error messages.** (The `content_warning` field belongs to the MCP
+  change.)
+
+## Capabilities
+
+- **New `vault-security`**: encryption, keys, maintenance lock, migration, backups,
+  authorization matrix, tokens, receipts, audit, forget tombstones.
+- **Modified `identity-resolution`**: forget erasure and re-import block.
+
+## Impact
+
+`schemas/db.py` (connection type, error tuples, keyed openers, lock), every module annotated
+with `sqlite3.Connection` or catching `sqlite3.*`, `storage.py` (new tables), `engine.py` and
+ingest paths (forget), `mcp_server.py` (matrix), `cli.py` (`vault`, `decide`, `unforget`).
+New dependencies: `sqlcipher3`, `keyring`. Forget becomes irreversible for data.
 
 ## Out of scope
 
-- Key rotation (`PRAGMA rekey`), per-person crypto-shredding, hash-chained audit rows.
-- Any HTTP transport, OAuth for MCP, remote access.
-- Family gating on the CLI (the CLI is the owner) and on the Python API.
-- Attribute-level redaction (hiding birthdays or addresses per scope).
-- A CLI `--wrap-untrusted` flag; a `vault restore` command (restore is documented as a copy).
-- Forget scope `this_context`, which keeps its current behaviour.
+- Key rotation, per-person crypto-shredding, hash-chained audit rows.
+- HTTP transport, OAuth, any listener (stdio only in 1.0).
+- Gating the CLI and the in-process Python API (both act as the owner).
+- Attribute-level redaction; MCP tool names, flags and envelope fields (`agent-mcp-surface-v1`).
+- Windows: the maintenance lock uses POSIX `flock`; 1.0 supports macOS and Linux.
+- Erasing copies outside the vault (old backups, OS snapshots, downstream stores); forget
+  reports them and emits the `forgotten` event.
 
 ## Open questions for the owner
 
-1. Env before keychain (proposed, for headless agents and CI), or keychain only with env
-   allowed just for tests?
-2. Keep `observe` on by default for a token-less MCP server, as the roadmap says, or require
-   a token for any write?
-3. Is `export` a `read` tool (proposed, paginated) or `admin`?
-4. Forget is now irreversible. Do you also want a reversible "hide" for 1.0, or is the
-   existing `demote_person` enough?
+1. Delegation flags exist for `review` and `merge` only (admin and forget never). Default
+   none, as the roadmap proposes?
+2. Operation receipts are kept 30 days, then deleted. Long enough?
+3. Supporting Windows in 1.0 would need a lock library; drop Windows (proposed) or add one?
