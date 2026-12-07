@@ -1225,7 +1225,11 @@ class PeopleEngine(BaseEngine):
 
     @log_boundary
     def resolve(self, identifier: RawIdentifier) -> CanonicalID | None:
-        """Exact typed-identifier lookup. Returns None if no match found."""
+        """Exact typed-identifier lookup. Returns None if no match found.
+
+        A forgotten holder is no match: public resolution never exposes a tombstoned person
+        or their id. ``is_forgotten_identifier`` is the tombstone-aware suppression check.
+        """
         conn = self._conn_or_raise()
         norm_val = normalize(identifier)
         # As-of the observation's own moment (time-sliced-identifier-ownership): a meeting from
@@ -1234,7 +1238,7 @@ class PeopleEngine(BaseEngine):
         cid = storage.lookup_identifier(
             conn, identifier.identifier_type.value, norm_val, as_of=iso_utc(identifier.observed_at)
         )
-        if cid is None:
+        if cid is None or storage.is_person_forgotten(conn, cid):
             return None
         return CanonicalID(value=_uuid_from_str(cid))
 
@@ -1264,7 +1268,7 @@ class PeopleEngine(BaseEngine):
             cid = storage.lookup_identifier(
                 conn, ident.identifier_type.value, norm_val, as_of=iso_utc(ident.observed_at)
             )
-            if cid:
+            if cid and not storage.is_person_forgotten(conn, cid):
                 result[norm_val] = CanonicalID(value=_uuid_from_str(cid))
         return result
 
@@ -1565,7 +1569,7 @@ class PeopleEngine(BaseEngine):
         """
         conn = self._conn_or_raise()
         person = storage.get_person(conn, str(canonical_id.value))
-        if person is None or not person.get("is_active", 1):
+        if person is None or not storage.is_live_person(conn, str(canonical_id.value)):
             return None
         identifiers = self._load_identifiers(conn, person["id"])
         return PersonSummary(
@@ -1660,8 +1664,14 @@ class PeopleEngine(BaseEngine):
         forgotten person cannot resurrect them. Reuses the pure resolve + is_forgotten predicate
         (the identifiers table is itself the suppression set).
         """
-        cid = self.resolve(identifier)
-        return cid is not None and self.is_forgotten(cid)
+        conn = self._conn_or_raise()
+        holder = storage.lookup_identifier(
+            conn,
+            identifier.identifier_type.value,
+            normalize(identifier),
+            as_of=iso_utc(identifier.observed_at),
+        )
+        return holder is not None and storage.is_person_forgotten(conn, holder)
 
     @log_boundary
     def get_forgotten(self) -> list[ForgetRecord]:
@@ -2575,6 +2585,9 @@ class PeopleEngine(BaseEngine):
             identifier_type.value if hasattr(identifier_type, "value") else str(identifier_type)
         )
         canonical = storage.lookup_identifier(conn, type_str, normalized, as_of=iso_utc(now))
+        if canonical is not None and storage.is_person_forgotten(conn, canonical):
+            # A forgotten holder is no match, and their value activates nothing.
+            return {"canonical_id": None, "matched": "none", "activated_card_ids": []}
         if canonical is not None:
             with conn:
                 # A demoted person re-appearing revives (D12); forgotten rows stay suppressed.

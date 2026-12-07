@@ -334,6 +334,8 @@ EXPECTED_LOOKUP_CALL_SITES = {
     # to invalidate both parties' replay outcomes.
     ("universal_contacts/engine.py", "record_identifier_transfer"),
     ("universal_contacts/engine.py", "resolve_batch"),
+    # The tombstone-aware suppression probe: as-of the observation, like resolve.
+    ("universal_contacts/engine.py", "is_forgotten_identifier"),
     ("universal_contacts/engine.py", "_resolve_owner_target"),
     ("universal_contacts/engine.py", "find_or_activate_person"),
     ("universal_contacts/resolution.py", "_resolve_signal"),

@@ -1280,7 +1280,11 @@ def _queue_name_stub_candidates(
         ):
             continue
         stubs.extend(storage.lookup_opaque_name_stubs(conn, ident.value))
-    stubs = [stub for stub in dict.fromkeys(stubs) if stub != canonical_id_str]
+    stubs = [
+        stub
+        for stub in dict.fromkeys(stubs)
+        if stub != canonical_id_str and not storage.is_person_forgotten(conn, stub)
+    ]
     if not stubs:
         return
     context = match_context(conn)
@@ -1373,6 +1377,14 @@ def _resolve_signal(
                 hard_matched.append(cid)
 
     unique_hard = list(dict.fromkeys(hard_matched))
+    forgotten = [cid for cid in unique_hard if storage.is_person_forgotten(conn, cid)]
+    if forgotten:
+        # A tombstoned key authorizes no merge. With a live holder present the record is
+        # theirs and the forgotten person's value stays where it is (a held value is never
+        # attached to someone else). A record of forgotten people only stays on one
+        # tombstone, so the suppression binding survives and nobody is revived or merged.
+        unique_hard = [cid for cid in unique_hard if cid not in forgotten] or forgotten[:1]
+        contested_key = contested_key and len(unique_hard) > 1
     if not unique_hard and attribution_matched:
         unique_attr = list(dict.fromkeys(attribution_matched))
         if len(unique_attr) == 1:
@@ -1432,7 +1444,11 @@ def _resolve_signal(
         if cid:
             soft_matched.append(cid)
 
-    unique_soft = list(dict.fromkeys(soft_matched))
+    unique_soft = [
+        cid
+        for cid in dict.fromkeys(soft_matched)
+        if not storage.is_person_forgotten(conn, cid)
+    ]
 
     if not unique_soft:
         # ── Create new person ──────────────────────────
