@@ -31,13 +31,15 @@ one.
 | Source of truth | Stable person IDs that survive merge, undo, split and rebuild; a change feed downstream stores follow | `stable-person-ids` |
 | Fact-rememberer | Contact facts stored as sourced claims with valid time and recorded time; survivorship decides the card | `contact-facts-ledger` |
 | Librarian | Provenance for every value, `history` for every person, audits, and an evaluation set that proves accuracy | `identity-eval-and-calibration` |
-| Exporter | vCard 4.0, JSContact, CSV, JSON files keyed by `person_id`; direct write-back to address books comes after 1.0 | `source-adapters-v1` |
+| Exporter | vCard 4.0, JSContact, CSV, JSON files keyed by `person_id` | `source-adapters-v1` |
+| Cleaner | The owner's reviewed deletes, merges and enrichments pushed back to the macOS address book (and through it to iCloud and Google) as a reviewable, crash-safe, undoable plan | `contacts-writeback` |
 
 ## Prior art: what we reuse and what we build
 
 The research behind this section is summarised in [research notes](#research-notes).
 
-**Reused, unchanged:** the official MCP Python SDK; Click; python-phonenumbers;
+**Reused, unchanged:** the official MCP Python SDK; Click; the Apple Contacts framework through
+PyObjC (the existing `macos` extra); python-phonenumbers;
 email-validator; nameparser; nicknames; RapidFuzz; vobject; SQLite with FTS5.
 
 **Reused as ideas, not code:**
@@ -179,7 +181,8 @@ Tool output marks contact-supplied text with one wire field, `content_warning`.
 0 close-out ── stable-person-ids ──┬── contact-facts-ledger ──┬── agent-identity-api ──┬── agent-mcp-surface-v1 ── agent-packaging
                                    │                          │                        └── identity-eval-and-calibration
                                    ├── vault-security ────────┼── (MCP and eval depend on it)
-                                   │                          └── source-adapters-v1
+                                   │                          ├── source-adapters-v1
+                                   │                          └── contacts-writeback (also needs vault-security)
 ```
 
 | # | Change | Answers | Depends on |
@@ -193,16 +196,19 @@ Tool output marks contact-supplied text with one wire field, `content_warning`.
 | 6 | `identity-eval-and-calibration` | How confident, proven | 3, 4 |
 | 7 | `source-adapters-v1` | More evidence, export | 2 |
 | 8 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 5 |
+| 9 | `contacts-writeback` | Cleaner: push reviewed deletes, merges and enrichments back to the address book | 1, 2, 4 (shares the Apple field mapping with 7) |
 
-An ordered archive rehearsal (archive 0–8 in sequence on a scratch branch, `openspec
+An ordered archive rehearsal (archive 0–9 in sequence on a scratch branch, `openspec
 validate --all --strict` after each) is part of the release gate.
 
 ### Cut from 1.0 on review (2026-12-07)
 
-- **Direct CardDAV/Google write-back** and its OAuth lifecycle and receipt reconciliation: a
-  second commit boundary we cannot make safe cheaply. 1.0 ingests address books from an
-  owner-managed, read-only vdir snapshot (vdirsyncer, BSD-3, ~1.9k★) through the existing file
-  importer, and exports files.
+- **Direct CardDAV and Google People API write targets** and their OAuth lifecycle. 1.0 ingests
+  non-Apple books from an owner-managed, read-only vdir snapshot (vdirsyncer, BSD-3, ~1.9k★)
+  through the existing file importer. Write-back itself is **in** 1.0 by owner directive
+  (2026-12-07) as `contacts-writeback`, through the one local Contacts framework target, which
+  Contacts.app syncs to iCloud and Google; its journal, receipts and reconcile close the
+  second-commit-boundary risk that caused the original cut.
 - **Downstream-specific mappers** (Honcho, OpenClaw Knowledge, msgvault maps): consumers key
   on `person_id` and read the feed; the maps come after 1.0.
 - **Fitting a calibration map on the owner's labels**: 1.0 reports calibration on the owner
@@ -239,6 +245,12 @@ validate --all --strict` after each) is part of the release gate.
   the same artifact is then promoted.
 - The store is encrypted at rest by default; a plaintext store is migrated by one command
   under a maintenance lock.
+- Address-book push (`contacts-writeback`): on the fake contact store, a crash injected at every
+  apply step (after archive, after intent, after save, after outcome) followed by a sync yields
+  zero source Claims for values we wrote, zero lost archives and the correct reconcile outcome;
+  `push undo` restores every deleted card of a scripted plan; no delete runs with an unaccepted
+  loss; on the owner's real store one reviewed plan of at most 10 items applies, syncs back and
+  undoes with zero laundered Claims, aggregates only.
 - 100% line and branch coverage; `openspec validate --all --strict` passes.
 
 ## After 1.0 (not now)
