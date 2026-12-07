@@ -31,10 +31,13 @@ rule or that contact text is untrusted.
 
 - **Distribution.** Distribution name `universal-contacts`, scripts `ucontacts` and
   `universal-contacts`. A tag builds one wheel and sdist, records their SHA-256, and stages them
-  on the owner-approved channel: a private index, TestPyPI, or a git URL. Acceptance runs
+  on the owner-approved channel: a private index, TestPyPI, or a release asset attached to the
+  git tag. Acceptance runs
   against that exact wheel; promotion publishes the same bytes. Public PyPI is **not normative**
-  while the licence is Proprietary (ROADMAP owner decision 2). Generated configs pin the
-  version and the channel (`uvx --from <pinned spec> ucontacts mcp`).
+  while the licence is Proprietary (ROADMAP owner decision 2). Every client path installs that
+  hash-pinned wheel (`uvx --from "universal-contacts @ <wheel URL>#sha256=<hash>" ucontacts mcp`);
+  no path builds from source. Generated configs reference the vault key file
+  (`UNIVERSAL_CONTACTS_DB_KEY_FILE`) and, for elevated families, `--token-file`; never a raw key.
 - **Licence audit** of runtime dependencies before any distribution (`unidecode` is GPL-2.0+,
   `nameparser` LGPL-2.1+); a failing audit blocks staging.
 - **One bundle tree** `plugin/`, rendered from templates in the wheel and committed: Agent

@@ -42,22 +42,37 @@ The server SHALL NOT register any of the 24 pre-1.0 tool names or the aliases `m
 - **THEN** the call fails as an unknown tool and nothing is read or written
 
 ### Requirement: Families rendered from the authorization matrix
-The set of listed tools, and whether each privileged tool may only preview or may also commit, SHALL be the output of the `vault-security` authorization matrix for the server's flags (`--read-only`, `--allow-review`, `--allow-merge`, `--allow-admin`, `--delegate-review`, `--delegate-merge`) and token; `tools/list` SHALL equal the callable set.
+The set of listed tools, and whether each privileged tool may only preview or may also commit, SHALL be the output of the `vault-security` authorization matrix for the server's flags and token; `tools/list` SHALL equal the callable set. The catalogue alone decides which operations have a tool: set owner, import, promote, unforget and address-book writeback have none in 1.0, so their matrix cells are unreachable over MCP.
 
 #### Scenario: Default server
 - **WHEN** `ucontacts mcp` starts with no flags and no token
 - **THEN** the eight read tools plus `contacts_observe` and `contacts_update` are listed and nothing else
 
 #### Scenario: Listed equals callable
-- **WHEN** the test suite enumerates every flag and token-scope combination the matrix accepts
+- **WHEN** the test suite enumerates every flag and token combination the matrix accepts
 - **THEN** for each, every listed tool is callable and every unlisted tool fails as unknown
 
-#### Scenario: No forget delegation
-- **WHEN** the owner runs `ucontacts mcp --delegate-admin`
-- **THEN** the command exits with a usage error naming forget as never delegable
+#### Scenario: Admin family exposes only the forget preview
+- **WHEN** a server runs with `--allow-admin` and a token granting `admin`
+- **THEN** the only added tool is `contacts_forget`, and no tool previews set owner, import, promote, unforget or writeback
+
+### Requirement: Wire schemas imported from the engine
+Each tool's arguments and result SHALL embed the engine's own schema for the verb it calls (generated from the engine models of `agent-identity-api`, `contact-facts-ledger`, `stable-person-ids` and `vault-security`), adding only `content_warning`, `next_step`, `truncated` and field-page cursors; for the same input, the embedded object SHALL equal the engine's return value.
+
+#### Scenario: Abstention keeps its candidates
+- **WHEN** `contacts_resolve` and `identity_api.resolve` receive `{names: ["Bob"], org: "Acme"}` on a vault with two Bobs at Acme
+- **THEN** both return `status: "insufficient_evidence"`, the same two candidates with `matched_fields`, and the same `needed_to_disambiguate`
+
+#### Scenario: Observe hold and miss pass through
+- **WHEN** `contacts_observe` and `identity_api.observe` receive an observation that bridges two people, and then one that locates no one with `if_unmatched: "return"`
+- **THEN** both surfaces return `held` and then `not_found` with equal candidates and nothing written
+
+#### Scenario: Split allocation passes through
+- **WHEN** `contacts_unmerge` previews a split by `record_keys` and the commit names no allocation for an ambiguous claim
+- **THEN** the MCP error is `split_allocation_required` with the same claim IDs the engine's `SplitAllocationRequiredError` lists
 
 ### Requirement: Explicit tool annotations
-Every tool SHALL set all four hints. Read tools SHALL be `readOnly true, destructive false, idempotent true, openWorld false`; `contacts_observe`, `contacts_update`, `contacts_forget`, and `contacts_decide`, `contacts_merge`, `contacts_unmerge` without delegation, SHALL be `false/false/true/false`; the latter three with delegation SHALL be `false/true/true/false`.
+Every tool SHALL set all four hints. Read tools, and privileged tools that can only preview on the running server, SHALL be `readOnly true, destructive false, idempotent true, openWorld false`; `contacts_observe` and `contacts_update` SHALL be `false/false/true/false`; `contacts_decide`, `contacts_merge` and `contacts_unmerge` under delegation SHALL be `false/true/true/false`.
 
 #### Scenario: No hint left to its default
 - **WHEN** the test suite reads `tools/list` in default, all-families and delegated modes
@@ -75,36 +90,36 @@ Every tool SHALL declare an `outputSchema` (JSON Schema 2020-12, `$schema` decla
 - **THEN** the result carries `content_warning` and the text unaltered
 
 ### Requirement: contacts_status schema
-`contacts_status` SHALL take no arguments and return `person_count`, `pending_reviews`, `pending_decisions`, `owner` (person summary or null), `families` (per family: `listed`, `commit` of `none|owner|agent_delegated`), `model_version`, `calibration_status`, `protocol_version`, `server_version` and `next_step`.
+`contacts_status` SHALL take no arguments and return `person_count`, `pending_reviews`, `owner` (person summary or null), `families` (per family: `listed`, `commit` of `none|owner|agent_delegated`), `model_version`, `calibrated_populations`, `protocol_version`, `server_version` and `next_step`.
 
 #### Scenario: Status names the families
-- **WHEN** a server started with `--allow-merge` is asked for status
+- **WHEN** a server started with `--allow-merge` and a token granting `merge` is asked for status
 - **THEN** `families.merge` is `{listed: true, commit: "owner"}`
 
 ### Requirement: contacts_resolve arguments
-`contacts_resolve` SHALL take exactly one of `reference` (string) or `query` (object of `names`, `emails`, `phones`, `handles` as `{type, value}`, `org`, `email_domain`, `city`, `context_note`), plus `limit` (default 5, max 20), `fields`, `response_format` (`concise` default, `detailed`), and pass them to the engine's `resolve`.
+`contacts_resolve` SHALL take exactly one of `reference` (string) or `query` (the engine attribute set: `names`, `emails`, `phones`, `handles` as `{type, value, issuer}`, `org`, `email_domain`, `city`, `context_note`), plus `limit` (default 5, max 20), `fields` and `response_format` (`concise` default, `detailed`).
 
-#### Scenario: Partial description
-- **WHEN** a client calls `contacts_resolve` with `query: {names: ["Bob"], org: "Acme"}`
-- **THEN** the engine receives that attribute set unchanged and the result reports the engine's status and candidates
+#### Scenario: Issuer carried
+- **WHEN** a client passes a handle `{type: "slack_uid", value: "U0EXAMPLE", issuer: "T0EXAMPLE"}`
+- **THEN** the engine receives the issuer and only same-issuer handles match
 
 #### Scenario: Both forms given
 - **WHEN** a client passes both `reference` and `query`
 - **THEN** the call fails with `invalid_argument`
 
 ### Requirement: contacts_resolve result
-The result SHALL carry `status` (`resolved`, `ambiguous`, `not_found`, `insufficient_evidence`), `candidates` (person summary, `match_level`, `probability`, `basis`, `match_key`; `reasons_for` and `reasons_against` when detailed), `calibration` (`model_version`, `status` of `calibrated` or `uncalibrated`), `truncated` and `next_step`.
+The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_found`, `insufficient_evidence`), its candidates on every status (person summary, `match_level`, `basis`, `raw_posterior`, `probability`, `calibrated`, `review_eligible`, `matched_fields`, `match_key`; reasons when detailed), `needed_to_disambiguate`, `more_candidates`, `model_version`, `truncated` and `next_step`.
 
-#### Scenario: Abstention is an answer
-- **WHEN** the engine returns `insufficient_evidence`
-- **THEN** the result has `status: "insufficient_evidence"`, no candidates, and a `next_step` asking for an identifier or a fuller name
+#### Scenario: Abstention is an answer with candidates
+- **WHEN** the engine returns `insufficient_evidence` with candidates
+- **THEN** the result lists those candidates and `needed_to_disambiguate`, and `next_step` asks for the first missing field
 
 #### Scenario: Uncalibrated probability is labelled
-- **WHEN** the scorer's population is not validated by `identity-eval-and-calibration`
-- **THEN** `calibration.status` is `uncalibrated`
+- **WHEN** the candidate's population is not validated
+- **THEN** the candidate carries `calibrated: false` and a `likely_same` top yields `ambiguous`, as the engine decides
 
 ### Requirement: contacts_get arguments and result
-`contacts_get` SHALL take `person_id` or a reference, `fields`, `field_limit` (default 5, max 50), per-field `cursors`, `as_of`, `known_at`, `include_conflicts` and `response_format`, and SHALL return the person summary, `redirected_from`, `contact_revision`, `etag`, the selected fields' current values with `claim_id`, `asserted_by` and validity, `field_names` with counts, and conflicts when asked.
+`contacts_get` SHALL take `person_id` or a reference, `fields`, `field_limit` (default 5, max 50), per-field `cursors`, `as_of`, `known_at`, `include_conflicts` and `response_format`, and SHALL return the person summary, `redirected_from`, `contact_revision`, `etag`, the selected fields' values with `claim_id`, `asserted_by` and validity, `field_names` with counts, and conflicts when asked.
 
 #### Scenario: Identity only by default
 - **WHEN** a client calls `contacts_get` with only `person_id`
@@ -115,36 +130,44 @@ The result SHALL carry `status` (`resolved`, `ambiguous`, `not_found`, `insuffic
 - **THEN** the values are those `get_card` returns for that `as_of`
 
 ### Requirement: contacts_compare arguments and result
-`contacts_compare` SHALL take `candidate_id`, or `a` and `b` each a reference or an attribute set (a virtual record that is never stored), and `response_format`; it SHALL return `match_level`, `probability`, `calibration`, `match_key`, `reasons_for`, `reasons_against`, `basis`, `next_action` (`already_same`, `propose_merge`, `vetoed`, `observe`, `none`), `not_merged_because` for two stored persons, and `next_step`.
+`contacts_compare` SHALL take `candidate_id`, or `a` and `b` each a reference or an engine attribute set (a virtual record that is never stored), and `response_format`; it SHALL return the engine judgment, Explanation, `matched_fields`, `next_action` (`already_same`, `vetoed`, `held`, `propose_merge`, `observe`, `none`), `not_merged_because` for two stored persons, and `next_step`.
 
 #### Scenario: Virtual side writes nothing
 - **WHEN** a client compares a stored person with an attribute set
-- **THEN** the store's change counter is unchanged and `next_action` follows the engine's rule
+- **THEN** the store's change counter is unchanged and the result equals `identity_api.compare`
 
-#### Scenario: Why not merged
-- **WHEN** two stored persons were vetoed by the owner
-- **THEN** `match_level` is `different` and `not_merged_because` is `vetoed`
+#### Scenario: Contested pair
+- **WHEN** two stored persons contest a hard value
+- **THEN** `match_level` is `different` with basis `conflict` and `next_action` is `held`
 
 ### Requirement: contacts_history arguments and result
-`contacts_history` SHALL take `person_id`, `kinds` (any of `merges`, `splits`, `decisions`, `claims`), optional `field` for one field's history, `limit` (default 20, max 100) and `cursor`, and SHALL return `events` (`event_id`, `kind`, `at`, `decided_by` or `asserted_by`, `summary`, `can_undo`), `next_cursor` and `has_more`.
+`contacts_history` SHALL take `person_id`, `kinds` (any of `merges`, `splits`, `decisions`, `claims`), optional `field`, `limit` (default 20, max 100) and `cursor`, and SHALL return `events` (`event_id`, `kind`, `at`, `decided_by` or `asserted_by`, `summary`, `can_undo`), `next_cursor` and `has_more`.
 
 #### Scenario: Field history
 - **WHEN** a client calls `contacts_history` with `kinds: ["claims"]` and `field: "phone"`
 - **THEN** the events are the engine's `field_history` for that field, retracted claims included, paged
 
 ### Requirement: contacts_changes passes the feed contract through
-`contacts_changes` SHALL take `cursor` and `limit` and return the engine's `changes_since` page unchanged: `events` (including `dormant`, `reactivated` and `claim_changed` with `contact_revision`), `next_cursor`, `has_more` and `complete_through` as the last delivered sequence, with the engine's `invalid_cursor` on an unusable cursor.
+`contacts_changes` SHALL take `cursor`, or `after` (a baseline watermark), plus `limit` and `kinds`, and return the engine's `changes_since` page: `events`, `next_cursor`, `has_more` and `complete_through` as the last delivered sequence, with the engine's `invalid_cursor` on an unusable cursor. To meet the response budget it SHALL pass a smaller `limit` to the engine and SHALL NOT drop events from an engine page.
 
 #### Scenario: Same page on both surfaces
 - **WHEN** the engine and `contacts_changes` are called with the same cursor and limit
 - **THEN** the events, cursor and `complete_through` are equal
 
-#### Scenario: Baseline watermark
-- **WHEN** a consumer passes the watermark cursor printed by the CLI baseline export
-- **THEN** `contacts_changes` returns events after that watermark
+#### Scenario: From a baseline
+- **WHEN** a consumer passes the watermark of `ucontacts changes baseline` as `after`
+- **THEN** `contacts_changes` returns the events after that watermark with a signed `next_cursor`
+
+#### Scenario: Budget never skips events
+- **WHEN** the requested page would exceed the budget
+- **THEN** the result holds fewer events, `complete_through` is the last returned event's `seq`, and following `next_cursor` delivers the next event
 
 ### Requirement: contacts_review arguments and result
-`contacts_review` SHALL take `limit` (default 20, max 100), `cursor`, `min_level` (default `possibly_same`), `owner_only` and `response_format`, and return `items` (`candidate_id`, two person summaries, `match_level`, `probability`, a one-line headline), `total`, `next_cursor` and `has_more`.
+`contacts_review` SHALL take `limit` (default 20, max 100), `cursor`, `min_level` (default `possibly_same`), `owner_only` and `response_format`, and return `items` (`candidate_id`, two person summaries, `match_level`, `probability`, `review_eligible`, `held_reason`, a one-line headline), `total`, `next_cursor` and `has_more`. Held cases (contested keys, bridge holds) and `review_eligible` cases SHALL be included whatever their level; `min_level` SHALL filter only the others.
+
+#### Scenario: Held contested pair appears by default
+- **WHEN** a contested pair reads `different` and the client calls `contacts_review` with default arguments
+- **THEN** the pair is listed with `held_reason: "contested_identifier"`
 
 #### Scenario: Walk to the end
 - **WHEN** a client follows `next_cursor` until `has_more` is false
@@ -158,22 +181,22 @@ The result SHALL carry `status` (`resolved`, `ambiguous`, `not_found`, `insuffic
 - **THEN** the text equals the skill's overview section
 
 ### Requirement: contacts_observe arguments and result
-`contacts_observe` SHALL take `source`, `identifiers`, `names`, optional `context`, `if_exists` (`return` default, `error`) and `idempotency_key`, call the engine's `observe`, and return `status` (`matched_existing`, `created`, `ambiguous`, `insufficient_evidence`), `person_id`, `candidates`, `unapplied` and `next_step`. Every value it adds SHALL be an `agent` claim without linking authority.
+`contacts_observe` SHALL take `source`, `identifiers` (issuer included for handles), `names`, optional `context`, `if_unmatched` (`return` default, `create`) and `idempotency_key`, and return the engine's `status` (`matched_existing`, `created`, `held`, `ambiguous`, `not_found`, `insufficient_evidence`), `person_id`, `candidates`, `unapplied` and `next_step`. Every value it adds SHALL be an `agent` claim without linking authority.
 
 #### Scenario: Located but not linked
 - **WHEN** an observation's email locates one person and carries a new phone number
-- **THEN** the status is `matched_existing` and the phone is stored as an `agent` claim that does not enter the linking index
+- **THEN** the status is `matched_existing` and the phone is an `agent` claim that opens no identifier tenure
+
+#### Scenario: Unmatched evidence is not minted by default
+- **WHEN** no linkable key locates a person and `if_unmatched` is `return`
+- **THEN** nothing is written and the status is `ambiguous`, `not_found` or `insufficient_evidence` with candidates
 
 #### Scenario: Refusal looks like forget
-- **WHEN** an observed identifier belongs to a forgotten person
-- **THEN** it is listed in `unapplied` with reason `not_applied`, exactly as a fail-closed refusal is
-
-#### Scenario: Existing person refused
-- **WHEN** `if_exists` is `error` and the evidence matches an existing person
-- **THEN** the call fails with `person_exists` and nothing is written
+- **WHEN** an observed value belongs to a forgotten person
+- **THEN** it is listed in `unapplied` with reason `not_applied`, exactly as a ledger refusal is
 
 ### Requirement: contacts_update arguments and result
-`contacts_update` SHALL take `person_id` or a reference, `changes` (each `{op: add|replace|retire|retract, field, value?, replaces?, params?, valid_from?, valid_to?}`), `source_note`, `expected_revision`, `idempotency_key` and `dry_run`, call the engine's `update_contact` atomically as an `agent` writer, and return per-op results (`applied`, `no_op`, `outranked`, `conflict`), `contact_revision`, `etag`, `redirected_from` and `would_queue_review` on a dry run.
+`contacts_update` SHALL take `person_id` or a reference, `changes` (each `{op: add|replace|retire|retract, field, value?, replaces?, params?, valid_from?, valid_to?}`), `source_note`, `expected_revision`, `idempotency_key` and `dry_run`, call `update_contact` atomically as an `agent` writer, and return per-op results (`applied`, `no_op`, `outranked`, `conflict`), `contact_revision`, `etag`, `redirected_from` and `would_queue_review` on a dry run.
 
 #### Scenario: Dry run is the preview
 - **WHEN** a client calls `contacts_update` with `dry_run: true`
@@ -184,42 +207,42 @@ The result SHALL carry `status` (`resolved`, `ambiguous`, `not_found`, `insuffic
 - **THEN** the call fails with `revision_conflict` carrying the current revision and nothing is applied
 
 #### Scenario: Agent claims need no owner step and never outrank the owner
-- **WHEN** a client commits an update without any decision token
+- **WHEN** a client commits an update
 - **THEN** the claims are written with `asserted_by: agent`, and an op aimed at an owner value reports `outranked`
 
 ### Requirement: Privileged tools preview and hand off to the owner
-`contacts_decide` (`candidate_id` or `a`,`b`; `decision` of `same|different|defer`; `preferred_name`), `contacts_merge` (`a`, `b`, `preferred_name`, `override_veto`), `contacts_unmerge` (`merge_event_id`, or `person_id` and `identifier_ids`) and `contacts_forget` (`person_id`, `reason`) SHALL write only a pending decision and return `preview`, `summary`, `decision_token`, `expires_at` and `next_step` naming `ucontacts decide <decision_token>`.
+`contacts_decide`, `contacts_merge`, `contacts_unmerge` and `contacts_forget` SHALL return the engine preview, `summary`, the signed preview token as `decision_token`, its `expires_at` (TTL owned by `vault-security`) and `next_step` naming `ucontacts decide <decision_token>`.
+
+#### Scenario: Privileged arguments
+- **WHEN** the test suite reads the four input schemas
+- **THEN** `contacts_decide` takes `candidate_id` or `a` and `b`, `decision` (`same`, `different`, `defer`) and `preferred_name`; `contacts_merge` takes `a`, `b`, `preferred_name` and `override_veto`; `contacts_unmerge` takes `merge_event_id`, or `person_id`, `record_keys`, `move_claims` and `keep_claims`; `contacts_forget` takes `person_id` and `reason`
 
 #### Scenario: Agent cannot commit a merge alone
-- **WHEN** a client on a server without `--delegate-merge` calls `contacts_merge` twice, the second time with the returned `decision_token`
-- **THEN** the second call returns the same preview, no merge is committed, and `next_step` names `ucontacts decide`
+- **WHEN** a client on a server without `--delegate-merge` calls `contacts_merge` again with the returned `decision_token`
+- **THEN** no merge is committed and `next_step` names `ucontacts decide`
 
 #### Scenario: Owner commits
 - **WHEN** the owner runs `ucontacts decide <decision_token>` and answers yes
-- **THEN** the decision commits with `decided_by: owner` after the authorization matrix and the engine review token are re-checked under the write lock
+- **THEN** the decision commits with `decided_by: owner` after the checks `agent-identity-api` and `vault-security` define, in their order
 
-#### Scenario: Evidence changed
-- **WHEN** either person changed after the preview and the owner runs `ucontacts decide`
-- **THEN** it fails with `stale_review`, commits nothing and tells the owner to ask for a new preview
-
-#### Scenario: Old pending decision
-- **WHEN** the owner runs `ucontacts decide` more than 24 hours after the preview
-- **THEN** it fails with `decision_expired` and commits nothing
+#### Scenario: Expiry comes from the vault policy
+- **WHEN** the owner runs `ucontacts decide` after the `vault-security` preview TTL
+- **THEN** it fails with `review_token_expired` and commits nothing
 
 ### Requirement: Per-family delegation
-With `--delegate-review` or `--delegate-merge`, the matching tool called with its `decision_token` and an `idempotency_key` SHALL commit after the same re-checks, record `decided_by: agent_delegated` in the audit log and the event, and stay undoable. Forget SHALL never be delegable.
+With `--delegate-review` or `--delegate-merge` (and the matching `--allow-*` flag and token the matrix requires), the matching tool called with its `decision_token` and an `idempotency_key` SHALL commit through the same checks as `ucontacts decide`, record `decided_by: agent_delegated`, and stay undoable. Forget SHALL never be delegable.
 
 #### Scenario: Delegated merge
-- **WHEN** a server with `--delegate-merge` receives `contacts_merge` with a valid `decision_token`
+- **WHEN** a delegated merge server receives `contacts_merge` with a valid `decision_token`
 - **THEN** the merge commits with `decided_by: agent_delegated` and `contacts_history` shows it with `can_undo: true`
 
 #### Scenario: Forget stays with the owner
 - **WHEN** a client calls `contacts_forget` with a `decision_token` on any server
 - **THEN** nothing is forgotten and `next_step` names `ucontacts decide`
 
-#### Scenario: Retry returns the receipt first
-- **WHEN** a delegated commit is retried with the same `idempotency_key` and request digest after it committed
-- **THEN** authority is re-checked and the original receipt is returned without a freshness check; a different digest fails with `idempotency_key_reused`
+#### Scenario: Retry answered from the vault receipt
+- **WHEN** a delegated commit is retried with the same `idempotency_key` and request digest
+- **THEN** the `vault-security` receipt is returned with `replayed: true` and nothing is written again
 
 ### Requirement: Identity-only defaults and explicit fields
 Person summaries SHALL carry only `person_id`, `display_name` and `redirected_from`. Contact values SHALL be returned only for fields named in `fields`, at most `field_limit` values per field with a per-field cursor. `response_format: detailed` SHALL add explanations and provenance, never unrequested values.
@@ -247,7 +270,7 @@ The default `tools/list` response SHALL serialise to at most 20,000 bytes and th
 - **THEN** the catalogue is at most 20,000 bytes and the instructions at most 2,000 characters
 
 ### Requirement: One cursor codec
-Every cursor SHALL be produced and checked by the engine's cursor codec from `stable-person-ids`, scoped to one tool and one filter. A cursor used with another tool or filter, or malformed, SHALL fail with `invalid_cursor` and a `user_action` to restart.
+Every cursor SHALL be produced and checked by the signed cursor codec of `stable-person-ids`, scoped to one tool and one filter. A cursor used with another tool or filter, or malformed, SHALL fail with `invalid_cursor` and a `user_action` to restart.
 
 #### Scenario: Cursor reused elsewhere
 - **WHEN** a client passes a `contacts_review` cursor to `contacts_history`
@@ -261,7 +284,7 @@ A failed call SHALL return `isError: true` with one text block of at most 4,000 
 - **THEN** its text block is at most 4,000 characters and contains no name, address or number from the vault
 
 ### Requirement: Error codes
-`code` SHALL be one of `not_found`, `ambiguous`, `invalid_argument`, `invalid_query`, `invalid_cursor`, `stale_review`, `decision_expired`, `decision_unknown`, `revision_conflict`, `idempotency_key_reused`, `person_exists`, `vetoed`, `blocked`, `forbidden`, `storage_busy`, `internal`.
+`code` SHALL come from the `vault-security` error mapping; this change SHALL add no code of its own, and every code the engine or vault can raise on an MCP path SHALL have exactly one mapped value.
 
 #### Scenario: Ambiguous reference
 - **WHEN** `contacts_get` receives a first name two people share
@@ -276,8 +299,8 @@ A failed call SHALL return `isError: true` with one text block of at most 4,000 
 - **THEN** the error has `operation_may_have_completed: true` and `user_action` names `contacts_history` before any retry
 
 #### Scenario: Every engine error is mapped
-- **WHEN** the test suite enumerates every engine error code
-- **THEN** each maps to exactly one listed code
+- **WHEN** the test suite enumerates every engine and vault error raised on an MCP path
+- **THEN** each maps to exactly one code of the vault mapping
 
 ### Requirement: No MCP export or resource templates
 The server SHALL register no resources or resource templates and no export tool in 1.0; export SHALL stay the local CLI command `ucontacts export`.

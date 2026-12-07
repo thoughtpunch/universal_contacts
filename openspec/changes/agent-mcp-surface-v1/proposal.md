@@ -43,7 +43,8 @@ over MCP" requires that identity decisions be previewed by the agent and committ
   - Shared: `contacts_status`, `contacts_changes`, `contacts_guide`.
   `set_owner`, `import`, `export` and claim promotion are CLI-only.
 - **Owner decisions.** `contacts_decide`, `contacts_merge`, `contacts_unmerge` and
-  `contacts_forget` return a preview and a `decision_token`; the owner commits with
+  `contacts_forget` return a preview and the engine's signed token (TTL owned by
+  `vault-security`); the owner commits with
   `ucontacts decide <token>`. A per-family delegation flag lets the agent commit review and
   merge decisions, recorded `decided_by: agent_delegated`. Forget is never delegable.
   `contacts_observe` and `contacts_update` write `agent` claims only and need no owner step.
@@ -56,7 +57,9 @@ over MCP" requires that identity decisions be previewed by the agent and committ
   characters. Results are identity-only by default; contact values need explicit `fields`
   and come in bounded pages.
 - **Errors** with stable codes and a `user_action` naming the next call.
-- **Cursors** use the engine's one codec; `contacts_changes` passes the feed contract through.
+- **Cursors** use the engine's one signed codec; `contacts_changes` passes the feed through and
+  never drops events to fit the budget.
+- **Wire schemas** are generated from the engine models, so no engine field or outcome is lost.
 - **SDK v2** (`mcp>=2.3,<3`), **CLI parity** (`ucontacts <verb> --json`), `ucontacts schema --json`.
 
 ## Capabilities
@@ -69,10 +72,10 @@ over MCP" requires that identity decisions be previewed by the agent and committ
 
 ## Impact
 
-`mcp_server.py` rewritten as an adapter; new `mcp_contract.py`; a `pending_decisions` table;
+`mcp_server.py` rewritten as an adapter; new `mcp_contract.py`;
 new and reshaped CLI verbs; `mcp>=2.3,<3`. Every client that names old tools breaks once.
-Depends on `agent-identity-api`, `contact-facts-ledger`, `stable-person-ids`, `vault-security`
-and `identity-eval-and-calibration` (calibration status).
+ROADMAP #6: after `vault-security` (#2), `agent-identity-api` (#4) and
+`identity-eval-and-calibration` (#5). The MCP stdio latency gate is a joint gate after #6 and #9.
 
 ## Out of scope
 

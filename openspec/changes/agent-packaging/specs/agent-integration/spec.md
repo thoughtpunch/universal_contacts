@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Immutable release candidate, then promotion
-A release SHALL build one wheel and sdist from a release-candidate tag, record their SHA-256, stage them on the owner-approved channel (private index, TestPyPI or git URL), run acceptance against that exact wheel, and promote the same bytes; no rebuild SHALL happen between acceptance and promotion.
+A release SHALL build one wheel and sdist from a release-candidate tag, record their SHA-256, stage them on the owner-approved channel (private index, TestPyPI or a release asset on the git tag), run acceptance against that exact wheel, and promote the same bytes; no rebuild SHALL happen between acceptance and promotion.
 
 #### Scenario: Promoted artifact equals the tested one
 - **WHEN** a release is promoted
@@ -9,7 +9,7 @@ A release SHALL build one wheel and sdist from a release-candidate tag, record t
 
 #### Scenario: Public PyPI is not assumed
 - **WHEN** the owner has not recorded a licence and channel decision
-- **THEN** the workflow stages only to a private index, TestPyPI or the git URL and never publishes to public PyPI
+- **THEN** the workflow stages only to a private index, TestPyPI or a tag release asset and never publishes to public PyPI
 
 ### Requirement: Dependency licence audit before staging
 Staging SHALL be blocked when a runtime dependency's licence is copyleft and the owner has not recorded an exception.
@@ -18,12 +18,31 @@ Staging SHALL be blocked when a runtime dependency's licence is copyleft and the
 - **WHEN** the lockfile contains a runtime dependency licensed GPL-2.0-or-later with no recorded exception
 - **THEN** the release workflow fails before staging and names the dependency
 
-### Requirement: Runnable with uvx from the staged channel
-The wheel SHALL provide console scripts `ucontacts` and `universal-contacts` and include the agent templates; generated configs SHALL run `uvx` with a pinned version and channel.
+### Requirement: Every client path installs the tested wheel
+The wheel SHALL provide console scripts `ucontacts` and `universal-contacts` and include the agent templates. Every generated config and both bundled MCP manifests SHALL install the staged wheel by URL and SHA-256 (`uvx --from "universal-contacts @ <wheel URL>#sha256=<hash>" ucontacts mcp`) and SHALL NOT use a `git+` source or an unpinned version.
 
 #### Scenario: Clean install starts the server
-- **WHEN** a clean environment runs the generated `uvx` command with `UNIVERSAL_CONTACTS_DB_KEY` set and an empty `UNIVERSAL_CONTACTS_HOME`
+- **WHEN** a clean environment runs the generated command with `UNIVERSAL_CONTACTS_DB_KEY_FILE` pointing at a 0600 test key file and an empty `UNIVERSAL_CONTACTS_HOME`
 - **THEN** an MCP stdio client can call `contacts_status` and receives `person_count: 0`
+
+#### Scenario: Wrong artifact refused
+- **WHEN** the wheel at the URL does not match the recorded hash
+- **THEN** installation fails and the server does not start
+
+#### Scenario: Git path uses the release asset
+- **WHEN** the channel is the git tag
+- **THEN** the generated `--from` points at the wheel attached to the tag's release, never at `git+<repo>`
+
+### Requirement: Generated configs reference key and token files
+Generated configs SHALL reference the vault key only as `UNIVERSAL_CONTACTS_DB_KEY_FILE=<path>` or not at all (keychain), SHALL never contain `UNIVERSAL_CONTACTS_DB_KEY` or a key value, and SHALL emit `--token-file <path>` whenever they emit any `--allow-*` or `--delegate-*` flag.
+
+#### Scenario: Elevated config is startable
+- **WHEN** the owner runs `ucontacts agent setup --print --agent hermes --allow-review`
+- **THEN** the args include `--token-file <path>` and `--allow-review`, and the output names `ucontacts vault token create --family review`
+
+#### Scenario: No raw key anywhere
+- **WHEN** the test suite renders every agent and flag combination
+- **THEN** no output contains `UNIVERSAL_CONTACTS_DB_KEY=` or a 64-hex-character string
 
 ### Requirement: One bundle tree for every client
 The repository SHALL commit `plugin/` with Agent Plugins v1 `plugin.json` and `mcp.json` (each with its `$schema`), Claude Code `.claude-plugin/plugin.json` and `.mcp.json`, and `skills/universal-contacts/SKILL.md`, rendered by `ucontacts agent bundle`. Both MCP manifests SHALL declare one stdio server `contacts` with no `env` and no `cwd`.
@@ -81,7 +100,7 @@ Packaged configurations SHALL NOT redirect the vault into a per-plugin directory
 
 #### Scenario: Flags and pin carried into args
 - **WHEN** the owner runs `ucontacts agent setup --print --agent codex --allow-review`
-- **THEN** the args pin `universal-contacts==X.Y.Z` on the recorded channel and end with `mcp --allow-review`
+- **THEN** the args install the staged wheel by URL and hash and end with `mcp --token-file <path> --allow-review`
 
 #### Scenario: Golden output
 - **WHEN** the test suite runs `--print` for each agent and flag combination
