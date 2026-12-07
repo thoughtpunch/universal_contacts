@@ -19,19 +19,26 @@ The engine SHALL store every contact fact as a Claim with a `kind` (`assert` or 
 - **WHEN** a value is added and retired at the same injected `now`
 - **THEN** both Claims are stored with the empty interval `[now, now)` and the value is never current
 
-### Requirement: Authority is stamped at the ingestion boundary
-`asserted_by` SHALL be set by the path a value enters through: owner CLI → `owner`; Apple Contacts, file import, vdir snapshot → `source`; `observe`, agent JSONL, msgvault, MCP `update` → `agent`; rules → `inferred`. It SHALL be kept through replay and migration. Only the owner SHALL promote an agent Claim, through the CLI (`admin` family).
+### Requirement: The claim field set is closed and declared once
+The claim field set SHALL be declared once by this change, including `location` and `phone_location`, which SHALL refuse writes until `location-enrichment` enables them.
 
-#### Scenario: Agent Claims stay agent Claims
-- **WHEN** an MCP client confirms an `update_contact` request
-- **THEN** its Claims carry `asserted_by = agent` and `source = agent:<client>`
+#### Scenario: Reserved location fields refuse writes until enabled
+- **WHEN** a writer asserts a `location` or `phone_location` Claim before `location-enrichment` has registered those fields
+- **THEN** the engine raises `ClaimValueError` with reason `field_not_enabled`, and the `claims` table needs no rebuild when the fields are later enabled
+
+### Requirement: Authority is stamped at the ingestion boundary
+`asserted_by` SHALL be set by the path a value enters through: owner CLI → `owner`; trusted address books (Apple Contacts, file import) → `source`; legacy MCP writes and every agent path → `agent`; rules → `inferred`. It SHALL be kept through replay and migration. Only the owner SHALL promote an agent Claim, through the CLI (`admin` family).
+
+#### Scenario: Legacy MCP writes are agent Claims
+- **WHEN** a legacy MCP `add_identifier` call writes an email
+- **THEN** its Claim carries `asserted_by = agent` and opens no tenure
 
 #### Scenario: Promotion
-- **WHEN** the owner runs `promote` on an agent `title` Claim
+- **WHEN** the owner runs `ucontacts promote` on an agent `title` Claim
 - **THEN** an owner Claim with the same value is appended and the agent Claim remains in `field_history`
 
 ### Requirement: Point-in-time survivorship
-The card at `(as_of, known_at)` SHALL be computed in this order: statements visible at `known_at`; the merge lineage and split allocations as of `known_at`; statements whose interval contains `as_of`; supersession among those applicable statements only; then per value the best tier, then trust rank, then latest record. A governing `deny` SHALL make the value not current. The result SHALL be deterministic.
+The card at `(as_of, known_at)` SHALL be computed in this order: statements visible at `known_at`; the merge lineage and split allocations as of `known_at`; statements whose interval contains `as_of`; supersession among those applicable statements only; then per value the best tier, then source trust rank, then latest record. A governing `deny` SHALL make the value not current. The result SHALL be deterministic.
 
 #### Scenario: Disjoint tenures of one value
 - **WHEN** a number is asserted for 2015–2018 and, recorded later, again from 2023
@@ -48,6 +55,10 @@ The card at `(as_of, known_at)` SHALL be computed in this order: statements visi
 #### Scenario: Owner beats source
 - **WHEN** a source asserts `birthday = 1980-04-02` and the owner asserts `1980-04-03`
 - **THEN** the card shows `1980-04-03` with `basis = owner` and lists the other under `alternatives`
+
+#### Scenario: Equal-tier sources ranked by the static trust map
+- **WHEN** Apple Contacts and a file import, both `source`, assert different birthdays
+- **THEN** the Apple value governs by `SOURCE_TRUST_RANK`, and the file value is listed as an equal-tier conflict
 
 #### Scenario: Retirement masks lower tiers from its date only
 - **WHEN** the owner retires `alice@example.com` at 2025-06-01 and Apple Contacts still asserts it
@@ -73,7 +84,7 @@ A `deny` Claim SHALL state that a value is not true over its interval and SHALL 
 - **THEN** the op returns `outranked` and nothing changes
 
 ### Requirement: update_contact batch with CAS, idempotency, and dry run
-The engine SHALL expose `update_contact(reference, changes, source_note, expected_revision, idempotency_key, dry_run)` with ops `add`, `replace`, `retire`, `retract`, applied atomically, returning per-op results, the registry's `contact_revision`, and the ETag `"<person_id>:<contact_revision>"`. Receipts SHALL be stored only in `vault-security`'s `operation_receipts` with `operation = "update_contact"`.
+The engine SHALL expose `update_contact(reference, changes, source_note, expected_revision, idempotency_key, dry_run)` with ops `add`, `replace`, `retire`, `retract`, applied atomically, returning per-op results, the registry's `contact_revision`, and the ETag `"<person_id>:<contact_revision>"`. Receipts SHALL be stored only in `vault-authorization-and-receipts`' `operation_receipts` with `operation = "update_contact"`.
 
 #### Scenario: Compare-and-swap
 - **WHEN** a request with `replace`, `retire`, or `retract` carries a stale or missing `expected_revision`
@@ -100,8 +111,8 @@ The engine SHALL expose `update_contact(reference, changes, source_note, expecte
 - **THEN** the write applies to the survivor with `redirected_from`, and a forgotten reference returns `person_not_found` exactly as an unknown one
 
 ### Requirement: Reads and change events
-The engine SHALL expose `get_card(reference, as_of, known_at)`, `field_history(reference, field)`, and `list_conflicts(reference)`, mark contact text with `content_warning`, and emit one `claim_changed` event per committed write with `person_id`, field names, and `contact_revision` but no values.
+The engine SHALL expose `get_card(reference, as_of, known_at)`, `field_history(reference, field)`, and `list_conflicts(reference)`, and SHALL emit one `claim_changed` event per committed write through the change-event writer, with `person_id`, field names, and `contact_revision` but no values. Marking contact text as untrusted is the MCP wire's `content_warning`, not an engine read field.
 
 #### Scenario: Feed carries no values
-- **WHEN** an agent adds an email
+- **WHEN** the owner adds an email
 - **THEN** the event lists `fields: ["email"]` and the revision, and no address

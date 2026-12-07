@@ -8,7 +8,7 @@ The engine SHALL keep a stated location and the location suggested by phones in 
 - **THEN** `location` still holds only Springfield, and a `phone_location` Claim for that phone holds Denver with basis `phone_prefix` and `asserted_by = inferred`
 
 #### Scenario: Agent cannot write a location
-- **WHEN** an agent calls `update_contact` to add a `location`
+- **WHEN** an agent-authority caller of `update_contact` adds a `location`
 - **THEN** the request is refused with a typed error naming the owner CLI, and no Claim is recorded
 
 ### Requirement: Phone location is always computed
@@ -69,19 +69,19 @@ When a person's phone locations disagree at a level (country, region or locality
 - **WHEN** the owner runs `ucontacts enrich location` without `--yes`
 - **THEN** the plan is printed and the claims table is byte-identical afterwards
 
-### Requirement: Locations in agent reads
-The engine read model returned by `get` and `resolve` SHALL include `location`, `phone_location` and `best_location`, each value with `basis`, `confidence` and `asserted_by`; the MCP tools SHALL carry them through the engine-imported wire schemas without a new tool.
+### Requirement: Locations in the engine read model
+The engine read model returned by `get_card` SHALL include `location`, `phone_location` and `best_location`, each value with `basis`, `confidence` and `asserted_by`, and every `phone_location` SHALL name the phone Claim it came from.
 
-#### Scenario: contacts_get shows basis
-- **WHEN** an agent calls `contacts_get` with `fields: ["location", "phone_location"]`
-- **THEN** each returned value names its basis, confidence and tier, and every `phone_location` names the phone Claim it came from
+#### Scenario: get_card shows basis
+- **WHEN** the engine builds a card for a person with a source `location` and a derived `phone_location`
+- **THEN** each value names its basis, confidence and tier, the `phone_location` names its phone Claim, and `best_location` is the source `location`
 
-### Requirement: Location values are never pushed to an address book
-Neither `location` nor `phone_location` SHALL have an address-book mapping, and `contacts-writeback` SHALL never plan or write either field, including under `--include inferred`.
+### Requirement: Location values have no address-book mapping
+Neither `location` nor `phone_location` SHALL have an entry in the Apple field mapping or any other address-book mapping, so no write-back plan can carry either field.
 
-#### Scenario: Inferred opt-in does not reach phone location
-- **WHEN** the owner plans a push with `--include inferred` for a person who has a `phone_location`
-- **THEN** the plan contains no location item
+#### Scenario: Mapping has no location entry
+- **WHEN** the Apple field mapping is inspected
+- **THEN** it has no key for `location` or `phone_location`
 
 ### Requirement: Forget and logging cover locations
 A forget SHALL erase every `location` and `phone_location` Claim of the forgotten lineage through the claims purger, and derivation SHALL never run for a forgotten lineage, including after re-import. Location logs SHALL contain aggregate counts only, never a place, a postal code or a phone number.
