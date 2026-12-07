@@ -12,15 +12,19 @@ The engine SHALL describe every identity judgment of `identity_api` and the revi
 - **THEN** the level is `different` with basis `owner`
 - **AND** a hard value contested between them gives `different` with basis `conflict`, also ahead of any agreement
 
-#### Scenario: Alias binds only an exact reference
-- **WHEN** the query equals an owner alias of one person and no other candidate matched on a name, alias or linkable key
+#### Scenario: Only an explicit binding binds
+- **WHEN** the owner recorded `assert_fact(kind="reference_binding", value=<reference>)` for one person, the query equals that reference after normalization, and no other candidate matched on a name, alias or linkable key
 - **THEN** the level is `same` with basis `owner`
-- **AND** when another candidate also matched, the alias counts only as retrieval evidence (`matched_fields` includes `alias`) and the pair is scored
+- **AND** an owner alias equal to the query, without a binding assertion, is only retrieval evidence (`matched_fields` includes `alias`) and the pair is scored
 
-#### Scenario: Scored bands and the new agent threshold
+#### Scenario: Levels come from the bands
 - **WHEN** a pair is scored
-- **THEN** it is `likely_same` at a published probability of at least `matching.LIKELY_SAME_THRESHOLD` (`0.95`, a new agent decision threshold), `possibly_same` at `0.20` or above or whenever `review_eligible` (the raw-posterior review rule including the exact-full-name exception) holds, `unlikely_same` when any evidence line has non-zero weight, and `insufficient_evidence` otherwise
-- **AND** the response carries `raw_posterior`, `probability`, `calibrated`, `review_eligible` and `model_version`, with `probability` equal to `raw_posterior` and `calibrated: false` until the evaluation validates the population
+- **THEN** its band value is the calibrated probability for a population validated by the evaluation and the raw posterior otherwise, and it is `likely_same` at a band value of at least `matching.LIKELY_SAME_THRESHOLD` (`0.95`, a new agent decision threshold), `possibly_same` at `0.20` or above or under the scorer's exact-full-name exception, `unlikely_same` when any evidence line has non-zero weight, and `insufficient_evidence` otherwise
+- **AND** the response carries `raw_posterior`, `calibrated`, `band_source`, `review_eligible` and `model_version`, and `probability` is the calibrated value for a validated population and `null` otherwise
+
+#### Scenario: Review eligibility is independent of the level
+- **WHEN** a pair's raw posterior reaches review but its calibrated band value is below `0.20`
+- **THEN** the level is `unlikely_same`, `review_eligible` is `true`, and the pair stays in the review queue
 
 #### Scenario: Match key is compact and ordered
 - **WHEN** a scored pair has positive name and domain evidence and a phone conflict
@@ -49,11 +53,30 @@ The engine SHALL retrieve candidates for `resolve` and `compare` separately from
 - **WHEN** any retrieval path reaches a forgotten person
 - **THEN** that person is dropped before scoring, and the response equals the response for a store without them
 
+### Requirement: Multilingual and compound name handling
+The engine SHALL fold text with `anyascii` instead of `unidecode`, keep native-script and written-order tokens, keep every surname token of a compound surname, and keep short non-Latin names.
+
+#### Scenario: Licence-compatible folding
+- **WHEN** the package folds a name for comparison or retrieval
+- **THEN** it uses `anyascii`, and no module imports `unidecode`
+
+#### Scenario: Compound surname
+- **WHEN** one record says `María García López` and another `María García`
+- **THEN** the first keeps `García López` as its surname, both are retrieved by the `garcía` surname key, and the pair scores the `compound_surname_partial` level, weighted as `typo_one_component`
+
+#### Scenario: Reversed two-token order
+- **WHEN** one record writes a name family-first and another given-first
+- **THEN** the reversed `ordered` key retrieves it with `matched_fields` `name_order_swapped`, and that match alone does not score as `exact_full_name`
+
+#### Scenario: Short non-Latin names
+- **WHEN** a display name is one or two characters long and contains a CJK, Hangul or Kana letter
+- **THEN** `clean_display_name` keeps it, while a one- or two-letter Latin name is still rejected
+
 ### Requirement: Resolve a reference or an attribute set
 The engine SHALL provide `identity_api.resolve(engine, query, *, limit=5)` returning `resolved`, `ambiguous`, `not_found` or `insufficient_evidence`, decided over all scored candidates before `limit`, with ranked candidates on every status.
 
 #### Scenario: When resolved is claimed
-- **WHEN** exactly one candidate is `same` and no candidate is `different` by a contested key, or the top candidate is `likely_same` with `calibrated: true` and no other candidate is `review_eligible` or at `0.20` or above
+- **WHEN** exactly one candidate is `same` and no candidate is `different` by a contested key, or the top candidate is `likely_same` with `calibrated: true` and no other candidate is `review_eligible` or has a band value of `0.20` or above
 - **THEN** the status is `resolved`
 - **AND** a `likely_same` top with `calibrated: false` gives `ambiguous`
 
@@ -67,7 +90,7 @@ The engine SHALL provide `identity_api.resolve(engine, query, *, limit=5)` retur
 
 #### Scenario: Ranking, limits and size
 - **WHEN** candidates are returned
-- **THEN** they are ordered by level, probability, number of matched fields and `person_id`; `limit` defaults to 5 and is capped at 20; the response stays under 12,000 characters, trimming reasons before candidates and setting `truncated: true`
+- **THEN** they are ordered by level, band value, number of matched fields and `person_id`; `limit` defaults to 5 and is capped at 20; the response stays under 12,000 characters, trimming reasons before candidates and setting `truncated: true`
 
 #### Scenario: Read-only and deterministic
 - **WHEN** `resolve` runs twice on an unchanged store with the same query
@@ -137,36 +160,35 @@ The engine SHALL provide `identity_api.how(engine, person)` and `identity_api.wh
 - **WHEN** `how` or `why` names a forgotten person
 - **THEN** `PersonNotFoundError` is raised exactly as for an unknown reference
 
-### Requirement: Contested, shared and issuer-scoped identifiers
-The engine SHALL treat a hard value as contested as soon as a second claimant with a contradicting name appears while it is held, as shared (no linking authority, weight `0`) when it is a role mailbox, has three or more concurrent contradicting holders or the owner asserted it shared, and SHALL compare account handles only within the same type and issuer.
+### Requirement: Judgments consume the ledger's holder rule
+The engine SHALL read contest, linkability and issuer scope from `contact-facts-ledger`'s tenure and holder rule and SHALL define only how judgments, blocking and scoring react to it.
 
-#### Scenario: A second contradicting claimant contests immediately
-- **WHEN** a record carries a hard value held by a live person and the names contradict
-- **THEN** the record is held, the pair is queued with producer `contested_identifier`, and the pair reads `different` with basis `conflict` until the owner decides
+#### Scenario: Contested pair
+- **WHEN** the ledger marks a hard value contested between two live people
+- **THEN** their pair reads `different` with basis `conflict` and `next_action` `held`, and no quarantine stub person is created
 
-#### Scenario: Sequential ownership is not sharing
-- **WHEN** a value's tenures do not overlap
-- **THEN** it is attributed by `as_of` and is neither shared nor contested
-
-#### Scenario: A family landline becomes neutral
-- **WHEN** a phone number has three concurrent holders whose names contradict
-- **THEN** it links nobody, is not a blocking key, and the scorer's phone line is `shared_identifier` with weight `0`
-- **AND** `assert_fact(kind="identifier_personal")` restores it, and `identifier_shared` demotes a value the rules did not
+#### Scenario: Value with no holder
+- **WHEN** a value is not linkable under `is_linkable_key` or the ledger gives it no holder at the instant
+- **THEN** it is not a blocking key and the scorer's line for it is `shared_identifier` with weight `0`
 
 #### Scenario: Issuer scope
-- **WHEN** two handles have the same type and value but different issuers
+- **WHEN** two handles have the same type and value but the ledger's rule does not make them comparable (different or missing issuer for a tenant-scoped key)
 - **THEN** they neither link nor agree in the scorer
 
-### Requirement: Review tokens are previews bound to evidence
-The engine SHALL issue signed review tokens that bind vault, principal, action, the candidate or canonical pair, both lineage revisions, the recomputed scorer evidence and model version, key status, merge state, forget epoch, policy version and an expiry, and SHALL check them at commit after authorization and receipt replay.
+### Requirement: Review listing includes held cases
+The engine SHALL provide `review.list_review_items(engine, *, min_level=None, cursor=None, limit=20)` whose default result contains every open review item whatever its level.
 
-#### Scenario: Check order at commit
-- **WHEN** a decision is committed with a token
-- **THEN** the authorization matrix is checked first (including token revocation and expiry), then a matching committed receipt is returned for a retry, then the signature (`review_token_invalid`), then the expiry (`review_token_expired`), then the recomputed evidence under `BEGIN IMMEDIATE` (`stale_review`)
+#### Scenario: Held cases are never filtered out by default
+- **WHEN** the listing is called without `min_level`
+- **THEN** it returns `review_eligible` candidates, contested pairs, bridge holds, opaque-stub pairs and `observe_bridge` pairs, held and contested items first, then by band value
+- **AND** `min_level` filters only when the caller passes it
+
+### Requirement: Review tokens are previews bound to evidence
+The engine SHALL bind every identity review token, whose format, TTL, check order, error mapping and receipts belong to `vault-security`, to the action, the candidate or canonical pair, both lineage revisions, the recomputed scorer evidence and model version, the ledger holder status of both people's keys, the merge state and the forget epoch.
 
 #### Scenario: Evidence changed since shown
-- **WHEN** either person gains a value, a key becomes shared or contested, or the model version changes after the token was issued
-- **THEN** the decision fails with `stale_review` and nothing is merged or vetoed
+- **WHEN** either person gains a value, a key's holder status changes, or the model version changes after the token was issued
+- **THEN** the commit, recomputed under `BEGIN IMMEDIATE`, fails with `stale_review` and nothing is merged or vetoed
 
 #### Scenario: A token is not an approval
 - **WHEN** an MCP client holds a valid token without a delegation flag for that family
@@ -192,8 +214,8 @@ The engine SHALL auto-merge records only on exact matches of hard-tier identifie
 - **AND** if multiple distinct canonicals hold that normalized email at `as_of`, `lookup_identifier()` fails closed by returning `None` rather than picking an arbitrary winner
 
 #### Scenario: Card-ambiguous hard link quarantine
-- **WHEN** two distinct contact cards whose names contradict each other (`matching.names_contradict`: incompatible full names, the same surname with different given names, or a kinship or generational title on one side) claim the same hard identifier (such as a household email or reassigned address)
-- **THEN** `_resolve_blocked_hard()` performs no merge, quarantines the disputed identifier onto a neutral cardless stub person, inserts canonical veto pairs between the stub and every claimant, and queues a review candidate with `source = "ambiguous_hard_link"` whatever its score
+- **WHEN** two distinct contact cards whose names contradict each other (`matching.names_contradict`: incompatible full names, the same surname with different given names, or a kinship or generational title on one side) claim the same hard identifier over overlapping instants (such as a household email or reassigned address)
+- **THEN** `_resolve_blocked_hard()` performs no merge and creates no stub person; under `contact-facts-ledger`'s holder rule neither card holds the identifier for the overlap, and a review candidate with `source = "ambiguous_hard_link"` is queued whatever its score
 - **AND** a phonetic resemblance between the two names does not lift the block
 
 #### Scenario: Time-sliced ownership restricts merge authority

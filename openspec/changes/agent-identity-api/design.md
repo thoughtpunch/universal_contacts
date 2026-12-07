@@ -69,36 +69,55 @@ Each candidate records `matched_fields` (`email`, `phone`, `handle`, `name_nativ
 p95 latency are gated by `identity-eval-and-calibration` on its 10,000-person fixture;
 `FrequencyTables` and shared values are cached per connection keyed on `PRAGMA data_version`.
 
-### D3. Cross-script keys
+### D3. Names: script, order, compound surnames, short names
 
-A name in a non-Latin script gets at most three `folded` keys from one transform. The
-transform is chosen by task 1.6: ICU `Any-Latin; Latin-ASCII` (unicode-org/icu, 3,657★,
-Unicode licence; Python binding PyICU needs a system ICU) against the current `unidecode`
-(avian2/unidecode, 609★, **GPL-2.0** per `gh api`) and `anyascii` (anyascii/anyascii, 429★,
-ISC) on Greek, Cyrillic, Arabic and unspaced CJK fixtures. Rule: the smallest
-permissively licensed option within 0.02 of the best cross-script retrieval recall. A folded-
-only match is retrieval evidence; it never makes a name line stronger than the scorer's
-existing spelling-variant level. Two names whose `ordered` native tokens are identical score
-`exact_full_name` whatever `nameparser` assigns as given and family (model `fs-2026.12-3`).
+- **Transliteration decision: `anyascii` replaces `unidecode`** everywhere the package folds
+  text (`parse_name`, `normalize_name_for_scoring`, the `folded` key). `unidecode`
+  (avian2/unidecode, 609★) is **GPL-2.0**, incompatible with the proprietary licence;
+  `anyascii` (anyascii/anyascii, 429★, ISC, pushed 2026-06) is a drop-in, table-based, no system
+  library. ICU transforms (unicode-org/icu, 3,657★, Unicode licence) are not adopted for 1.0:
+  the Python binding needs a system ICU. Task 1.6 records `anyascii` vs `unidecode` retrieval
+  recall on Greek, Cyrillic, Arabic and unspaced CJK fixtures as a regression check (a drop of
+  more than 0.02 blocks the change). `nameparser` (LGPL-2.1, imported unmodified) stays; the
+  licence audit belongs to `agent-packaging`.
+- **Native script and order**: `native` and `ordered` keys keep NFKC-casefolded tokens as
+  written. Two names with identical ordered native tokens score `exact_full_name` whatever
+  `nameparser` assigns. A two-token name also gets a reversed `ordered` key for retrieval
+  only (`matched_fields: name_order_swapped`).
+- **Compound surnames**: the surname is every token after the given name that is not a title
+  or generational suffix (so `María García López` keeps `García López`); each surname token is
+  also a retrieval key. One surname being a leading token subset of the other (`García` vs
+  `García López`) is a new name level `compound_surname_partial`, weighted as
+  `typo_one_component`.
+- **Short names**: `clean_display_name` keeps a one- or two-character name when it contains a
+  non-Latin letter (CJK, Hangul, Kana and similar); the `≤ 2` rejection stays for Latin text.
+- A name in a non-Latin script gets at most three `folded` keys; a folded-only match is
+  retrieval evidence and never makes a name line stronger than the spelling-variant level.
+  These scorer changes ship as model `fs-2026.12-3`.
 
-### D4. Judgment: Match level, first match wins
+### D4. Judgment: Match level, first match wins (owned here)
 
 | # | Condition | Level | Basis | probability |
 |---|---|---|---|---|
 | 1 | Standing owner veto between the two (`merge_veto`, `veto_pairs`, `not_same`) | `different` | `owner` | `null` |
-| 2 | A contested hard identifier between them (held for review, D6) or a conflicting value in the same issuer-scoped single-holder namespace | `different` | `conflict` | `null` |
-| 3 | Already one person, or one unambiguous linkable key links them | `same` | `identifier` | `null` |
-| 4 | The owner bound this exact reference to the person (an alias whose normalized value equals the query) and no other candidate matched on a name, alias or key | `same` | `owner` | `null` |
-| 5 | published probability ≥ `0.95` | `likely_same` | `scored` | yes |
-| 6 | published probability ≥ `0.20`, or `review_eligible` (raw `reaches_review`, incl. the exact-full-name exception) | `possibly_same` | `scored` | yes |
-| 7 | any evidence line with non-zero weight | `unlikely_same` | `scored` | yes |
+| 2 | The ledger's holder rule marks a hard value between them as contested | `different` | `conflict` | `null` |
+| 3 | Already one person, or one linkable key held by exactly one of them locates the other | `same` | `identifier` | `null` |
+| 4 | An explicit owner reference binding (`assert_fact(kind="reference_binding", value=<reference>)`, CLI, owner only) matches the normalized query, and no other candidate matched on a name, alias or key | `same` | `owner` | `null` |
+| 5 | band value ≥ `0.95` | `likely_same` | `scored` | see below |
+| 6 | band value ≥ `0.20`, or the scorer's exact-full-name exception | `possibly_same` | `scored` | see below |
+| 7 | any evidence line with non-zero weight | `unlikely_same` | `scored` | see below |
 | 8 | otherwise | `insufficient_evidence` | `insufficient` | `null` |
 
-An alias that fails row 4 is retrieval evidence (`matched_fields: alias`) and the pair is
-scored. Every scored answer carries `raw_posterior`, `probability`, `calibrated`,
-`review_eligible` and `model_version`. Until `identity-eval-and-calibration` validates a
-population, `probability = raw_posterior` and `calibrated: false`. Queue eligibility stays on
-the raw posterior; the row-6 floor keeps queue and levels consistent.
+An owner alias, however exact, is never a binding: it is retrieval evidence
+(`matched_fields: alias`) and the pair is scored. The **band value** is the calibrated
+probability when the pair's population is validated by `identity-eval-and-calibration`, and
+the raw posterior otherwise (`band_source: calibrated | raw`). A scored answer always carries
+`raw_posterior`, `calibrated`, `band_source`, `review_eligible` and `model_version`;
+`probability` is the calibrated value for a validated population and **`null` otherwise**.
+
+`review_eligible` is computed independently of the level, from the raw posterior
+(`matching.reaches_review`, including the exact-full-name exception), and is the only thing
+that decides queue eligibility. A pair can be `unlikely_same` and still `review_eligible`.
 
 ### D5. `resolve` status
 
@@ -106,39 +125,43 @@ Status is decided over **all** scored candidates, before `limit` is applied.
 
 | Status | Rule |
 |---|---|
-| `resolved` | exactly one `same` and no `different`-contested candidate for the same key; or the top is `likely_same` **with `calibrated: true`**, and no other candidate is `review_eligible` or ≥ 0.20 |
-| `ambiguous` | otherwise, at least one candidate at `possibly_same` or better |
+| `resolved` | exactly one `same` and no contested candidate for the same key; or the top is `likely_same` with `calibrated: true`, and no other candidate is `review_eligible` or has a band value ≥ 0.20 |
+| `ambiguous` | otherwise, at least one candidate at `possibly_same` or better, or `review_eligible` |
 | `insufficient_evidence` | the query alone cannot support a judgment (no linkable key, no full name; e.g. "Bob from Acme", a mononym, a first name) |
 | `not_found` | otherwise |
 
-Candidates are **returned on every status**, ranked by level, then probability, then number of
+Candidates are **returned on every status**, ranked by level, then band value, then number of
 matched fields, then `person_id`; `limit` 5 default, 20 max. `insufficient_evidence` lists
 the people matching every supplied field (e.g. every Bob at Acme). Each response carries
 `needed_to_disambiguate`: the fields absent from the query that differ among the top
 candidates (`surname`, `email`, `phone`, `org`, `city`), in that order. Responses stay under
 12,000 characters, trimming reasons before candidates (`truncated: true`).
 
-### D6. Shared and contested identifiers (all ingest paths)
+### D6. Holder rule is the ledger's; this change consumes it
 
-The 1.0 bridge rule (ROADMAP order 0) holds every record that would bridge two distinct live
-people. This change adds:
+`contact-facts-ledger` owns the tenure and holder rule: `is_linkable_key` (role mailboxes and
+placeholders are never linkable), contested overlaps (neither holds the value for the overlap;
+the pair is queued), and issuer scoping (a tenant-scoped key without an issuer fails closed).
+This change defines only how judgments read it:
 
-- **Contested immediately**: a second claimant with a contradicting name for a hard value
-  held by a live person makes the value contested at once (no "after three" window). The
-  record is held, the pair queued (`producer="contested_identifier"`), and the pair reads
-  `different/conflict` until the owner decides.
-- **Concurrent vs sequential**: a value whose tenures do not overlap
-  (`value_has_sliced_ownership`) is sequential ownership — attributed by `as_of`, never shared
-  or contested.
-- **Shared (neutral)**: a role mailbox (`is_role_address`), a value with three or more
-  concurrent contradicting holders, or an owner `assert_fact(kind="identifier_shared")`. Shared
-  values have no linking authority, are not blocking keys, and score `shared_identifier`
-  with weight `0`. `identifier_personal` overrides.
-- **Issuer scoping**: account handles compare and link only within the same `(type, issuer)`
-  (e.g. a Slack workspace or Teams tenant) when the source supplies an issuer.
+- a contested pair reads `different` / `conflict` and `next_action: held`;
+- a non-linkable value, or one the ledger gives no holder, is not a blocking key and scores a
+  neutral `shared_identifier` line with weight `0`;
+- handles agree in the scorer only when the ledger's rule makes them comparable (same type and
+  issuer).
 
-Past merges on a now-shared value are flagged `merged_on_shared_identifier` by `how`; nothing is
-undone automatically.
+No quarantine stub is created: the canonical "card-ambiguous" scenario is rewritten to the
+ledger's rule (MODIFIED requirement). The bridge hold (ROADMAP item 0) applies to every ingest
+path. A past merge on a value that later became non-linkable is flagged
+`merged_on_shared_identifier` by `how`; nothing is undone automatically.
+
+### D6a. Review listing includes held cases
+
+`review.list_review_items(engine, *, min_level=None, cursor=None, limit=20)` is the engine
+listing that `agent-mcp-surface-v1` and the CLI page through. By default it returns every open
+item — `review_eligible` candidates, contested pairs, bridge holds, opaque-stub pairs and
+`observe_bridge` pairs — whatever their level, ordered held/contested first, then by band
+value. `min_level` filters only when the caller passes it.
 
 ### D7. `compare`
 
@@ -188,17 +211,15 @@ unknown.
 
 A review token is a preview, never an approval. Under the ROADMAP's "Owner decisions over MCP"
 rule, the owner commits through `ucontacts decide <token>` unless the server runs with a
-per-family delegation flag (`decided_by: agent_delegated`). The token is
-`base64url(payload) . HMAC-SHA256(vault token key, payload)`, with payload: vault ID,
-principal, action (`accept`, `reject`, `merge`, …), candidate ID or canonical pair, both
-lineage revisions (`stable-person-ids`), a digest of the recomputed scorer reasons, model
-version, shared/contested status of both people's keys, `_merge_state`, forget epoch, policy
-version and `expires_at` = `now` + 15 minutes. At commit, in order: authorization matrix
-(`vault-security`, re-checking expiry and revocation) → matching committed receipt returned
-for a retry → signature (`review_token_invalid`) → expiry (`review_token_expired`) →
-recomputed digest under `BEGIN IMMEDIATE` (`stale_review`). `explain_match` returns
-`review_token`; `confirmation_token` carries the same value until `agent-mcp-surface-v1`
-retires it. `reject_merge` requires a token too.
+per-family delegation flag (`decided_by: agent_delegated`). `vault-security` owns the token
+format, TTL, error mapping and the one receipt table; this change defines what the token binds
+for identity decisions: action (`accept`, `reject`, `merge`, …), candidate ID or canonical
+pair, both lineage revisions (`stable-person-ids`), a digest of the recomputed scorer reasons,
+model version, the ledger holder status of both people's keys, `_merge_state` and forget
+epoch. Any difference at commit, recomputed under `BEGIN IMMEDIATE`, is `stale_review`; the
+order of the other checks is the vault's. `explain_match` returns `review_token`;
+`confirmation_token` carries the same value until `agent-mcp-surface-v1` retires it.
+`reject_merge` requires a token too.
 
 ## Review responses
 
@@ -216,6 +237,12 @@ retires it. `reject_merge` requires a token too.
 | agy 15 (observe mints stubs) | Fixed: D8.3 `if_unmatched="return"` default and duplicate guard. |
 | agy 21 (latency) | Fixed: D2 cache on `data_version`; gate in the eval change. |
 | Codex 25 (baseline claims) | Fixed: Context; opaque-stub scenario corrected in the MODIFIED requirement. |
+| Verify 9 (incompatible holder rules) | Fixed: D6 defers to the ledger's holder rule; no quarantine stub; no three-holder sharing. |
+| Verify 10 (TTL and receipt ownership) | Fixed: D10 binds identity evidence only; TTL, errors and receipts are `vault-security`'s. |
+| Verify 12 (bands hide review cases) | Fixed: D4 levels from bands only; `review_eligible` independent; D6a listing includes held cases. |
+| Verify Codex 16, agy 3 (alias as binding) | Fixed: D4 row 4 needs an explicit `reference_binding` assertion; aliases are never bindings. |
+| Verify Codex 18 (unvalidated probability) | Fixed: D4 `probability` is `null` unless validated; `raw_posterior` always present. |
+| Verify agy 12 (licence, multilingual) | Fixed: D3 `anyascii` replaces GPL `unidecode`; compound surnames, reversed order, short non-Latin names. |
 | agy 24 (drop 100% coverage) | Rejected: the ROADMAP gate keeps 100% line and branch coverage and wins over the review. |
 
 ## Risks / Trade-offs
@@ -224,4 +251,4 @@ retires it. `reject_merge` requires a token too.
   principle 2.
 - Agent claims cannot link until promoted: recall traded for safety (as in
   `contact-facts-ledger`).
-- Contested-on-second-claimant holds more records for review than today's two-card quarantine.
+- The ledger's contest rule holds more records for review than today's two-card quarantine.
