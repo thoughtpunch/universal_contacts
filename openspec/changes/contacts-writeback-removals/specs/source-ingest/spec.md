@@ -1,7 +1,7 @@
 ## MODIFIED Requirements
 
 ### Requirement: Whole-source deletion truth and sync watermarks
-Complete-read providers SHALL retract absent source records through `SourceRecordRetractor` and `DirectoryCardSink`, and the engine SHALL persist per-source sync watermarks in `sync_state`. Apple Contacts sync SHALL hold the address-book writer lock, reconcile the push journal first, and apply push holds and write-ledger tags per native card before unification.
+Complete-read providers SHALL retract absent source records through `SourceRecordRetractor` and `DirectoryCardSink`, and the engine SHALL persist per-source sync watermarks in `sync_state`. Apple Contacts sync SHALL hold the address-book writer lock, reconcile the push journal first, and skip held native cards before unification.
 
 #### Scenario: Retracting deleted source records without owner-removal side effects
 - **WHEN** a complete-read provider passes its full `seen_values` set to `retract_absent_source_records(identifier_type, seen_values, now)`
