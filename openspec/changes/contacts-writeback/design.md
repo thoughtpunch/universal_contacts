@@ -4,8 +4,9 @@
 
 Universal Contacts already reads Apple Contacts. `AppleContactsProvider` reads every container
 and fails closed if any container fails. It stores each unified card in `directory_cards`
-(`source = apple_contacts`, `card_id` = the unified `CNContact.identifier`) and binds cards to
-people.
+(`source = apple_contacts`, `card_id` = the unified `CNContact.identifier`), and
+`stable-person-ids` binds the record key `rec:apple_contacts:<card id>` to a `person_id` in
+`person_records`.
 
 After `stable-person-ids` and `contact-facts-ledger`:
 
@@ -14,28 +15,34 @@ After `stable-person-ids` and `contact-facts-ledger`:
 - the card is a survivorship projection;
 - `contact_revision` moves on every Claim write, merge, undo or split.
 
+`source-adapters-v1` owns the Apple `ContactFields` mapping. This change uses that mapping and
+does not re-specify it. `vault-security` owns the maintenance lock, the authorization matrix,
+the one idempotency-receipt table (`operation_receipts`) and the forget purgers.
+
 This change writes the outcome of the owner's review back to the macOS address book. Contacts.app
 then carries it to iCloud and Google.
 
 Review finding 20 is the governing risk. There are two commit boundaries, the address book and the
-vault. A crash between them must never let our own write come back as new source evidence.
+vault. A crash between them, or a sync running between them, must never let our own write come
+back as new source evidence or with more authority than it had.
 
 ## Goals / Non-Goals
 
 **Goals**
-- Repeatable plan and apply, owner-only.
-- No laundering of agent or inferred values.
-- No silent loss.
+- Repeatable plan and apply, owner-only, CLI-only.
+- No laundering and no authority increase.
+- No destructive write that cannot be proven safe.
 - Crash safety at every step.
 - Undo.
 - Per-account visibility.
 
 **Non-Goals**
-- Creating cards for people who have none.
+- Creating cards for people who have none (the undo restore is the only create).
 - Linking contacts.
 - Remote targets other than the Contacts framework.
 - Scheduling.
 - Two-way merge of remote edits: a remote edit is a source Claim, and survivorship decides.
+- MCP surfaces of any kind in 1.0.
 
 ## Decisions
 
@@ -49,17 +56,19 @@ vault. A crash between them must never let our own write come back as new source
 - `unified_id_for(native_id)`
 - `save(request, author)`
 - `history_token()`
-- `changes_since(token)`
+- `changes_since(token, keys)`, which returns ordered events with author, native ID and, for
+  add and update events, the full contact payload for `keys`
 
-`AppleContactStore` implements it with PyObjC. Two details matter:
+`AppleContactStore` implements it with PyObjC:
 
 - **Non-unified reads.** It uses `CNContactFetchRequest` with `unifyResults = False` for each
-  container. Plain CPython bridges Python callables as blocks, so the block-based enumeration
-  is available here.
-- **Mapping to people.** `unifiedContactWithIdentifier_keysToFetch_error_` maps each native
-  card to the unified `card_id` that `directory_cards` already holds.
+  container. Plain CPython bridges Python callables as blocks.
+- **Mapping to unified IDs.** `unifiedContactWithIdentifier_keysToFetch_error_`.
+- **Saves.** `CNSaveRequest` with `transactionAuthor`.
+- **History.** `CNChangeHistoryFetchRequest` with `additionalContactKeyDescriptors` set to every
+  archived key.
 
-The planner and apply logic see only the protocol. `FakeContactStore` implements the same
+The planner, apply and reconcile see only the protocol. `FakeContactStore` implements the same
 protocol for tests.
 
 Why this target: Contacts.app keeps iCloud, Google CardDAV, Exchange and On My Mac containers in
@@ -68,24 +77,21 @@ with no credentials and no OAuth.
 
 Honest limits:
 - "Applied" means committed to the local Contacts store. Upload to iCloud or Google is Apple's
-  sync, so the tool reports it as `local_commit` and never as "on the server".
+  sync, so the tool reports it as `local_commit`.
 - A Google account that is not added in macOS Internet Accounts is invisible. The plan lists the
   containers it saw.
 - Google "Other contacts" are not reachable.
 
 Post-1.0 targets: generic CardDAV with `If-Match`, the Google People API, Microsoft Graph, and a
-signed helper (§8).
+signed helper (§9).
 
-### 2. Card identity, digest and the person map
+### 2. Card identity and digest
 
-**`native_id`.** Each per-container card is a `native_id`. Its unified ID maps it to a
-`directory_cards` row, then to the activated `person_id`, then to the current survivor through
-the registry.
+Each per-container card is a `native_id`. Its unified ID maps it to a `directory_cards` row, then
+to its `person_records` member, then to the current survivor through the registry. A native card
+with no mapped person is out of scope: it is counted, never written.
 
-**Unmapped cards.** A native card with no mapped person is out of scope. It is counted but
-never written.
-
-**Card digest.** `card_digest` is the SHA-256 of a canonical serialization of every fetched key:
+`card_digest` is the SHA-256 of a canonical serialization of every fetched key:
 - every modelled field;
 - the note;
 - image presence and the SHA-256 of the image bytes;
@@ -94,64 +100,73 @@ never written.
 - phonetic names;
 - labels.
 
-A key the store refuses to return becomes `unreadable:<key>` in the digest and in the loss
-accounting (§6). The digest is the per-item concurrency token.
+A key the store refuses to return becomes `unreadable:<key>` in the digest and in loss
+accounting (§7).
 
-The Contacts framework has no ETag and no compare-and-swap. §5 states how the remaining window
-is handled.
+**All push bookkeeping keys on `native_id`, never on the unified ID.** Apple may re-key a unified
+contact when linking changes. Holds and the write ledger must survive that churn (§6).
 
-### 3. Plan (`push plan`)
+### 3. One address-book writer lock
 
-`push plan` runs in this order:
+`<home>/db/.addressbook.lock` (`fcntl.flock`, `LOCK_EX`) serializes every process that reads the
+address book into the vault or writes to it:
 
-1. Reconcile (§5).
+- `push plan`, `push apply`, `push undo` and `push reconcile` hold the lock for their whole run;
+- every Apple Contacts sync holds it from its first read until its last Claim commits.
+
+A second holder waits up to 30 seconds, then fails with `AddressBookBusyError`, whose
+`user_action` names the running command. A sync therefore can never run between our journal
+intent and our save, or between our save and our terminal outcome. The lock is in addition to
+`vault-security`'s shared maintenance lock, which every vault opener already holds.
+
+### 4. Plan (`push plan`)
+
+`push plan` runs in this order, under the lock:
+
+1. Reconcile (§6).
 2. Run a normal Apple Contacts sync, so that the vault and the plan see one snapshot.
 3. Capture `history_token`.
 4. Read every container.
 5. Compute the items.
 
-The planner (`planner.py`) is pure. Its input is people, Claims, cards and capabilities, and its
-output is items.
+The planner (`planner.py`) is pure. Its input is people, Claims, cards, policy and capabilities,
+and its output is items.
 
-**Item kinds.** Each item is `update` or `delete` on one `native_id`, with a `reason`. An `update`
-item may carry these value operations:
-- `add` (field, value, params);
-- `retire` (field, value);
-- `carry_unmodelled` (§6).
+**Item kinds.**
+- `update` on one `native_id`, with value operations:
+  - `add` (field, value, params);
+  - `retire` (field, value);
+  - `carry_unmodelled` (§7).
+- `delete` on one `native_id`.
+- `forget_delete` on one `native_id` (§10).
+
+Every item has a `reason`. `retire`, `delete` and `forget_delete` are **destructive** (§5).
 
 **Merges.** For a lineage with two or more cards in one container:
 1. Pick a survivor card: an owner `--survivor` choice wins; otherwise the card with the most
-   modelled values; on a tie, the lowest `native_id`. The Me card is always the survivor in its
+   modelled values; on a tie, the lowest `native_id`. The Me card always survives in its
    container.
 2. Plan one `update` on the survivor that carries the absorbed cards' values.
-3. Plan one `delete` per absorbed card, each with `depends_on` = the survivor update. A delete
-   never runs before its survivor update is `applied`.
+3. Plan one `delete` per absorbed card, each with `depends_on` = the survivor update.
 
 **Cross-container duplicates.** The default is one surviving card per container, each enriched
-only from its own container, and no deletes across containers. Two cards in different accounts
-are not duplicates within either book. Contacts.app may already show them as one linked card.
+only from its own container, and no deletes across containers. `--home <container>` collapses
+them: the home card is enriched first, then the other containers' cards are deleted. Linking is
+not offered: there is no public API to link contacts.
 
-- `--home <container>` collapses: the home card is enriched first, and the cards in other
-  containers are deleted.
-- Linking is not offered: there is no public API to link contacts.
-
-**Removals.** The owner marks a person with `push remove <ref>` and clears the mark with
-`push keep <ref>`. The mark is stored in `push_person_policy`, is owner-only, and is recorded in
-the audit log. Every card of a person marked `remove` is a `delete`. `--include-forgotten` adds
-cards whose every hard identifier matches a forget tombstone. A card that also holds a live
-person's identifier is never deleted; it is listed instead.
+**Removals.** `push remove <ref>` and `push keep <ref>` are owner-only CLI decisions in
+`push_person_policy`. Each decision increments a global `policy_revision`, and each decision
+writes an audit row. Every card of a person whose current policy is `remove` is a `delete`, bound
+to that policy row's `policy_revision`.
 
 **Values.**
-- The value set of a card is the person's survivorship card, restricted to `asserted_by in
-  {owner, source}`.
-- `--include agent[,inferred]` adds those tiers for this plan only. Every such value is listed
-  with its tier, following msgvault's rule that inferred values are reviewed before publish.
-- **Cross-account flow.** A `source` value whose supporting cards are all in other containers
-  needs `--cross-account`. A personal number must not drift into a work Google account by
-  default. Owner values may enter any container.
-- **Retires.** A `retire` is planned for a value on the card whose governing owner Claim is
-  retired or denied. Source-only disagreements are never retired by the push: survivorship
-  already settles them in the vault.
+- A card's value set is the person's survivorship card restricted to `asserted_by in {owner,
+  source}`.
+- `--include agent[,inferred]` adds those tiers for this plan only, and each such value is
+  listed with its tier.
+- A `source` value whose supporting cards are all in other containers needs `--cross-account`.
+  Owner values may enter any container.
+- A `retire` is planned only for a value whose governing owner Claim is retired or denied.
 
 **Containers.** The summary groups counts by container, shown as type plus display name on the
 owner's terminal and as type plus an ordinal in logs.
@@ -160,92 +175,135 @@ owner's terminal and as type plus an ordinal in logs.
 cards (both configurable), the per-card deletes for that container are withheld. The plan carries
 an `account_note` recommending that the owner turn off Contacts for that account in System
 Settings › Internet Accounts, or exclude it (`--exclude-container`). `--per-card-in <container>`
-plans the deletes anyway, still under the limits in §7.
+plans them anyway, still under the limits in §8.
 
 **Binding.** Each item stores:
-- `pre_digest`;
+- `pre_digest` and the `history_token` it was read at;
 - `person_id`, `contact_revision`, the lineage sequence and the governing `claim_ids`;
+- `policy_revision`, for removals;
 - `forget_epoch`;
 - `planned_values`.
 
-The plan stores the options, the `history_token`, the `forget_epoch` and a `plan_digest` over its
-items. Plans expire after 7 days.
+**Plan revisions and approval.** A plan has a monotonically increasing `plan_revision`.
+`push accept-loss <plan-id> <item-id>` and `push carry <plan-id> <item-id>` record decisions on
+the plan, bump `plan_revision`, and recompute `plan_digest`. `plan_digest` covers:
+- the options;
+- every item and its binding;
+- every loss decision.
 
-### 4. Tables (encrypted store; additive; `reset_identity_projection` keeps them)
+`push show` prints the digest. Plans expire after 7 days.
 
-| Table | Holds | Contact values? |
-|---|---|---|
-| `push_plans` | `plan_id` (UUID v7), `kind` (`push`, `undo`), `undo_of`, `target`, `options_json`, `history_token`, `forget_epoch`, `plan_digest`, `status`, `created_at`, `expires_at` | no |
-| `push_items` | `plan_id`, `item_id`, `seq`, `op`, `depends_on`, `person_id`, `container_id`, `native_id`, `pre_digest`, `contact_revision`, `lineage_seq`, `governing_claims_json`, `planned_json`, `loss_json`, `status`, `reason` | yes (purged by forget) |
-| `push_journal` | `journal_seq`, `plan_id`, `item_id`, `phase` (`intent`, `outcome`), `outcome`, `author_tag`, `history_token_before`, `recorded_at`; append-only trigger | no |
-| `push_receipts` | `receipt_id`, `plan_id`, `item_id`, `native_id`, `card_id`, `field`, `value_normalized`, `governing_tier`, `governing_claim_ids`, `post_digest`, `written_at`; `field = '_card'` markers map restored cards | yes (purged by forget; markers kept) |
-| `push_archives` | `plan_id`, `item_id`, `native_id`, `container_id`, `person_id`, `vcard`, `snapshot_json`, `archived_at` | yes (purged by forget) |
-| `push_person_policy` | `person_id`, `policy` (`remove`, `keep`), `decided_at`, `decided_by = 'owner'` | no |
+### 5. Destructive writes are provably safe or held
 
-`push_items.status` takes one of: `pending`, `applied`, `skipped`, `in_doubt`, `conflict`,
-`failed` or `blocked_loss`.
+The Contacts framework has no compare-and-swap. A destructive item therefore commits only when
+its outcome can be proven against the store's ordered change history:
 
-### 5. Apply, journal, receipts and reconcile (defeats finding 20)
+1. **Archive.** In one local transaction, take the archive (vCard plus full snapshot) and record
+   `T0 = history_token()`. Then re-read the card: its digest must equal `pre_digest`, or the item
+   is skipped as `stale_remote` and the archive is discarded.
+2. **Intent, then save** (§6).
+3. **Prove.** Before any terminal outcome, read `changes_since(T0)` up to and including our
+   tagged transaction.
+   - **No foreign transaction touched this `native_id` in that window** → the item is
+     `applied`. Nothing outside the archive existed, so nothing outside the archive was lost.
+   - **A foreign add or update touched it** → its full payload is appended to the archive, and
+     the item's terminal outcome is `conflict_preserved`. The plan lists the item, and
+     `push undo --item` restores the latest state.
 
-**Apply runs in order.**
+**Holds.** If the spike (task 1.2) or a runtime check shows that history cannot return full
+payloads for every archived key, or the token has expired, destructive items are planned as
+`held_no_conditional` and never run. Non-destructive `add` items still run.
 
-1. Run `push apply <plan-id>`. Without `--commit` it re-validates and prints what would happen,
-   and writes nothing.
-2. Take the vault maintenance lock and reconcile (step 9).
-3. **Re-validate each item.** An item is skipped with a typed reason when any check fails:
-   - the person is forgotten (`forgotten`);
-   - `contact_revision`, the lineage or a governing Claim moved (`stale_local`);
-   - the card is gone, or `get(native_id)` digest ≠ `pre_digest` (`stale_remote`);
-   - its dependency was not applied (`dependency_skipped`);
-   - it carries an unaccepted loss (`blocked_loss`).
+The proof is part of the terminal journal outcome. No `applied` row is ever written before it.
+Reconcile repeats the proof after a crash (§6), including a crash between the digest check and
+the save.
 
-   There is no blind retry. The owner re-plans.
-4. **Archive** the card's vCard and full snapshot in one local transaction.
-5. **Write the intent.** Insert a `push_journal` intent row with `author_tag =
-   universal-contacts:<plan_id>:<item_id>` and `history_token_before`, and commit it. Only then
-   is the store touched.
-6. **Save.** `CNSaveRequest` with `transactionAuthor = author_tag`, one item per request.
-7. **Verify and receipt.** `get(native_id)`.
-   - When every planned add is present and every retire is absent (or, for a delete, the card is
-     gone), one local transaction writes the outcome `applied`, the receipts (one per written
-     value, carrying the governing tier and the Claim IDs) and the item status.
-   - Apple may reformat a value, so values are matched on normalized form. The exact
-     `post_digest` is recorded.
-8. **Check the concurrency window.** `changes_since(history_token_before)`: any transaction on
-   this card whose author is not ours marks the item `conflict` (`changed_during_write`). The
-   archive keeps undo possible. This is the honest mitigation for a store that has no
-   compare-and-swap. The window is one save.
-9. **Reconcile.** It runs first in every `push plan`, `push apply`, `push undo` and Apple Contacts
-   sync. For each intent with no outcome:
+### 6. Journal, write ledger and reconcile (defeats finding 20)
 
-   | Current card | Outcome |
-   |---|---|
-   | Shows the planned state | `applied`; receipts written |
-   | Digest equals `pre_digest` | `not_applied` |
-   | Change history shows our `author_tag` for it, then other edits | `applied_then_changed`; receipts written, later edits are source edits |
-   | Anything else | `unresolved` |
+**Journal.** `push_journal` is keyed by `(plan_id, item_id, attempt, phase)`, with `phase` in
+`intent` or `outcome`. It is append-only. A retry after `not_applied` is a new `attempt`. Each row
+carries:
+- `author_tag = universal-contacts:<plan_id>:<item_id>:<attempt>`;
+- `T0`;
+- for creates, the target container.
 
-   An `unresolved` item stays `in_doubt` and its card is **held**: sync skips it, so no source
-   Claim is recorded. `push status` shows it with `operation_may_have_completed: true` and
-   `user_action` naming `push reconcile --accept-current <item>` or `push undo`.
+The journal holds no contact values and no digests.
 
-**Read-back provenance.** These rules close the laundering path. When a sync reads a value that
-matches a receipt for the same card:
+**Apply** runs under the lock (§3) and requires `--commit --approve <plan_digest>`. Without
+`--commit` it re-validates and prints the outcomes, and writes nothing. The apply operation uses
+`operation_receipts` (owned by `vault-security`) with `operation = push.apply` and
+`idempotency_key = <plan_id>:<plan_revision>`. Per item:
 
-- governing tier `owner` → no new Claim;
-- `agent` or `inferred` → no new Claim; the agent Claim still governs;
-- `source` → a source Claim from this card, with `params.carried_by = <receipt_id>`.
+1. **Re-validate.** Any failure skips the item with a typed reason, and there is no blind retry:
+   - the approved digest is not the current `plan_digest` → `plan_changed`, and nothing is
+     written;
+   - the person is forgotten → `forgotten`;
+   - `contact_revision`, the lineage or a governing Claim moved → `stale_local`;
+   - a removal whose `policy_revision` is no longer current, or whose current policy is not
+     `remove` → `policy_changed`;
+   - the card is gone, or its digest ≠ `pre_digest` → `stale_remote`;
+   - its dependency is not `applied` → `dependency_skipped`;
+   - it has an unaccepted loss → `blocked_loss`.
+2. **Archive** and record `T0` (§5 step 1).
+3. **Intent.** Commit the journal intent locally. Only then is the store touched.
+4. **Save.** `CNSaveRequest` with `transactionAuthor = author_tag`, one item per request.
+5. **Verify and prove.**
+   - Re-read the card. Every add must be present (matched on normalized form) and every retire
+     absent, or for a delete the card must be gone.
+   - For destructive items, also run §5 step 3.
+6. **Outcome.** One local transaction writes the outcome row, the item status and the
+   `push_writes` rows.
 
-The third rule covers values moved off a deleted absorbed card. Those values were source data
-before the push, so they keep source standing after the absorbed card's source Claims are
-retracted.
+**Write ledger** (`push_writes`). One row per value written:
+- `native_id`, `field`, `value_normalized`;
+- `governing_tier`;
+- `original_claim_ids`, the Claims that governed the value at plan time;
+- `post_digest`.
 
-**Idempotency.** `(plan_id, item_id)` is unique in the journal. Re-running apply skips applied
-items and resumes pending ones.
+This is a provenance ledger, not an idempotency receipt. It never expires while the card exists.
 
-### 6. Loss accounting
+**Reconcile** runs first, under the lock, in every `push plan`, `apply`, `undo`, `reconcile` and
+Apple Contacts sync. For each intent with no outcome:
 
-For every `delete`, and for every `update` that removes a value, each property of the card is
+| Situation | Outcome |
+|---|---|
+| Update whose card shows the planned state, and the proof passes | `applied` |
+| Card digest equals `pre_digest` and no tagged transaction exists since `T0` | `not_applied` |
+| A tagged transaction exists, followed by foreign edits | `applied_then_changed`, with those edits' payloads archived |
+| A destructive item whose proof finds a foreign edit | `conflict_preserved` |
+| Create: exactly one tagged add event since `T0` | `applied`; the new `native_id` is taken from that event |
+| Create: no tagged add event | `not_applied` |
+| Create: more than one tagged add event, or one without a payload | `ambiguous_create` (held) |
+| Anything else | `unresolved` (held) |
+
+A **held** `native_id` (`unresolved`, `ambiguous_create`) is skipped by sync: no Claim is recorded
+from it and it is not retracted. `push status` reports it with `operation_may_have_completed:
+true`. Its `user_action` names `push reconcile --accept-current <item>` (the owner declares the
+current card source truth) or `push undo --item`.
+
+**Sync ordering.** The Apple Contacts sync reads native cards per container. Before unification
+into unified cards, before record keys are formed, and before Claims are stamped, it applies:
+
+1. **Holds:** drop held `native_id`s.
+2. **Write-ledger filtering.** A value on a native card that matches a `push_writes` row for that
+   `native_id` is tagged with the row's tier and original Claim IDs.
+
+Then it unifies and stamps Claims:
+
+| Tag on the value | Claim recorded |
+|---|---|
+| `owner`, `agent` or `inferred` | none; the original Claim still governs |
+| `source` | a source Claim from the survivor card with `params.carried_from = <original_claim_ids>` and `params.carried_by = <plan_id>:<item_id>` |
+
+Because filtering happens per native card, a unified-ID change between push and sync cannot
+detach a value from its ledger row.
+
+**Zero authority increase.** After read-back, no value's governing tier is higher than it was at
+plan time. A carried source value keeps exactly source standing and names its original Claims.
+
+### 7. Loss accounting
+
+For every `delete`, and every `update` that removes a value, each property of the card is
 classified as one of:
 
 - `carried`: written to the survivor;
@@ -256,108 +314,142 @@ classified as one of:
 `lost` covers four cases:
 - an unmodelled property (photo, note, non-Gregorian birthday, custom dates, phonetic names,
   relations, unknown labels);
-- a modelled value excluded by tier or account rules;
-- a value the survivor's container cannot hold (capability table in `capabilities.py`, keyed by
-  container type);
+- a value excluded by tier or account rules;
+- a value the survivor's container cannot hold (`capabilities.py`, keyed by container type);
 - an `unreadable` key.
 
-Any `lost` entry makes the item `blocked_loss` and lists the entries in the plan. The owner has
-two choices:
-- `--accept-loss <item-id>`, recorded in the plan. The value stays in the vault as a Claim and in
-  the archive.
-- `--carry <item-id>`, which copies a photo or a note verbatim onto the survivor when the
-  survivor's slot is empty. The text is never transformed or concatenated.
+Any `lost` entry makes the item `blocked_loss` until the owner records one of two decisions on
+the plan:
+- `push accept-loss`. The value stays in the vault and in the archive.
+- `push carry`, which copies a photo or a note verbatim into an empty slot on the survivor.
 
-### 7. Limits and expiry
+Both decisions are bound by `plan_digest`. `forget_delete` items have no survivor: every property
+is `lost` by design, and the owner's approval of the item is the acceptance (§10).
+
+### 8. Limits and expiry
 
 | Limit | Default | Override |
 |---|---|---|
-| Deletes per apply | 25 | `--max-deletes` up to a hard cap of 500 |
+| Destructive items per apply | 25 | `--max-deletes` up to a hard cap of 500 |
 | Writes per apply | 100 | `--max-writes` |
 
-Items beyond the limit stay `pending`, and the next `apply` of the same plan continues after
+Items beyond the limit stay `pending`, and the next apply of the same plan continues after
 re-validation. An expired plan is refused with `user_action: push plan`.
 
-### 8. Permission prerequisite
+### 9. Permission prerequisite
 
 Contacts access on macOS is one grant for both read and write. The process that runs the CLI
-needs it, and TCC attributes a command-line process to its **responsible app**: the terminal
-(Terminal, iTerm, VS Code) that launched it. The existing read path already needs this grant.
+needs it, and TCC attributes a command-line process to its **responsible app**: the terminal that
+launched it. The existing read path already needs this grant.
 
-Consequences, stated to the owner by `push doctor`:
+`push doctor` states the consequences:
 - every program started from that terminal can read and write contacts;
-- an agent host that launches the MCP server passes on its own grant. This is one reason MCP
-  never receives a write path.
+- an agent host that launches the MCP server passes on its own grant, which is one reason push
+  has no MCP surface.
 
-Like the provider, `push` checks status only. When access is `notDetermined`, it tells the owner
-to run `push doctor --request` in the foreground, which issues the one prompt.
+Push checks status only. When access is `notDetermined`, it directs the owner to
+`push doctor --request` in the foreground.
 
 Alternatives considered:
-- **A signed helper** with its own bundle ID and its own grant (post-1.0, if the owner wants a
-  grant scoped to this tool).
-- **AppleScript or JXA, or Shortcuts.** Rejected: a separate Automation grant, unified-only
-  view, no author tag, no change history, and slow.
-
-### 9. Undo
-
-`push undo <plan-id>` builds an undo plan from the archives and the receipts, applied in reverse
-order through the same journal. Like apply, it is a dry run until `--commit`.
-
-| Applied item | Undo |
-|---|---|
-| Deleted card | Re-created in its original container from `snapshot_json`, including the photo and the note |
-| Updated card | Reverted to the archive only if its digest still equals the receipt's `post_digest`; otherwise skipped as `changed_since_push`, with `push archive export` offered |
-
-A re-created card gets a new `native_id`, and on Google a new UID. A `_card` receipt marker maps
-the old ID to the new one, so the next sync re-binds the card to the same `person_id` through
-`stable-person-ids` anchors.
-
-An undo of an undo is refused; the owner re-plans instead.
+- **A signed helper** with its own grant (post-1.0).
+- **AppleScript, JXA or Shortcuts.** Rejected: a separate Automation grant, unified-only view,
+  no author tag, no change history, and slow.
 
 ### 10. Forget
 
+**Normal items.**
 - A forgotten person is never written.
-- Forget purges that person's `push_items` values, `push_archives` and value receipts. Its
-  coverage list gains these tables. Undo of those items then reports `forgotten`.
-- The address book is the owner's. Forget does not delete cards there. The next `push plan`
-  reports how many cards still hold forgotten identifiers, and `--include-forgotten` plans their
-  deletion.
+- Items of a person forgotten after planning are skipped as `forgotten`.
+- Forget's purgers erase that person's `push_items` values, `push_archives` rows and
+  `push_writes` rows. Undo of those items reports `forgotten`.
 
-### 11. Surfaces and reporting
+**`forget_delete`: owner-approved cleanup of a forgotten person's cards.** Forget purges the
+mapping that normal planning needs, so the cleanup is a separate delete-only item:
 
-- **CLI** (all commands take `--json`): `push plan`, `show`, `apply`, `status`, `undo`,
-  `remove`, `keep`, `reconcile`, `doctor`, `archive export`, `archive prune`.
-- **MCP.** MCP may preview a stored plan's summary and items, with `content_warning`. The
-  catalogue placement belongs to `agent-mcp-surface-v1`, and the authorization row (preview
-  only, never commit, not delegable) belongs to `vault-security`. No MCP tool creates, applies
-  or undoes a plan.
-- **Logs and the audit log** record counts, item IDs, container types and outcomes only. They
-  never record names, values, account names or digests.
+- **Key.** The item is keyed by a **record tombstone**: `HMAC(forget_salt, record key)` of the
+  native card's `rec:apple_contacts:<unified id>` equals a `kind = record` tombstone. Identifier
+  matches alone never qualify.
+- **Live-holder rule.** The item is not planned, and is listed as `live_holder`, if either:
+  - the card's record key is a current member of a live person; or
+  - the card carries a hard key that a live person holds under a current tenure.
+- **Binding.** `pre_digest` and the `forget_epoch` at plan time. Apply re-checks both, plus the
+  live-holder rule.
+- **Opt-in.** Planned only with `--include-forgotten`. Listed without names, since the vault no
+  longer holds them: container, field types and count.
+- **Archive erasure.** The archive exists only for crash recovery. It is erased with
+  `secure_delete` in the same transaction as the item's terminal outcome. If the outcome is held,
+  it is erased when the hold is resolved. A `forget_delete` cannot be undone, and the plan says
+  so.
+
+### 11. Undo
+
+`push undo <plan-id>` builds an undo plan (kind `undo`) from archives and `push_writes`. It
+applies in reverse order through the same lock, approval, journal and proofs.
+
+| Applied item | Undo |
+|---|---|
+| Deleted card | Re-created in its original container from the latest archived state |
+| Updated card | Reverted only if its digest still equals the `post_digest` recorded in `push_writes`; otherwise skipped as `changed_since_push`, with `push archive export` offered |
+
+A re-created card gets a new `native_id`. After a crash, that ID is recovered from the tagged add
+event (§6), never guessed.
+
+The new card's record key is bound to the original `person_id` through the `stable-person-ids`
+membership ledger, as a recorded operation: ingest of a new record with an explicit target
+person, the undo item as cause. It is never left to identifier matching.
+
+An undo of an undo is refused. `forget_delete` items are not undoable.
+
+### 12. Tables
+
+The tables live in the encrypted store and are added with additive DDL. `reset_identity_projection`
+keeps all of them. Every table has `created_at` and `updated_at`.
+
+| Table | Category | Holds | Contact values? |
+|---|---|---|---|
+| `push_plans` | `STATE_META` | `plan_id` (UUID v7), `kind`, `undo_of`, `target`, `options_json`, `history_token`, `forget_epoch`, `plan_revision`, `plan_digest`, `status`, `expires_at` | no |
+| `push_items` | `STATE_META` | `plan_id`, `item_id`, `seq`, `op`, `depends_on`, `person_id`, `container_id`, `native_id`, `record_tombstone_id`, `pre_digest`, `contact_revision`, `lineage_seq`, `policy_revision`, `governing_claims_json`, `planned_json`, `loss_json`, `loss_decision`, `status`, `reason` | yes (purged) |
+| `push_journal` | `LOG_APPEND` | `(plan_id, item_id, attempt, phase)` primary key, `outcome`, `author_tag`, `t0_token`, `target_container`, `new_native_id` | no |
+| `push_writes` | `DERIVED` | `write_id`, `plan_id`, `item_id`, `native_id`, `field`, `value_normalized`, `governing_tier`, `original_claim_ids`, `post_digest` | yes (purged) |
+| `push_archives` | `STATE_META` | `plan_id`, `item_id`, `native_id`, `container_id`, `person_id`, `vcard`, `snapshot_json`, `history_payloads_json` | yes (purged; `forget_delete` erased at outcome) |
+| `push_person_policy` | `LOG_APPEND` | `policy_revision`, `person_id`, `policy`, `decided_by = 'owner'` | no |
+
+### 13. Surfaces and reporting
+
+- **CLI only in 1.0**, all commands with `--json`:
+  - `push plan`, `show`, `accept-loss`, `carry`, `apply`, `status`, `undo`;
+  - `remove`, `keep`, `reconcile`, `doctor`;
+  - `archive export`, `archive prune`.
+- **No MCP surface.** There is no tool, preview or resource. The authorization matrix row
+  (`vault-security`) is `push.*: cli = owner commit, mcp = none, not delegable`. A read-only MCP
+  preview could be proposed after 1.0 through `agent-mcp-surface-v1`.
+- **Logs and audit rows** record counts, plan and item IDs, container types and outcomes only.
 - **The owner-readable summary** lists, per account:
   - updates, deletes and merges;
   - values added and retired;
   - skips by reason;
-  - blocked losses;
+  - blocked losses and held destructive items;
   - account notes.
 
   `push show` prints names and values on the owner's terminal only.
 
 ## Risks / Trade-offs
 
-- **A concurrent edit inside one save** is detected after the fact (§5 step 8), not prevented.
-  The archive bounds the damage.
-- **Change history from PyObjC is unverified.** If spike 1.2 shows it cannot be used, the
-  `applied_then_changed` row falls to `unresolved` (the card is held) and step 8 becomes a
-  re-fetch digest check. Both are safe. The design is amended before apply.
+- **The destructive-write proof depends on change history carrying full payloads.** Without it,
+  1.0 push performs adds only. That is safe, but deletes would not ship. The spike decides this
+  first.
+- **A foreign edit inside one save** is preserved, not prevented. The item ends
+  `conflict_preserved` and the owner restores it.
 - **Undo cannot restore a card's identity.** Devices see a new card.
-- **Propagation to iCloud and Google is outside our control** and may lag. The tool never claims
-  a server state.
-- **The terminal-wide permission grant** is broader than ideal (§8).
+- **Propagation to iCloud and Google is outside our control.**
+- **The terminal-wide permission grant** is broader than ideal (§9).
+- **The writer lock** makes a sync wait while an apply runs (bounded by batch limits).
 
 ## Migration Plan
 
-1. Add the tables with idempotent DDL.
-2. Add the forget coverage.
-3. Add the sync hook that reconciles before ingest.
+1. Add the tables with idempotent DDL, and register them in the table-category contract.
+2. Add the forget purgers.
+3. Add the authorization-matrix row.
+4. Add the sync hook: lock, reconcile, holds, then write-ledger filtering before unification.
 
-There is no backfill. Existing stores have no plans.
+There is no backfill.

@@ -256,10 +256,13 @@ validate --all --strict` after each) is part of the release gate.
   under a maintenance lock.
 - Address-book push (`contacts-writeback`): on the fake contact store, a crash injected at every
   apply step (after archive, after intent, after save, after outcome) followed by a sync yields
-  zero source Claims for values we wrote, zero lost archives and the correct reconcile outcome;
+  zero authority increases (no written value governed at a higher tier than at plan time, and
+  every carried source value naming its original Claim IDs), zero lost archives and the correct
+  reconcile outcome; a sync racing a save and a unified-ID change record no new Claim; a foreign
+  edit between check and save is preserved;
   `push undo` restores every deleted card of a scripted plan; no delete runs with an unaccepted
   loss; on the owner's real store one reviewed plan of at most 10 items applies, syncs back and
-  undoes with zero laundered Claims, aggregates only.
+  undoes with zero authority increases, aggregates only.
 - 100% line and branch coverage; `openspec validate --all --strict` passes.
 
 ## After 1.0 (not now)
