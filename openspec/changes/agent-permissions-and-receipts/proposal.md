@@ -51,7 +51,7 @@ worth a dependency for a five-family, two-surface table.
 
 `mcp_server.py` (registration from the matrix), `cli.py` (`decide`, `vault token`, `vault
 audit`), `review.py` (error payloads), new `vault/policy.py`, `vault/decisions.py`,
-`vault/errors.py`, `vault/receipts.py`, `vault/audit.py`. Depends on rows 1a, 2a. No new
+`vault/errors.py`, `vault/receipts.py`, `vault/audit.py`. Depends on row 1a. No new
 dependency. Platform: POSIX (macOS and Linux). MCP clients that used baseline write tools must use
 the CLI until rows 7b/9a ship the 1.0 tools.
 

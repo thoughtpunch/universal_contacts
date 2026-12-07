@@ -40,7 +40,7 @@ Agent tokens SHALL be created by the owner with a name, families and an optional
 - **THEN** a secret `uct_` + 43 base64url characters is printed once; the list shows names, families, timestamps and status, never the hash or secret; after revocation the token authorizes nothing
 
 #### Scenario: Presenting a token
-- **WHEN** `mcp --token-file PATH` or `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE=PATH` is used with a file that fails the key-file permission rules or holds an unknown secret
+- **WHEN** `mcp --token-file PATH` or `UNIVERSAL_CONTACTS_AGENT_TOKEN_FILE=PATH` is used with a file that fails the private-file rule (a regular file owned by the user with no group or other permission bits) or holds an unknown secret
 - **THEN** the server raises `AgentTokenError` and exits non-zero before serving
 - **AND** any CLI option value starting with `uct_`, or `UNIVERSAL_CONTACTS_AGENT_TOKEN` set in the environment, is refused with a message naming the file variable
 
