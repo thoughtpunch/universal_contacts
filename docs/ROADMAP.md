@@ -27,12 +27,12 @@ one.
 |---|---|---|
 | Identity searcher | `resolve` and `search` find the person behind any reference, ranked, with a match level, a probability and a reason | `agent-identity-api` |
 | Linker | `observe` links new evidence to a person; hard identifiers link, everything else is a reviewed candidate | `agent-identity-api` |
-| De-duper | Fellegi–Sunter review queue with evidence-bound review tokens, veto, undo, split | `agent-identity-api`, existing scorer |
-| Source of truth | Stable person IDs that survive merge, undo, split and rebuild; a change feed downstream stores follow | `stable-person-ids` |
-| Fact-rememberer | Contact facts stored as sourced claims with valid time and recorded time; survivorship decides the card | `contact-facts-ledger` |
-| Librarian | Provenance for every value, `history` for every person, audits, and an evaluation set that proves accuracy | `identity-eval-and-calibration` |
-| Exporter | vCard 4.0, JSContact, CSV, JSON files keyed by `person_id` | `source-adapters-v1` |
-| Cleaner | The owner's reviewed deletes, merges and enrichments pushed back to the macOS address book (and through it to iCloud and Google) as a reviewable, crash-safe, undoable plan | `contacts-writeback` |
+| De-duper | Fellegi–Sunter review queue with evidence-bound review tokens, veto, undo, split | `agent-identity-api`, `name-folding-and-scorer-v3` (existing scorer) |
+| Source of truth | Stable person IDs that survive merge, undo, split and rebuild; a change feed downstream stores follow | `person-id-registry`, `staged-rebuild-and-feed` |
+| Fact-rememberer | Contact facts stored as sourced claims with valid time and recorded time; survivorship decides the card | `contact-facts-core`, `linkable-keys-and-holder-rule` |
+| Librarian | Provenance for every value, `history` for every person, audits, and an evaluation set that proves accuracy | `identity-eval-and-calibration`, `owner-gold-set-audit` |
+| Exporter | vCard 4.0, JSContact, CSV, JSON files keyed by `person_id` | `trusted-sources-and-exports` |
+| Cleaner | The owner's reviewed deletes, merges and enrichments pushed back to the macOS address book (and through it to iCloud and Google) as a reviewable, crash-safe, undoable plan | `contacts-writeback-removals`, `contacts-writeback-updates-and-merges`, `contacts-writeback-forget` |
 
 ## Prior art: what we reuse and what we build
 
@@ -167,7 +167,7 @@ attributable `agent` claims and need no owner step.
 ### Write families and scopes
 `read` (always), `observe` (agent evidence and agent claims), `review` (queue decisions),
 `merge` (merge, split, undo), `admin` (forget, set owner, import, promote). One authorization
-matrix in `vault-security` decides, per family and per surface, whether a call may preview,
+matrix in `vault-authorization-and-receipts` (row 2b) decides, per family and per surface, whether a call may preview,
 commit, or neither; scoped tokens are re-checked for expiry and revocation at commit, not only
 at launch. Families other than `read` and `observe` are hidden from `tools/list` until
 enabled.
@@ -210,7 +210,7 @@ Phase 4  Agents       7a name-folding-and-scorer-v3 → 7b agent-identity-api �
 | W1 | `contacts-writeback-removals` | Native-card inventory (incl. unactivated and unmapped cards, protected Me card, losses by account); `push remove/keep`; delete-only `plan/apply/undo` with encrypted archive, journal, receipts, reconcile, restore to the original person; per-account sync verification. Writes no field values, so it needs no claims | 0s, 1a, 2a, 2b |
 | 2c | `vault-forget-erasure` | Tombstones, purger registry, generic `forget_jobs` protocol for external stores (fake store tested; eval labels plug in at 8b), transfer-key | 1a, 2a, 2b |
 | 1b | `staged-rebuild-and-feed` | Staged atomic rebuild on the keyed connection, change events, signed cursor, baseline snapshot | 1a, 2a, 2c |
-| 3a | `contact-facts-core` | `claims` (field set incl. `location`, `phone_location`), sole owner of `claim_allocations`, bitemporal survivorship, `update_contact`, CLI-only promotion, authority backfill + `ucontacts migrate origin` | 1a, 2a, 2b, 2c |
+| 3a | `contact-facts-core` | `claims` (field set incl. `location`, `phone_location`), sole owner of `claim_allocations`, bitemporal survivorship, `update_contact`, CLI-only promotion, authority backfill + `ucontacts migrate origin`; emits `claim_changed` through 1b's feed | 1a, 1b, 2a, 2b, 2c |
 | 3b | `linkable-keys-and-holder-rule` | Identifier validation, issuer-scoped `link_key`, `key_status`, tenure reconcile driving `identifiers` | 3a |
 | 4a | `trusted-sources-and-exports` | Apple mapping (incl. postal addresses and labels), file/vCard 4.0/JSContact, vdir snapshots, `person_id` exports | 1a, 2c, 3a, 3b |
 | 5 | `location-enrichment` | `location` from owner/source, `phone_location` derivation, `ucontacts enrich location`, engine read model only | 1a, 2c, 3a, 4a |
@@ -225,21 +225,25 @@ Phase 4  Agents       7a name-folding-and-scorer-v3 → 7b agent-identity-api �
 | 9b | `cli-json-parity` | `ucontacts <verb> --json` parity with every tool, `ucontacts schema --json` | 9a |
 | 10 | `agent-packaging` | Wheel + licence audit, skills, plugin, four-client acceptance, stdio p95 latency on synthetic-10k, upgrade test, ordered archive rehearsal | 2a, 2b, 7a, 8a, 9a, 9b |
 
-Until the split changes are re-scaffolded, the existing change directories map onto rows as:
-`stable-person-ids` → 1a + 1b; `vault-security` → 2a + 2b + 2c; `contact-facts-ledger` → 3a + 3b;
-`source-adapters-v1` → 4a + 4b; `contacts-writeback` → W1 + W2 + W3;
-`agent-identity-api` → 7a + 7b; `identity-eval-and-calibration` → 8a + 8b;
-`agent-mcp-surface-v1` → 9a + 9b.
-
 The MCP stdio latency gate and the client acceptance run are joint gates measured after 9a and 10
 both land, so no change depends on a later one.
 
-**Single owners for shared contracts:** the person_id registry and its `contact_revision`
-belong to `stable-person-ids`; the authorization matrix, preview/decision token TTL, error
-mapping and the one idempotency-receipt table belong to `vault-security`; the identifier
-tenure and holder rule (contest, sharing, issuer scoping) belongs to `contact-facts-ledger`;
-match levels, bands and `review_eligible` belong to `agent-identity-api`; the MCP catalogue
-and wire schemas belong to `agent-mcp-surface-v1`, imported from the engine schemas.
+**Single owners for shared contracts:** row 1a (`person-id-registry`) owns the person_id
+registry and its `contact_revision`; row 2b (`vault-authorization-and-receipts`) owns the
+authorization matrix, decision tokens, `pending_decisions` and `ucontacts decide <token>`, the
+one error table and `operation_receipts`; row 2c (`vault-forget-erasure`) owns forget
+(tombstones, the purger registry, `forget_jobs`); row 3a (`contact-facts-core`) owns `claims` and
+`claim_allocations`; row 3b (`linkable-keys-and-holder-rule`) owns the identifier tenure, holder
+and issuer rule (contest, sharing, issuer scoping); row 7b (`agent-identity-api`) owns match
+levels, bands and `review_eligible`; row 9a (`agent-mcp-surface-v1`) owns the MCP catalogue and
+wire schemas, imported from the engine schemas.
+
+**One requirement, four modifiers:** rows 0b (through the `probabilistic-matching` archive), 0c
+(`owner-bridge-review`), 3b (`linkable-keys-and-holder-rule`) and 7b (`agent-identity-api`) each
+MODIFY the identity-resolution requirement "Hard-identifier auto-merge and ambiguity
+fail-closed". They are reconciled in archive order **0b → 0c → 3b → 7b**: each later delta is
+rebased on the requirement text the earlier archive synced, so no archive drops another's
+scenarios.
 
 An ordered archive rehearsal (archive every row in order on a scratch branch, `openspec
 validate --all --strict` after each) is part of the release gate.
@@ -249,8 +253,10 @@ validate --all --strict` after each) is part of the release gate.
 - **Direct CardDAV and Google People API write targets** and their OAuth lifecycle. 1.0 ingests
   non-Apple books from an owner-managed, read-only vdir snapshot (vdirsyncer, BSD-3, ~1.9k★)
   through the existing file importer. Write-back itself is **in** 1.0 by owner directive
-  (2026-12-07) as `contacts-writeback`, through the one local Contacts framework target, which
-  Contacts.app syncs to iCloud and Google; its journal, receipts and reconcile close the
+  (2026-12-07) as rows W1–W3 (`contacts-writeback-removals`,
+  `contacts-writeback-updates-and-merges`, `contacts-writeback-forget`; split from the former
+  `contacts-writeback`), through the one local Contacts framework target, which Contacts.app
+  syncs to iCloud and Google, and only as far as row 0s's verdict allows; its journal, receipts and reconcile close the
   second-commit-boundary risk that caused the original cut.
 - **Downstream-specific mappers** (Honcho, OpenClaw Knowledge, msgvault maps): consumers key
   on `person_id` and read the feed; the maps come after 1.0.
@@ -288,15 +294,27 @@ validate --all --strict` after each) is part of the release gate.
   the same artifact is then promoted.
 - The store is encrypted at rest by default; a plaintext store is migrated by one command
   under a maintenance lock.
-- Address-book push (`contacts-writeback`): on the fake contact store, a crash injected at every
-  apply step (after archive, after intent, after save, after outcome) followed by a sync yields
-  zero authority increases (no written value governed at a higher tier than at plan time, and
-  every carried source value naming its original Claim IDs), zero lost archives and the correct
-  reconcile outcome; a sync racing a save and a unified-ID change record no new Claim; a foreign
-  edit between check and save is preserved;
-  `push undo` restores every deleted card of a scripted plan; no delete runs with an unaccepted
-  loss; on the owner's real store one reviewed plan of at most 10 items applies, syncs back and
-  undoes with zero authority increases, aggregates only.
+- Address-book write-back, **conditional on row 0s's verdict** (`writeback-feasibility-spike`
+  design D5):
+  - Removals (`contacts-writeback-removals`): for every container type whose `delete` verdict
+    is `proven`, on the fake contact store a crash injected at every apply step (after archive,
+    after intent, after save, after outcome) followed by a sync yields zero authority increases
+    (no written value governed at a higher tier than at plan time, and every carried source
+    value naming its original Claim IDs), zero lost archives and the correct reconcile outcome;
+    the history-proof scenarios pass; a sync racing a save and a unified-ID change record no new
+    Claim; a foreign edit between check and save is preserved; `push undo` restores every
+    deleted card of a scripted plan; no delete runs with an unaccepted loss; and on the owner's
+    real store one reviewed plan of at most 10 deletes applies, syncs to the server (per-account
+    verification) and undoes with zero authority increases, aggregates only. For every other
+    container type, the owner-operated workflow (preview, archive, owner deletes in
+    Contacts.app, reconcile, tally, restore) passes on the fake store and in one owner run. No
+    automated delete runs on a container type without a `proven` verdict.
+  - Updates and merges (`contacts-writeback-updates-and-merges`): multivalue updates apply
+    automatically only on container types whose `multivalue_update` verdict is `proven`;
+    elsewhere they are planned as owner-operated items. The same crash, race and foreign-edit
+    scenarios hold for every automated write, and inferred values are never pushed.
+  - Forget (`contacts-writeback-forget`): `forget_delete` obeys the same `delete` verdict; where
+    it is not `proven` the items are owner-operated.
 - Location (`location-enrichment`): no surface shows a `phone_location` as a stated location (it is labelled "area code suggests …"), no `phone_location` reaches `location`, the city index or a write-back plan, and a rerun of `ucontacts enrich location --yes` on an unchanged store writes nothing.
 - 100% line and branch coverage; `openspec validate --all --strict` passes.
 
