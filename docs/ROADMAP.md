@@ -181,7 +181,7 @@ Tool output marks contact-supplied text with one wire field, `content_warning`.
 0 close-out → 1 stable-person-ids → 2 vault-security (maintenance lock, authorization matrix,
 receipts) → 3 contact-facts-ledger (backfill runs under the lock) → 4 agent-identity-api →
 5 identity-eval-and-calibration → 6 agent-mcp-surface-v1 → 7 source-adapters-v1 →
-8 contacts-writeback → 9 agent-packaging; joint MCP latency and acceptance gate after 6 and 9
+7a location-enrichment → 8 contacts-writeback → 9 agent-packaging; joint MCP latency and acceptance gate after 6 and 9
 ```
 
 | # | Change | Answers | Depends on |
@@ -194,6 +194,7 @@ receipts) → 3 contact-facts-ledger (backfill runs under the lock) → 4 agent-
 | 5 | `identity-eval-and-calibration` | How confident, proven (calibration exists before any surface publishes a probability) | 4 |
 | 6 | `agent-mcp-surface-v1` | All three, for agents | 2, 4, 5 |
 | 7 | `source-adapters-v1` | More evidence, export; owns the Apple field mapping | 3 |
+| 7a | `location-enrichment` | Fact-rememberer: a best-known location per person (`location` from owner/source only; `phone_location` as a separate, labelled area-code guess) | 3, 7 |
 | 8 | `contacts-writeback` | Cleaner: push reviewed deletes, merges and enrichments back to the address book | 1, 2, 3, 7 |
 | 9 | `agent-packaging` | Hermes, OpenClaw, Claude Code, Codex | 6 |
 
@@ -263,6 +264,7 @@ validate --all --strict` after each) is part of the release gate.
   `push undo` restores every deleted card of a scripted plan; no delete runs with an unaccepted
   loss; on the owner's real store one reviewed plan of at most 10 items applies, syncs back and
   undoes with zero authority increases, aggregates only.
+- Location (`location-enrichment`): no surface shows a `phone_location` as a stated location (it is labelled "area code suggests …"), no `phone_location` reaches `location`, the city index or a write-back plan, and a rerun of `ucontacts enrich location --yes` on an unchanged store writes nothing.
 - 100% line and branch coverage; `openspec validate --all --strict` passes.
 
 ## After 1.0 (not now)
