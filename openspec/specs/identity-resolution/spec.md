@@ -125,7 +125,8 @@ The engine SHALL enforce that owner-asserted facts outrank inferred data and sur
 #### Scenario: Explicit owner confirmation and conflict holding
 - **WHEN** `confirm_owner()` is called with a `CanonicalID` or `OwnerCandidate`
 - **THEN** it stamps `is_owner = 1`, `owner_source = 'user_confirmed'`, and `owner_confirmed_at` on exactly one person so `require_confirmed_owner()` succeeds
-- **AND** if a low-trust source (`_OWNER_SOURCE_PRIORITY < 80`) emits `is_self = True` for a distinct canonical carrying hard identifiers, `_apply_owner_projection()` blocks the auto-merge, emits an `owner_stamp_blocked` health issue, and queues an owner-paired review candidate skipped by automated LLM adjudication
+- **AND** if any source, whatever its trust, emits `is_self = True` for a canonical other than the established owner, `_apply_owner_projection()` folds it into the owner (an `owner_fold` merge event through `execute_merge`) only when the stamp itself carries a usable hard identifier that the owner alone holds as of the observation; otherwise it merges nothing, emits an `owner_stamp_blocked` health issue, and queues an owner-paired review candidate skipped by automated LLM adjudication
+- **AND** a vetoed owner pair is neither folded nor queued again, and a source's repeated unproven self-stamp lands on the one record already held for review rather than a new record per sync
 
 #### Scenario: Forget and unforget semantics
 - **WHEN** `forget_person()` is called on a non-owner canonical ID

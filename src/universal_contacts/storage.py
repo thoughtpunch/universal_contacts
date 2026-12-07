@@ -2851,6 +2851,26 @@ def insert_merge_candidate(
     return cursor.rowcount > 0
 
 
+def held_self_claim(conn: sqlite3.Connection, owner_id: str, source: str) -> str | None:
+    """The live record a source's earlier self-stamp was held on, awaiting the owner's answer.
+
+    A self-stamp that could not be proven to be the owner parks its record beside the owner as
+    a review pair. The same source's next stamp belongs on that same record, whatever the
+    owner answered since, so one unanswered claim never becomes one stray record per sync.
+    """
+    row = conn.execute(
+        """SELECT p.id FROM merge_candidates mc
+           JOIN persons p ON p.id = CASE WHEN mc.a_canonical_id = ?
+                                         THEN mc.b_canonical_id ELSE mc.a_canonical_id END
+           WHERE ? IN (mc.a_canonical_id, mc.b_canonical_id)
+             AND json_extract(mc.reasons, '$.owner_stamp_blocked') = ?
+             AND p.is_active = 1 AND p.forgotten_at IS NULL
+           ORDER BY mc.created_at ASC, mc.rowid ASC LIMIT 1""",
+        (owner_id, owner_id, source),
+    ).fetchone()
+    return str(row[0]) if row is not None else None
+
+
 def list_pending_merge_candidates(
     conn: sqlite3.Connection,
     limit: int = 200,

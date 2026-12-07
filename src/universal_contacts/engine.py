@@ -508,7 +508,7 @@ class PeopleEngine(BaseEngine):
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
                         deferred=deferred,
-                        replay_of=replays.get(idx),
+                        replay_of=replays.get(idx) or self._held_self_claim(conn, signal),
                     )
                     canonical_id_str = self._apply_owner_projection(
                         conn,
@@ -793,7 +793,8 @@ class PeopleEngine(BaseEngine):
                         self._fts_available,
                         relationship_context_reader=self._relationship_context_reader,
                         deferred=deferred,
-                        replay_of=run_outcomes.get(record_digest),
+                        replay_of=run_outcomes.get(record_digest)
+                        or self._held_self_claim(conn, signal),
                     )
                     run_outcomes[record_digest] = canonical_id_str
                     canonical_id_str = self._apply_owner_projection(
@@ -884,7 +885,6 @@ class PeopleEngine(BaseEngine):
 
         current_owner = storage.get_owner_id(conn)
         source_priority = _OWNER_SOURCE_PRIORITY.get(signal.source, 50)
-        high_trust = source_priority >= 80
         if current_owner is None:
             storage.set_owner(conn, canonical_id_str)
             logger.info(
@@ -900,20 +900,17 @@ class PeopleEngine(BaseEngine):
         if current_owner == canonical_id_str:
             return canonical_id_str
 
-        # A self-stamp's identifiers belong to the one owner. Fold the candidate into the
-        # established owner when the source is high-trust, OR when the candidate has no
-        # independent hard-key identity (a soft-only self-stamp like WhatsApp's owner_self).
-        # A soft-only candidate cannot be a distinct established person, so folding it is safe
-        # and keeps the owner a single canonical — never an orphan/ghost "self". Only a
-        # genuine hard-key ownership conflict (a low-trust source asserting an established
-        # distinct person is the owner) is held back and surfaced for review.
-        candidate_hard_keys = self._has_independent_hard_key(conn, canonical_id_str)
-        if high_trust or not candidate_hard_keys:
-            if storage.person_pair_blocked(conn, current_owner, canonical_id_str):
-                # Vetoes survive re-ingest: the owner said this record is not them (or undid
-                # this very fold), so a later self-signal never folds it back in.
-                logger.info("owner_fold_blocked_veto", extra={"source": signal.source})
-                return canonical_id_str
+        if storage.person_pair_blocked(conn, current_owner, canonical_id_str):
+            # Vetoes survive re-ingest: the owner said this record is not them (or undid
+            # this very fold), so a later self-signal neither folds it back in nor asks again.
+            logger.info("owner_fold_blocked_veto", extra={"source": signal.source})
+            return canonical_id_str
+
+        # A provider's self-stamp is a claim, not proof. The record folds into the established
+        # owner only on hard evidence: the stamp itself carries a hard identifier that the
+        # owner — and nobody else — holds. A soft-only marker, or a record with its own
+        # disjoint hard keys, is a question for the owner, whatever the source's trust.
+        if self._self_stamp_carries_owner_key(conn, signal, current_owner):
             merge_ops.execute_merge(
                 conn,
                 survivor_id=current_owner,
@@ -927,18 +924,13 @@ class PeopleEngine(BaseEngine):
                 fts_available=self._fts_available,
             )
             logger.info(
-                "owner_identity_merged" if high_trust else "owner_self_consolidated",
-                extra={
-                    "absorbed": canonical_id_str,
-                    "owner": current_owner,
-                    "source": signal.source,
-                    "soft_only": not candidate_hard_keys,
-                },
+                "owner_identity_merged",
+                extra={"absorbed": canonical_id_str, "owner": current_owner, "source": signal.source},
             )
             return current_owner
 
         logger.warning(
-            "owner_stamp_blocked_low_trust",
+            "owner_stamp_held_for_review",
             extra={
                 "candidate": canonical_id_str,
                 "source": signal.source,
@@ -975,20 +967,35 @@ class PeopleEngine(BaseEngine):
         return canonical_id_str
 
     @staticmethod
-    def _has_independent_hard_key(conn: sqlite3.Connection, canonical_id: str) -> bool:
-        """True if the canonical carries at least one hard-key identifier.
+    def _held_self_claim(conn: sqlite3.Connection, signal: IdentitySignal) -> str | None:
+        """Where this source's unproven self-stamp was parked before, if it was."""
+        if not signal.is_self:
+            return None
+        owner_id = storage.get_owner_id(conn)
+        return storage.held_self_claim(conn, owner_id, signal.source) if owner_id else None
 
-        A canonical with only soft-key identifiers (e.g. an ``owner_self`` marker) has no
-        independent identity that could make it a distinct established person, so it is safe to
-        fold into the owner. A hard-key identifier means the candidate stands on its own and a
-        low-trust self-claim against it is a genuine ownership conflict to surface, not merge.
+    @staticmethod
+    def _self_stamp_carries_owner_key(
+        conn: sqlite3.Connection, signal: IdentitySignal, owner_id: str
+    ) -> bool:
+        """True when the stamp carries a hard identifier held by the owner and nobody else.
+
+        Read as-of each identifier's own observation. A value with time-sliced ownership is
+        attribution-grade only and proves nothing here; a malformed value is no key at all.
         """
-        for ident in storage.get_identifiers_for_canonical(conn, canonical_id):
-            try:
-                itype = IdentifierType(str(ident["identifier_type"]))
-            except ValueError:
+        for ident in signal.identifiers:
+            norm_val = normalize(ident)
+            type_str = ident.identifier_type.value
+            if (
+                MERGE_TIER[ident.identifier_type] != "hard"
+                or not is_usable_key(type_str, norm_val)
+                or storage.value_has_sliced_ownership(conn, type_str, norm_val)
+            ):
                 continue
-            if MERGE_TIER.get(itype) == "hard":
+            holder = storage.lookup_identifier(
+                conn, type_str, norm_val, as_of=iso_utc(ident.observed_at)
+            )
+            if holder == owner_id:
                 return True
         return False
 
