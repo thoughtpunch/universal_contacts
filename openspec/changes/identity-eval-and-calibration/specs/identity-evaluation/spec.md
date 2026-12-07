@@ -1,7 +1,7 @@
 ## ADDED Requirements
 
 ### Requirement: Seeded synthetic identity benchmark
-The package SHALL include a committed generator, `evaluation.benchmark`, that builds a synthetic world of true people, source records, an ingest-and-review script and resolve queries from a seed, using no real personal data.
+The package SHALL include a committed generator, `evaluation.benchmark`, that builds a synthetic world of true people, source records with durable record keys, a script and queries from a seed, using no real personal data, with every record, pair, opportunity and query tagged by family.
 
 #### Scenario: Same seed, same world
 - **WHEN** the generator runs twice with the same seed, size and `GENERATOR_VERSION`
@@ -9,100 +9,97 @@ The package SHALL include a committed generator, `evaluation.benchmark`, that bu
 
 #### Scenario: Synthetic values only
 - **WHEN** a world is generated
-- **THEN** every mail domain is `example.com`, `example.org` or ends in `.example`, every phone is in the `555-01xx` fictional range, and every name comes from the bundled frequency tables, the `nicknames` package or syllables invented by the generator
+- **THEN** every mail domain is `example.com`, `example.org` or ends in `.example`, every phone is in the `555-01xx` fictional range, and every name comes from the bundled frequency tables, the `nicknames` package or invented syllables
 
-#### Scenario: Every hard case is covered
+#### Scenario: Families cover the hard cases
 - **WHEN** a default-size world is generated
-- **THEN** it contains at least the minimum count of each family: `homonym`, `nickname`, `transliteration`, `shared_family_phone`, `role_mailbox`, `job_change`, `typo`, `merged_history`, `unmerged_history` and `unanswerable`
-- **AND** every record, pair and query carries its family tags so every metric can be broken down by family
+- **THEN** it contains the families `homonym`, `nickname`, `typo`, `transliteration`, `family_first`, `cross_script`, `mononym`, `partial_description`, `shared_family_phone`, `role_mailbox`, `recycled_identifier`, `job_change`, `bridge`, `veto`, `merged_history`, `agent_observation` and `unanswerable`
 
-#### Scenario: Unanswerable queries
+#### Scenario: Query classes
 - **WHEN** queries are generated
-- **THEN** unanswerable queries cover people absent from the store, first-name-only queries, common full names held by several people with nothing to tell them apart, and forgotten people, each with gold answer `abstain`
+- **THEN** each is answerable (one gold person and a key with linking authority or two independent agreeing evidence families), retrieval (a gold set; the expected status is not `resolved`) or unanswerable (gold `abstain`)
 
-#### Scenario: Train and test seeds are separate
-- **WHEN** the shipped synthetic calibration map is fitted
-- **THEN** it is fitted on `TRAIN_SEED`, and the release gate is measured on `TEST_SEED`
+#### Scenario: Named seeds and fixture
+- **WHEN** calibration is fitted, the gate is run, or recall and latency are measured
+- **THEN** they use `TRAIN_SEED`, `TEST_SEED` and the 10,000-person `synthetic-10k` fixture from `FIXTURE_10K_SEED` respectively
 
-### Requirement: Benchmark runs in isolation
-`ucontacts eval run --benchmark synthetic` SHALL play the world's script into a fresh store with an injected clock, through the engine's public ingest, review and `identity_api` paths, and SHALL never open the owner's store.
+### Requirement: Frozen public FEBRL regression
+The evaluation SHALL convert FEBRL 4 into records with a pinned output checksum, without making `recordlinkage` a runtime dependency, and SHALL compare its metrics with a committed snapshot.
 
-#### Scenario: Owner store untouched
-- **WHEN** a synthetic run completes
-- **THEN** no file under the owner's `UNIVERSAL_CONTACTS_HOME/db` was opened or modified
+#### Scenario: Frozen input
+- **WHEN** the FEBRL converter runs
+- **THEN** its output SHA-256 equals the pinned value or the run fails, and `soc_sec_id` is not used as a key
 
-#### Scenario: Owner actions are replayed through tokens
-- **WHEN** the script accepts or rejects a candidate
-- **THEN** it explains the candidate and uses the returned `review_token`, so the run exercises the same path the owner uses
+#### Scenario: Regression
+- **WHEN** `ucontacts eval run --benchmark febrl` runs
+- **THEN** no metric is more than 0.005 below the committed snapshot, and the ROADMAP thresholds apply to each family FEBRL contains
 
-### Requirement: Identity metrics
-The evaluation SHALL compute, from one implementation for synthetic and owner data, pairwise precision, recall and F1, B-cubed precision, recall and F1, resolve top-1 accuracy, resolved precision and coverage, abstention rate on unanswerable queries, expected calibration error, Brier score and reliability bins, each with its denominator.
+### Requirement: Wrongful automatic merges are counted at commit
+The evaluation SHALL check every merge not decided by the owner at the moment it commits, against source-record truth, and SHALL count it wrongful if any record pair across its two sides belongs to different gold people.
+
+#### Scenario: An undone wrong merge still counts
+- **WHEN** an automatic merge joins two gold people and the script later undoes it
+- **THEN** the run reports one wrongful automatic merge
+
+#### Scenario: Zero-false-merge families
+- **WHEN** the gate runs
+- **THEN** wrongful automatic merges are zero overall and in each of `bridge`, `recycled_identifier`, `shared_family_phone`, `role_mailbox`, `veto` and `agent_observation`, and each of those families has at least 50 wrongful-merge opportunities
+
+### Requirement: Identity metrics per family
+The evaluation SHALL compute from one implementation, per family and overall: pairwise and B-cubed precision, recall and F1; resolved-correct rate, resolved precision and abstention rate; recall@20 and p95 latency; equal-mass and equal-width ECE, Brier score and reliability bins for `resolve` and `compare` separately; each with its denominator.
+
+#### Scenario: Resolve metrics are separate
+- **WHEN** resolve answers are scored
+- **THEN** resolved-correct rate is correct `resolved` answers over answerable queries, resolved precision is correct over all `resolved` answers, and abstention is non-`resolved` answers over unanswerable queries
+- **AND** a candidate ranked first in an answer that is not `resolved` earns no credit
+
+#### Scenario: Retrieval metrics
+- **WHEN** retrieval is measured on `synthetic-10k`
+- **THEN** recall@20 is the share of answerable and retrieval queries whose gold person is among the first 20 retrieved candidates, and p95 latency is reported for engine `resolve` and `compare` calls and for an MCP stdio round-trip, with the CPU model
 
 #### Scenario: Pairwise and B-cubed definitions
 - **WHEN** predicted clusters C and gold clusters G over the same records are compared
-- **THEN** pairwise precision is the share of predicted same-cluster record pairs that are gold pairs and recall the share of gold pairs predicted, and B-cubed precision and recall are the per-record shares |C(r) ∩ G(r)| / |C(r)| and |C(r) ∩ G(r)| / |G(r)| averaged over records, with F1 the harmonic mean of each pair
+- **THEN** pairwise precision and recall are over same-cluster record pairs, and B-cubed precision and recall are |C(r) ∩ G(r)| / |C(r)| and |C(r) ∩ G(r)| / |G(r)| averaged over records
 
-#### Scenario: Auto-merge precision is measured separately
-- **WHEN** a synthetic run reports pairwise precision
-- **THEN** it reports `auto_merge` (clusters the engine formed without owner accepts) and `final` (after owner actions) separately, with a Wilson 95% interval for each
+#### Scenario: Underpowered and empty
+- **WHEN** a family has fewer than 100 evaluable items for a gated metric, or a denominator is zero
+- **THEN** the family is `underpowered` (failing the gate), and the metric is `null`, never `1.0`
 
-#### Scenario: Resolve metrics
-- **WHEN** resolve answers are scored
-- **THEN** top-1 accuracy is the share of answerable queries whose first candidate is the gold person, resolved precision is the share of `resolved` answers that are right, and abstention rate is the share of unanswerable queries whose status is not `resolved`
-
-#### Scenario: Calibration metrics
-- **WHEN** calibration is measured over pairs with a non-null probability
-- **THEN** ECE is Σ (n_b / N) · |accuracy_b − mean probability_b| over 10 equal-width bins on [0, 1], reported for raw and calibrated probabilities with per-bin counts and the Brier score
-
-#### Scenario: Entity-centric estimates from a cluster sample
-- **WHEN** precision and recall are estimated from a sample of audited people drawn with known inclusion probabilities
-- **THEN** the Binette et al. (2024) ratio estimators weighted by inverse inclusion probability are reported with a seeded 1,000-resample bootstrap 95% interval
-- **AND** on a synthetic world the estimate from a sample is tested against the exact value
-
-#### Scenario: Empty denominators
-- **WHEN** a metric's denominator is zero
-- **THEN** the metric is `null`, never `1.0` or `0.0`
-
-### Requirement: Owner gold set without personal data
-The evaluation SHALL build the owner's gold labels in `UNIVERSAL_CONTACTS_HOME/eval/labels.db`, outside the repository, from review decisions and a stratified random audit, storing only opaque `person_id`s, labels, origins, times, model version, scores, Match levels and evidence-line family, level, weight and suppressed flags.
+### Requirement: Owner gold set is report-only and leaks nothing
+The evaluation SHALL keep owner labels in an encrypted store under `UNIVERSAL_CONTACTS_HOME/eval/`, opened through `connect_user_store`, as immutable labels between durable record or observation keys with frozen decision-time features, and SHALL only report on them.
 
 #### Scenario: Labels from decisions
 - **WHEN** `ucontacts eval labels build` runs
-- **THEN** accepted candidates and confirmed merges become `same`, rejections, `not_same` assertions, owner vetoes and undone merges become `different`, ids are redirected through stable person IDs, and running it again adds nothing
+- **THEN** accepts and confirmed merges become `same`, rejections, `not_same` and owner vetoes become `different`, an undo creates no label unless the owner also said `different`, and running it again adds nothing
 
-#### Scenario: Careful transitive labels
-- **WHEN** labels imply A=B and B=C, or A=B and B≠C
-- **THEN** A=C or A≠C is added with origin `derived`, and a component whose labels contradict is excluded and counted
+#### Scenario: Immutable record-pair labels
+- **WHEN** the people in a label are later merged or split
+- **THEN** the label is unchanged, because it joins hashed record keys and stores the model version, raw posterior, level and evidence-line codes as they were at decision time
 
-#### Scenario: Stratified audit
+#### Scenario: Person split before sampling
 - **WHEN** `ucontacts eval audit sample` runs
-- **THEN** it draws about 50 pairs stratified over raw-posterior deciles of blocked pairs plus unblocked random pairs, and about 30 people with two or more source records, recording each item's stratum and inclusion probability
-- **AND** `ucontacts eval audit review` records the owner's answer for each item on the owner's own terminal
+- **THEN** people are drawn first with recorded inclusion probabilities and pairs are built afterwards, stratified over raw-posterior deciles
 
-#### Scenario: No personal data in labels or reports
-- **WHEN** the label store or any owner report is written
-- **THEN** it contains no name, identifier value, note, `why` text or reason sentence, and owner reports contain aggregates and the label fingerprint only
+#### Scenario: No personal data
+- **WHEN** the label store or an owner report is written
+- **THEN** neither contains a name, identifier value, note, `why` text or reason sentence, and the report contains aggregates, candidate coverage and the label fingerprint only
+
+#### Scenario: Never gating, never fitted
+- **WHEN** owner metrics are computed
+- **THEN** they are printed next to the thresholds, separately for audit and decision origins, never change the exit code, and are never used to fit a calibration map
 
 #### Scenario: Forget reaches the gold set
 - **WHEN** a person is forgotten
-- **THEN** the next `labels build` deletes every label touching them and every run ignores such labels
-
-#### Scenario: Selection bias is visible
-- **WHEN** owner metrics are reported
-- **THEN** they are reported separately for audit-origin and decision-origin labels
+- **THEN** their labels are erased with the lineage and no run reads them
 
 ### Requirement: Evaluation command and release gate
-The CLI SHALL provide `ucontacts eval` with `run`, `generate`, `labels build`, `audit sample`, `audit review` and `calibrate`, and `run --gate` SHALL enforce the ROADMAP 1.0 thresholds on the synthetic benchmark.
+The CLI SHALL provide `ucontacts eval` with `run`, `generate`, `labels build`, `audit sample` and `audit review`, and `run --gate` SHALL enforce the ROADMAP 1.0 thresholds on `TEST_SEED`, FEBRL and `synthetic-10k`.
 
 #### Scenario: Gate thresholds
-- **WHEN** `ucontacts eval run --benchmark synthetic --gate` runs on `TEST_SEED`
-- **THEN** it exits 0 only when auto-merge pairwise precision ≥ 0.999, resolve top-1 accuracy on answerable queries ≥ 0.98, abstention rate on unanswerable queries ≥ 0.95, and ECE of `probability` ≤ 0.05
-- **AND** otherwise it exits 1 naming each failing metric, its value and its threshold
-
-#### Scenario: Owner sample is reported, not gated
-- **WHEN** `run --benchmark owner` or `all` runs
-- **THEN** the owner's store is opened read-only, the same metrics are printed next to the same thresholds as aggregates, and they never change the exit code
+- **WHEN** `ucontacts eval run --gate` runs
+- **THEN** it exits 0 only when wrongful automatic merges are zero as specified, and per family resolved-correct rate ≥ 0.98, resolved precision ≥ 0.995, abstention ≥ 0.95, ECE of published probabilities ≤ 0.05 with at least 80% of scored items in validated populations, recall@20 ≥ 0.99, and p95 latency ≤ 100 ms per engine call and ≤ 250 ms per MCP round-trip on `synthetic-10k`, with no family `underpowered`
+- **AND** otherwise it exits 1 naming each failing metric, family, value and threshold
 
 #### Scenario: Reports name what was measured
 - **WHEN** any report is produced
-- **THEN** it begins with `model_version`, `generator_version`, seed, world fingerprint, calibration map source and fingerprint (or `none`), package version, and git commit with a `dirty` flag (or `unknown` outside a checkout), plus the label fingerprint for owner runs
+- **THEN** it begins with `model_version`, `GENERATOR_VERSION`, seeds, world and FEBRL fingerprints, calibration map fingerprint, package version, git commit with a `dirty` flag, CPU model, and the label fingerprint for owner runs
