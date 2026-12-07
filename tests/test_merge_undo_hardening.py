@@ -231,6 +231,10 @@ def test_cli_rebuild_keeps_merge_events_undos_and_vetoes(tmp_path):
     assert storage.count_persons(c) == 0
     assert c.execute("SELECT COUNT(*) FROM identity_projection_state").fetchone()[0] == 0
     assert c.execute("SELECT merge_type FROM merge_log ORDER BY seq DESC").fetchone()[0] == "rebuild"
+    # Merges from before the rebuild are listed as history, never as merges still in force.
+    listing = CliRunner().invoke(cli, ["merges", "--db", db]).output
+    assert "  before rebuild" in listing
+    assert "  active" not in listing
 
 
 # ── Finding 7: vetoes and owner facts survive a projection rebuild ───────────────

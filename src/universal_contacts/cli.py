@@ -2071,7 +2071,12 @@ def merges_cmd(reference: str | None, limit: int, as_json: bool) -> None:
         click.echo("No merges recorded.")
         return
     for merge_event in merges:
-        status = "undone" if merge_event["undone_by_event_id"] else "active"
+        if merge_event["undone_by_event_id"]:
+            status = "undone"
+        elif merge_event["superseded_by_rebuild"]:
+            status = "before rebuild"
+        else:
+            status = "active"
         absorbed, survivor = merge_event["absorbed"], merge_event["survivor"]
         click.echo(
             f"{merge_event['event_id']}  {str(merge_event['merged_at'])[:10]}  "
