@@ -5244,13 +5244,39 @@ def demote_person_row(conn: sqlite3.Connection, canonical_id: str, now: str) -> 
 
 
 def revive_person_row(conn: sqlite3.Connection, canonical_id: str, now: str) -> int:
-    """Re-activate a demoted person (the inverse of demote; forget stays tombstoned)."""
+    """Re-activate a demoted person (the inverse of demote; forget stays tombstoned).
+
+    A merged-away person is inactive too, but is not demoted: they are part of their
+    survivor now, and only an undo brings them back. They never revive here.
+    """
     cur = conn.execute(
         "UPDATE persons SET is_active = 1, updated_at = ? "
-        "WHERE id = ? AND is_active = 0 AND forgotten_at IS NULL",
+        "WHERE id = ? AND is_active = 0 AND forgotten_at IS NULL "
+        "AND merged_into_canonical_id IS NULL",
         (now, canonical_id),
     )
     return int(cur.rowcount)
+
+
+def live_canonical(conn: sqlite3.Connection, canonical_id: str) -> str:
+    """The person ``canonical_id`` is part of today: the end of its merge chain.
+
+    Follows ``merged_into_canonical_id`` from each merged-away row to its survivor. An id
+    that was never merged (or is unknown) answers with itself. A corrupt loop stops at the
+    first repeat instead of spinning.
+    """
+    seen = {canonical_id}
+    current = canonical_id
+    while True:
+        row = conn.execute(
+            "SELECT merged_into_canonical_id FROM persons WHERE id = ? AND is_active = 0",
+            (current,),
+        ).fetchone()
+        survivor = str(row[0]) if row is not None and row[0] else None
+        if survivor is None or survivor in seen:
+            return current
+        seen.add(survivor)
+        current = survivor
 
 
 def clear_activation_stamps_for_canonical(conn: sqlite3.Connection, canonical_id: str) -> int:

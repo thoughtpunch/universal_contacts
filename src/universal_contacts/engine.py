@@ -527,6 +527,14 @@ class PeopleEngine(BaseEngine):
                     resolved[idx] = canonical_id_str
                     batch_outcomes[digests[idx]] = canonical_id_str
         if miss_indices:
+            # A record resolved late in the batch may have merged away a person an earlier
+            # index (a cache hit included) already answered with: every answer follows the
+            # merge chain to the person it is part of now.
+            finals = {
+                answer: storage.live_canonical(conn, answer)
+                for answer in {c for c in resolved if c is not None}
+            }
+            resolved = [None if c is None else finals[c] for c in resolved]
             with conn:
                 self._generate_merge_candidates_or_raise(conn, emitted_at, deferred)
 
