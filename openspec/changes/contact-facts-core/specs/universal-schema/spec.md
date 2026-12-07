@@ -32,7 +32,7 @@ This change SHALL be the sole owner of `claim_allocations` (`claim_id` FK `claim
 - **THEN** a trigger aborts it
 
 ### Requirement: Backfill never raises authority
-A one-time, idempotent backfill under the maintenance lock SHALL turn existing `identifiers` rows and owner name, alias and relationship corrections into Claims, taking each row's tier from evidence of its original principal: an owner CLI correction gives `owner`; a matching `directory_identifiers` row of an activated card gives `source`; `source = 'mcp'` gives `agent`. Any other row SHALL become an `agent` Claim with `params.migrated_origin = "unknown"`, grouped by source label into an owner review item decided only through `ucontacts migrate origin`. Tenures backed only by agent-tier Claims SHALL close at backfill.
+A one-time, idempotent backfill under the maintenance lock SHALL turn existing `identifiers` rows and owner name, alias and relationship corrections into Claims, taking each row's tier from evidence of its original principal: an owner CLI correction gives `owner`; a matching `directory_identifiers` row of an activated card gives `source`; `source = 'mcp'` gives `agent`. Tenures backed only by agent-tier Claims SHALL close at backfill.
 
 #### Scenario: Backfill is idempotent
 - **WHEN** the backfill runs twice
@@ -42,6 +42,13 @@ A one-time, idempotent backfill under the maintenance lock SHALL turn existing `
 - **WHEN** an `identifiers` row has `source = 'mcp'`
 - **THEN** it becomes an `agent` Claim, its tenure closes, and the person it was on is not split
 
+#### Scenario: Apple-corroborated row
+- **WHEN** an `identifiers` row's key is on a `directory_identifiers` row of a card activated into the same lineage
+- **THEN** it becomes a `source` Claim with `source_record_id` set to that card
+
+### Requirement: Unknown-origin rows wait for an owner origin decision
+A backfilled row with no evidence of its principal SHALL become an `agent` Claim with `params.migrated_origin = "unknown"`, grouped by source label into one owner review item, decided only through the CLI `ucontacts migrate origin`.
+
 #### Scenario: Unknown-origin import
 - **WHEN** an `identifiers` row has `source = 'file_import'` and no corroborating directory card or owner correction
 - **THEN** it becomes an unknown-origin `agent` Claim, a `migration_origin` review item for `file_import` reports the count only, and nothing links by it until the owner runs `ucontacts migrate origin file_import --as source:file --yes`
@@ -49,10 +56,6 @@ A one-time, idempotent backfill under the maintenance lock SHALL turn existing `
 #### Scenario: MCP cannot commit an origin decision
 - **WHEN** an MCP client asks to commit a `migration_origin` item
 - **THEN** it receives a preview only, and no Claim is appended
-
-#### Scenario: Apple-corroborated row
-- **WHEN** an `identifiers` row's key is on a `directory_identifiers` row of a card activated into the same lineage
-- **THEN** it becomes a `source` Claim with `source_record_id` set to that card
 
 ### Requirement: Directory card fields column
 `directory_cards` SHALL gain `fields_json TEXT NOT NULL DEFAULT '{}'` holding the card's `ContactFields`, and `content_digest` SHALL cover it so a fields-only edit is a change.

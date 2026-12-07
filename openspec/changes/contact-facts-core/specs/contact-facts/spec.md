@@ -1,15 +1,11 @@
 ## ADDED Requirements
 
 ### Requirement: Contact facts are sourced, bitemporal Claims
-The engine SHALL store every contact fact as a Claim with a `kind` (`assert` or `deny`), a source, an `asserted_by` of `owner`, `source`, `agent`, or `inferred`, a valid-time interval, and a recorded time. A Claim SHALL never be overwritten; a change is a new Claim. The field set SHALL be closed and declared once by this change, including `location` and `phone_location`, which SHALL refuse writes until `location-enrichment` enables them. The engine MUST NOT store notes, interactions, tasks, deals, cadence, or scores as Claims.
+The engine SHALL store every contact fact as a Claim with a `kind` (`assert` or `deny`), a source, an `asserted_by` of `owner`, `source`, `agent`, or `inferred`, a valid-time interval, and a recorded time. A Claim SHALL never be overwritten; a change is a new Claim. The engine MUST NOT store notes, interactions, tasks, deals, cadence, or scores as Claims.
 
 #### Scenario: Closed field set
 - **WHEN** a writer asserts a field named `notes`
 - **THEN** the engine raises `ClaimValueError` whose `user_action` says Universal Contacts stores contact data only, and nothing is written
-
-#### Scenario: Reserved location fields refuse writes until enabled
-- **WHEN** a writer asserts a `location` or `phone_location` Claim before `location-enrichment` has registered those fields
-- **THEN** the engine raises `ClaimValueError` with reason `field_not_enabled`, and the `claims` table needs no rebuild when the fields are later enabled
 
 #### Scenario: A value that fails its normalizer is refused
 - **WHEN** a writer asserts `birthday = 2024-13-40`
@@ -22,6 +18,13 @@ The engine SHALL store every contact fact as a Claim with a `kind` (`assert` or 
 #### Scenario: Same-instant add and retire
 - **WHEN** a value is added and retired at the same injected `now`
 - **THEN** both Claims are stored with the empty interval `[now, now)` and the value is never current
+
+### Requirement: The claim field set is closed and declared once
+The claim field set SHALL be declared once by this change, including `location` and `phone_location`, which SHALL refuse writes until `location-enrichment` enables them.
+
+#### Scenario: Reserved location fields refuse writes until enabled
+- **WHEN** a writer asserts a `location` or `phone_location` Claim before `location-enrichment` has registered those fields
+- **THEN** the engine raises `ClaimValueError` with reason `field_not_enabled`, and the `claims` table needs no rebuild when the fields are later enabled
 
 ### Requirement: Authority is stamped at the ingestion boundary
 `asserted_by` SHALL be set by the path a value enters through: owner CLI → `owner`; trusted address books (Apple Contacts, file import) → `source`; legacy MCP writes and every agent path → `agent`; rules → `inferred`. It SHALL be kept through replay and migration. Only the owner SHALL promote an agent Claim, through the CLI (`admin` family).
