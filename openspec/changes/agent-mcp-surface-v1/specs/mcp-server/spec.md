@@ -42,7 +42,7 @@ The server SHALL NOT register any of the 24 pre-1.0 tool names or the aliases `m
 - **THEN** the call fails as an unknown tool and nothing is read or written
 
 ### Requirement: Families rendered from the authorization matrix
-The set of listed tools, and whether each privileged tool may only preview or may also commit, SHALL be the output of the `vault-security` authorization matrix for the server's flags and token; `tools/list` SHALL equal the callable set. The catalogue alone decides which operations have a tool: set owner, import, promote, unforget and address-book writeback have none in 1.0, so their matrix cells are unreachable over MCP.
+The set of listed tools, and whether each privileged tool may only preview or may also commit, SHALL be the output of the policy matrix of `vault-authorization-and-receipts` for the server's flags and token; `tools/list` SHALL equal the callable set. The catalogue alone decides which operations have a tool: set owner, import, promote, unforget and address-book writeback have none in 1.0, so their matrix cells are unreachable over MCP.
 
 #### Scenario: Default server
 - **WHEN** `ucontacts mcp` starts with no flags and no token
@@ -56,8 +56,15 @@ The set of listed tools, and whether each privileged tool may only preview or ma
 - **WHEN** a server runs with `--allow-admin` and a token granting `admin`
 - **THEN** the only added tool is `contacts_forget`, and no tool previews set owner, import, promote, unforget or writeback
 
+### Requirement: The catalogue's own policy rows
+This change SHALL add one MCP row per catalogue tool to the policy matrix of `vault-authorization-and-receipts` and remove the rows of the retired pre-1.0 tools, so that the matrix's MCP rows equal this catalogue.
+
+#### Scenario: Matrix follows the catalogue
+- **WHEN** the test suite compares the matrix's MCP rows with the catalogue
+- **THEN** every catalogue tool has exactly one row in its family, no retired tool has a row, `admin` over MCP covers only `contacts_forget`, and set owner, import, export, promote and unforget have no MCP row
+
 ### Requirement: Wire schemas imported from the engine
-Each tool's arguments and result SHALL embed the engine's own schema for the verb it calls (generated from the engine models of `agent-identity-api`, `contact-facts-ledger`, `stable-person-ids` and `vault-security`), adding only `content_warning`, `next_step`, `truncated` and field-page cursors; for the same input, the embedded object SHALL equal the engine's return value.
+Each tool's arguments and result SHALL embed the engine's own schema for the verb it calls (generated from the engine models of `agent-identity-api`, `contact-facts-core`, `location-enrichment`, `staged-rebuild-and-feed` and `vault-authorization-and-receipts`), adding only `content_warning`, `next_step`, `truncated` and field-page cursors; for the same input, the embedded object SHALL equal the engine's return value.
 
 #### Scenario: Abstention keeps its candidates
 - **WHEN** `contacts_resolve` and `identity_api.resolve` receive `{names: ["Bob"], org: "Acme"}` on a vault with two Bobs at Acme
@@ -97,11 +104,15 @@ Every tool SHALL declare an `outputSchema` (JSON Schema 2020-12, `$schema` decla
 - **THEN** `families.merge` is `{listed: true, commit: "owner"}`
 
 ### Requirement: contacts_resolve arguments
-`contacts_resolve` SHALL take exactly one of `reference` (string) or `query` (the engine attribute set: `names`, `emails`, `phones`, `handles` as `{type, value, issuer}`, `org`, `email_domain`, `city`, `context_note`), plus `limit` (default 5, max 20), `fields` and `response_format` (`concise` default, `detailed`).
+`contacts_resolve` SHALL take exactly one of `reference` (string) or `query` (the engine attribute set: `names`, `emails`, `phones`, `handles` as `{type, value, issuer}`, `org`, `email_domain`, `city`, `context_note`), plus `include_phone_location` (default `false`), `limit` (default 5, max 20), `fields` and `response_format` (`concise` default, `detailed`).
 
 #### Scenario: Issuer carried
 - **WHEN** a client passes a handle `{type: "slack_uid", value: "U0EXAMPLE", issuer: "T0EXAMPLE"}`
 - **THEN** the engine receives the issuer and only same-issuer handles match
+
+#### Scenario: Phone location only on opt-in
+- **WHEN** a client passes `{names: ["Bob"], city: "Denver"}` and the only Bob linked to Denver has it only as a `phone_location`
+- **THEN** that Bob matches the city only when `include_phone_location` is `true`, and then with matched field `phone_location`, exactly as `identity_api.resolve` returns
 
 #### Scenario: Both forms given
 - **WHEN** a client passes both `reference` and `query`
@@ -119,18 +130,22 @@ The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_foun
 - **THEN** the candidate carries `calibrated: false` and a `likely_same` top yields `ambiguous`, as the engine decides
 
 ### Requirement: contacts_get arguments and result
-`contacts_get` SHALL take `person_id` or a reference, `fields`, `field_limit` (default 5, max 50), per-field `cursors`, `as_of`, `known_at`, `include_conflicts` and `response_format`, and SHALL return the person summary, `redirected_from`, `contact_revision`, `etag`, the selected fields' values with `claim_id`, `asserted_by` and validity, `field_names` with counts, and conflicts when asked.
+`contacts_get` SHALL take `person_id` or a reference, `fields` (including `location` and `phone_location`), `field_limit` (default 5, max 50), per-field `cursors`, `as_of`, `known_at`, `include_conflicts` and `response_format`, and SHALL return the person summary, `redirected_from`, `contact_revision`, `etag`, the selected fields' values with `claim_id`, `asserted_by` and validity, `field_names` with counts, and conflicts when asked.
 
 #### Scenario: Identity only by default
 - **WHEN** a client calls `contacts_get` with only `person_id`
 - **THEN** the result carries the summary and `field_names` with counts and no email, phone, handle or address value
+
+#### Scenario: Location fields name their basis
+- **WHEN** a client calls `contacts_get` with `fields: ["location", "phone_location"]`
+- **THEN** each `location` value carries `basis`, `confidence` and `asserted_by`, each `phone_location` value carries the same plus the `claim_id` of the phone it came from and `label: "area code suggests"`, and `best_location` never presents a `phone_location` as a stated location
 
 #### Scenario: Point in time
 - **WHEN** a client calls `contacts_get` with `fields: ["phone"]` and `as_of` a past date
 - **THEN** the values are those `get_card` returns for that `as_of`
 
 ### Requirement: contacts_compare arguments and result
-`contacts_compare` SHALL take `candidate_id`, or `a` and `b` each a reference or an engine attribute set (a virtual record that is never stored), and `response_format`; it SHALL return the engine judgment, Explanation, `matched_fields`, `next_action` (`already_same`, `vetoed`, `held`, `propose_merge`, `observe`, `none`), `not_merged_because` for two stored persons, and `next_step`.
+`contacts_compare` SHALL take `candidate_id`, or `a` and `b` each a reference or an engine attribute set (a virtual record that is never stored), `include_phone_location` (default `false`) and `response_format`; it SHALL return the engine judgment, Explanation, `matched_fields`, `next_action` (`already_same`, `vetoed`, `held`, `propose_merge`, `observe`, `none`), `not_merged_because` for two stored persons, and `next_step`.
 
 #### Scenario: Virtual side writes nothing
 - **WHEN** a client compares a stored person with an attribute set
@@ -174,11 +189,15 @@ The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_foun
 - **THEN** every open candidate is returned exactly once
 
 ### Requirement: contacts_guide schema
-`contacts_guide` SHALL take an optional `topic` (`overview`, `resolve`, `compare`, `update`, `decisions`, `errors`) and return `topic`, `text` and `skill_version`, the text being the same section the packaged skill carries.
+`contacts_guide` SHALL take an optional `topic` (`overview`, `resolve`, `compare`, `update`, `decisions`, `location`, `errors`) and return `topic`, `text` and `skill_version`, the text being the canonical guide section this change owns as package data, which `agent-packaging` embeds in the skill verbatim.
 
-#### Scenario: Guide matches the skill
+#### Scenario: Guide is the canonical source
 - **WHEN** a client calls `contacts_guide` with no topic
-- **THEN** the text equals the skill's overview section
+- **THEN** the text equals the packaged `overview` section and contains the two mandatory sentences on `content_warning` and on owner commits through `ucontacts decide`
+
+#### Scenario: Location guidance
+- **WHEN** a client calls `contacts_guide` with `topic: "location"`
+- **THEN** the text says that `location` is what the owner or a source stated, that `phone_location` is only what a phone's area code suggests and must never be reported as where someone lives, and that `include_phone_location` opts into it for retrieval
 
 ### Requirement: contacts_observe arguments and result
 `contacts_observe` SHALL take `source`, `identifiers` (issuer included for handles), `names`, optional `context`, `if_unmatched` (`return` default, `create`) and `idempotency_key`, and return the engine's `status` (`matched_existing`, `created`, `held`, `ambiguous`, `not_found`, `insufficient_evidence`), `person_id`, `candidates`, `unapplied` and `next_step`. Every value it adds SHALL be an `agent` claim without linking authority.
@@ -211,7 +230,7 @@ The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_foun
 - **THEN** the claims are written with `asserted_by: agent`, and an op aimed at an owner value reports `outranked`
 
 ### Requirement: Privileged tools preview and hand off to the owner
-`contacts_decide`, `contacts_merge`, `contacts_unmerge` and `contacts_forget` SHALL return the engine preview, `summary`, the signed preview token as `decision_token`, its `expires_at` (TTL owned by `vault-security`) and `next_step` naming `ucontacts decide <decision_token>`.
+`contacts_decide`, `contacts_merge`, `contacts_unmerge` and `contacts_forget` SHALL return the engine preview, `summary`, the decision token of `vault-authorization-and-receipts` as `decision_token`, its `expires_at` (TTL owned by that row) and `next_step` naming `ucontacts decide <decision_token>`, the owner command that row owns.
 
 #### Scenario: Privileged arguments
 - **WHEN** the test suite reads the four input schemas
@@ -223,11 +242,11 @@ The result SHALL carry the engine's `status` (`resolved`, `ambiguous`, `not_foun
 
 #### Scenario: Owner commits
 - **WHEN** the owner runs `ucontacts decide <decision_token>` and answers yes
-- **THEN** the decision commits with `decided_by: owner` after the checks `agent-identity-api` and `vault-security` define, in their order
+- **THEN** the decision commits with `decided_by: owner` after the checks `vault-authorization-and-receipts` and `agent-identity-api` define, in that row's order
 
 #### Scenario: Expiry comes from the vault policy
-- **WHEN** the owner runs `ucontacts decide` after the `vault-security` preview TTL
-- **THEN** it fails with `review_token_expired` and commits nothing
+- **WHEN** the owner runs `ucontacts decide` after the TTL of `vault-authorization-and-receipts`
+- **THEN** it fails with that row's `decision_expired` and commits nothing
 
 ### Requirement: Per-family delegation
 With `--delegate-review` or `--delegate-merge` (and the matching `--allow-*` flag and token the matrix requires), the matching tool called with its `decision_token` and an `idempotency_key` SHALL commit through the same checks as `ucontacts decide`, record `decided_by: agent_delegated`, and stay undoable. Forget SHALL never be delegable.
@@ -242,7 +261,7 @@ With `--delegate-review` or `--delegate-merge` (and the matching `--allow-*` fla
 
 #### Scenario: Retry answered from the vault receipt
 - **WHEN** a delegated commit is retried with the same `idempotency_key` and request digest
-- **THEN** the `vault-security` receipt is returned with `replayed: true` and nothing is written again
+- **THEN** the receipt in the `operation_receipts` of `vault-authorization-and-receipts` is returned with `replayed: true` and nothing is written again
 
 ### Requirement: Identity-only defaults and explicit fields
 Person summaries SHALL carry only `person_id`, `display_name` and `redirected_from`. Contact values SHALL be returned only for fields named in `fields`, at most `field_limit` values per field with a per-field cursor. `response_format: detailed` SHALL add explanations and provenance, never unrequested values.
@@ -270,7 +289,7 @@ The default `tools/list` response SHALL serialise to at most 20,000 bytes and th
 - **THEN** the catalogue is at most 20,000 bytes and the instructions at most 2,000 characters
 
 ### Requirement: One cursor codec
-Every cursor SHALL be produced and checked by the signed cursor codec of `stable-person-ids`, scoped to one tool and one filter. A cursor used with another tool or filter, or malformed, SHALL fail with `invalid_cursor` and a `user_action` to restart.
+Every cursor SHALL be produced and checked by the signed cursor codec of `staged-rebuild-and-feed`, scoped to one tool and one filter. A cursor used with another tool or filter, or malformed, SHALL fail with `invalid_cursor` and a `user_action` to restart.
 
 #### Scenario: Cursor reused elsewhere
 - **WHEN** a client passes a `contacts_review` cursor to `contacts_history`
@@ -284,7 +303,7 @@ A failed call SHALL return `isError: true` with one text block of at most 4,000 
 - **THEN** its text block is at most 4,000 characters and contains no name, address or number from the vault
 
 ### Requirement: Error codes
-`code` SHALL come from the `vault-security` error mapping; this change SHALL add no code of its own, and every code the engine or vault can raise on an MCP path SHALL have exactly one mapped value.
+`code` SHALL come from the error table of `vault-authorization-and-receipts`; this change SHALL add no code of its own, and every code the engine or vault can raise on an MCP path SHALL have exactly one mapped value.
 
 #### Scenario: Ambiguous reference
 - **WHEN** `contacts_get` receives a first name two people share
@@ -300,7 +319,7 @@ A failed call SHALL return `isError: true` with one text block of at most 4,000 
 
 #### Scenario: Every engine error is mapped
 - **WHEN** the test suite enumerates every engine and vault error raised on an MCP path
-- **THEN** each maps to exactly one code of the vault mapping
+- **THEN** each maps to exactly one code of that error table
 
 ### Requirement: No MCP export or resource templates
 The server SHALL register no resources or resource templates and no export tool in 1.0; export SHALL stay the local CLI command `ucontacts export`.
@@ -315,10 +334,3 @@ The server SHALL be built on MCP Python SDK `>=2.3,<3` `MCPServer` and SHALL ser
 #### Scenario: Old and new clients
 - **WHEN** an in-memory client negotiating 2025-06-18 and another speaking 2026-07-28 each call `contacts_status`
 - **THEN** both receive the same `structuredContent`
-
-### Requirement: CLI parity
-Every tool SHALL have a `ucontacts` command whose `--json` output equals the tool's `structuredContent` for the same arguments and vault, and whose error output equals the tool's error object with a stable exit code. `ucontacts schema --json` SHALL print each tool's name, family, annotations, schemas and CLI command.
-
-#### Scenario: Same payload on both surfaces
-- **WHEN** the parity test calls each tool through the in-memory client and its command through `CliRunner` on the same seeded vault
-- **THEN** each pair of payloads is equal
