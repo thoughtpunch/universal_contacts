@@ -3,104 +3,88 @@
 ## Prior Art
 
 ### Reused
-- **`matching.score_pair`, `MatchModel`, `FrequencyTables`, `reaches_review`** — the one
-  Fellegi–Sunter scorer. Every answer below is a scorer posterior; nothing new is scored.
-- **`resolution._block_keys`, `_kept_members`, `_evidence_from_rows`, `queue_scored_pair`** —
-  the review queue's blocking and evidence shapes, so `resolve` and the queue cannot disagree
-  about which pairs exist.
-- **`review.owner_explanation`** — the owner-language `reasons_for` / `reasons_against`.
-- **`same_person.preview_merge` / `confirm_candidate_merge`** — the state-bound token and
-  write-lock recheck; review tokens extend them instead of adding a second mechanism.
-- **`storage.lookup_identifier`, `find_live_people_by_lookup_identifier`,
-  `person_pair_blocked`, `pair_veto_reasons`, `get_forgotten_ids`** — hard links, vetoes and
-  forget suppression as they work today.
-- **`correction_idempotency_keys`** — retry-safe `observe`.
-- **Ideas, not code:** Senzing's `why`/`how`, match key (`+EMAIL+NAME-PHONE`), search by
-  attributes, virtual records, and generic-value demotion
-  ([entity-resolution notes](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §0 items 1–5, §1.1, §1.9);
-  msgvault (kenn-io/msgvault, 2,237★, MIT, verified with `gh api` on 2026-12-07): review
-  tokens bound to an evidence snapshot, `if_exists: return`, `matched_existing` / `created` /
-  ambiguous-with-candidates, "names alone never combine people"
-  ([msgvault notes](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.5);
-  Neo4j Labs' three-band abstaining resolver ([agent-memory notes](../../../docs/research/2026-12-07-agent-memory-systems.md) §17).
+- **`matching.score_pair`** and its model, `reaches_review`, `names_contradict` — the one
+  scorer and review rule.
+- **`resolution._block_keys`, `_kept_members`, `queue_scored_pair`, `_resolve_blocked_hard`,
+  `_queue_name_stub_candidates`** — blocking, queueing, quarantine and stub review.
+- **`find_person`, `resolve_reference`, `search` (`persons_fts` + name variants),
+  `storage.find_live_people_by_lookup_identifier`** — today's lookups become recall paths.
+- **`review.owner_explanation`, `same_person.preview_merge`** — reasons and the merge state a
+  token binds.
+- **Sibling verbs**: `resolve_person_id` (`stable-person-ids`); `update_contact`,
+  `promote_claim`, claim authority (`contact-facts-ledger`); the authorization matrix,
+  idempotency receipts and erasure (`vault-security`); `ucontacts decide`
+  (`agent-mcp-surface-v1`).
+- **Ideas**: Senzing `why`/`how`, match keys, search by attributes, virtual records, generic
+  values ([ER notes](../../../docs/research/2026-12-07-entity-resolution-and-standards.md) §0
+  items 1–5, §1.1); msgvault (kenn-io/msgvault, 2,237★, MIT) evidence-bound review tokens and
+  retry-safe intake ([msgvault notes](../../../docs/research/2026-12-07-msgvault-hermes-openclaw.md) §1.5).
+- **Transliteration candidates**, measured before choosing (task 1.6): ICU transforms
+  (unicode-org/icu, 3,657★, Unicode licence), `anyascii` (429★, ISC) and the current
+  `unidecode` (609★, GPL-2.0). Stars and licences from `gh api`, 2026-12-07.
 
 ### Built, and why
-- **`identity_api.py`** with `resolve`, `compare`, `observe`, `how`, `why`. No open project
-  combines a hard-identifier tier, an explainable posterior that abstains, vetoes, and forget
-  that looks like "unknown". Senzing has the verbs but is proprietary with a 500-record cap.
-- **Shared-identifier demotion.** The store has no notion of a value held by many people;
-  only a two-card quarantine (`_resolve_blocked_hard`).
-- **Review tokens over evidence**, because today's `confirmation_token` binds the two people
-  but not the candidate's score, model version or evidence, and `reject_merge` takes none.
+`identity_api.py` (`resolve`, `compare`, `observe`, `how`, `why`) with a retrieval layer for
+partial and multilingual descriptions, contested/shared/issuer-scoped identifiers, and signed
+review tokens. Senzing has the verbs but is proprietary with a 500-record cap; no open project
+combines hard-key linking, an abstaining explained probability, vetoes, agent-claim authority
+and forget that looks unknown.
 
 ## Why
 
-ROADMAP questions 1 and 2 — "Is this this person?" and "Are these two the same person? How
-confident?" — have no engine verb. `resolve_reference` returns one person or raises; it
-never says how sure it is. `lookup_person` returns up to five unexplained names.
-`explain_match` explains only pairs already queued. An agent that sees a new handle can
-only call `add_contact`, which creates a duplicate or nothing. This change gives the
-identity-searcher, linker and de-duper roles one engine API that front ends (MCP and CLI,
-in `agent-mcp-surface-v1`) wrap without logic of their own.
+ROADMAP questions 1 and 2 have no engine verb. `resolve_reference` returns one person or
+raises, never how sure; `lookup_person` returns five unexplained names; `explain_match`
+explains only queued pairs. "Bob from Acme", a mononym or a family-first name finds nothing
+reliable. And an agent that sees a new handle can only call `add_contact`, which gives agent
+evidence linking authority. This change gives the identity-searcher, linker and de-duper roles
+one engine API that `agent-mcp-surface-v1` and the CLI wrap.
 
 ## What Changes
 
-- **`resolve(query)`**: a reference string or an attribute set → `resolved | ambiguous |
-  not_found | insufficient_evidence`, plus up to `limit` ranked candidates, each with a
-  person summary, Match level, probability and Explanation. Read-only, deterministic,
-  forget-blind. `resolved` only on an identifier or owner basis, or a single `likely_same`
-  with every other candidate below `0.20`.
-- **`compare(a, b)`**: each side a reference or a virtual attribute set that is never stored
-  → level, probability, Explanation, and `next_action`
-  (`already_same | propose_merge | vetoed | observe | none`).
-- **`observe(source, identifiers, names, context)`**: the agent linker. A valid,
-  unambiguous, non-shared hard identifier links (`matched_existing`); otherwise it creates a
-  person and queues scored candidates (`created` or `ambiguous`), or writes nothing
-  (`insufficient_evidence`). Never merges on soft evidence, never bridges two people, honours
-  forget, retry-safe.
-- **`how(person)`** and **`why(a, b)`**: how a person was assembled (merges, basis,
-  identifiers by source) and why two people are or are not one.
-- **Shared-identifier demotion**: a role mailbox, or an email or phone claimed by three or
-  more people whose names contradict, stops being a hard identifier and carries no scorer
-  weight. Owner can override either way. Model version bumps to `fs-2026.12-3`.
-- **Evidence-bound review tokens**: `explain_match` returns `review_token`; accept and reject
-  both require it and fail with `stale_review` when anything it covers has changed.
-- Every probability is the raw posterior with `calibrated: false` until
-  `identity-eval-and-calibration` adopts a calibration map.
+- **Retrieval separate from judgment**: linkable keys; native-script, written-order, folded,
+  mononym and alias name keys; name-plus-organisation/domain/city keys; FTS as recall; the
+  queue's blocking keys. Each candidate carries `matched_fields`.
+- **`resolve(query)`** (reference or attribute set) → `resolved | ambiguous | not_found |
+  insufficient_evidence`, with candidates on every status and `needed_to_disambiguate`.
+  `resolved` needs one `same`, or a calibrated `likely_same` with no review-eligible
+  runner-up, decided over all candidates before `limit`.
+- **Match levels** follow the ROADMAP precedence: veto or contested key first; an alias binds
+  only an exact owner-bound reference; `0.95` is a new agent threshold; `review_eligible`
+  keeps queue and levels consistent.
+- **`compare(a, b)`** with virtual records and `next_action`.
+- **`observe`** locates only through linkable keys and stores every value as an `agent` claim
+  without linking authority; bridges are `held`; unmatched evidence is not minted by default.
+- **`how` / `why`**.
+- **Contested, shared and issuer-scoped identifiers**: a second contradicting claimant
+  contests at once; sequential ownership is not sharing; role mailboxes and three or more
+  concurrent holders are neutral; handles compare within one issuer.
+- **Review tokens** are signed, expiring previews; the owner commits with `ucontacts decide`.
+- Corrects the canonical opaque-stub scenario to review-only, and the bridge rule in the
+  hard-identifier requirement.
 
 ## Capabilities
 
 ### Modified Capabilities
-- `identity-resolution`: adds the five verbs, Match level mapping, the Explanation shape,
-  shared-identifier demotion and evidence-bound review tokens.
-
-No new capability. Front-end wrapping is `agent-mcp-surface-v1`.
+- `identity-resolution`.
 
 ## Impact
 
-- New `src/universal_contacts/identity_api.py`; edits to `matching.py` (shared values,
-  domain-only evidence, version), `resolution.py` (anchor blocking for one record, shared
-  values excluded from hard links and blocking), `engine.py` (`reject_merge` token,
-  `assert_fact` kinds `identifier_shared` / `identifier_personal`), `same_person.py`,
-  `review.py`, `errors.py` (`StaleReviewError`, `InvalidQueryError`, `PersonExistsError`,
-  `IdempotencyConflictError`).
-- No DDL. Uses `person_id` and redirects from `stable-person-ids` and the agent-claim write
-  path from `contact-facts-ledger`; neither is specified here.
-- Behaviour change: an identifier that becomes shared stops auto-linking. Existing merges
-  made on it are flagged in `how`, never undone automatically.
+- New `identity_api.py`; edits to `matching.py` (`LIKELY_SAME_THRESHOLD`, ordered-token
+  comparison, shared values, issuer scope, `fs-2026.12-3`), `resolution.py`
+  (`block_candidates`, retrieval keys, contested holds), `engine.py` (token on `reject_merge`,
+  `assert_fact` kinds), `same_person.py`, `review.py`, `errors.py` (`InvalidQueryError`,
+  `StaleReviewError`, `ReviewTokenInvalidError`, `ReviewTokenExpiredError`).
+- Retrieval keys live in derived tables rebuilt with the projection (no change to source
+  tables). Depends on `stable-person-ids`, `contact-facts-ledger`, `vault-security`.
+- Behaviour: more records are held for review; agent evidence no longer links.
 
 ## Out of scope
 
-MCP tool names, write-family gating and response envelopes (`agent-mcp-surface-v1`);
-calibration, thresholds and metrics (`identity-eval-and-calibration`); claims and
-survivorship (`contact-facts-ledger`); stable IDs and the change feed (`stable-person-ids`);
-any LLM in these verbs.
+MCP tool shapes (`agent-mcp-surface-v1`); calibration and gates
+(`identity-eval-and-calibration`); claims, promotion and erasure mechanics (siblings); LLMs.
 
 ## Open questions
 
-1. Is three contradicting holders the right demotion threshold, or should two (today's
-   quarantine) also demote for scoring?
-2. Should `observe` with an owner alias name and only soft identifiers link (owner basis),
-   or stay create-and-queue as proposed?
-3. Does an agent-confirmed review count as `owner` (ROADMAP open decision 2)? Proposed: no;
-   tokens accept only through the `review` family.
+1. Is the `<name> from|at <org>` pattern enough, or should agents always send attribute sets?
+2. Is three concurrent contradicting holders the right sharing threshold?
+3. Should `observe` default to `if_unmatched="create"` for trusted agent sources?

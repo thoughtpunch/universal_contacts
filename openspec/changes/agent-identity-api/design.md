@@ -1,27 +1,28 @@
 # Design: Agent Identity API
 
-## Context
+## Context (what the code does today)
 
-The engine already has every ingredient: one scorer (`matching.score_pair`, model
-`fs-2026.12-2`), one candidate producer (`resolution.queue_scored_pair`), blocking keys
-(`resolution._block_keys`), hard-identifier lookups that fail closed on ambiguity
-(`storage.lookup_identifier`), vetoes (`storage.person_pair_blocked`), forget suppression
-(`storage.get_forgotten_ids`) and owner-language explanations (`review.owner_explanation`).
-What is missing is a verb that applies them to a question an agent asks, without writing.
+- `PeopleEngine.find_person(reference)` already handles an email (email, then calendar
+  email), a canonical-ID prefix (`storage.find_live_person_id`) and a phone.
+- `PeopleEngine.resolve_reference` calls `find_person`, then falls back to an exact,
+  case-insensitive preferred name, observed name variant or owner alias
+  (`storage.find_live_ids_by_exact_name`), raising `PersonNotFoundError` or
+  `AmbiguousReferenceError`. It never says how sure it is.
+- `lookup_person` tries every identifier type, then names, up to five unexplained hits.
+  `search` is an FTS5 prefix phrase over `persons_fts` (preferred name and identifier values)
+  extended with name variants, with a `LIKE` fallback.
+- `matching.score_pair` (model `fs-2026.12-2`) is the only scorer; `REVIEW_THRESHOLD = 0.20`
+  and the exact-full-name exception (`EXACT_FULL_NAME_FLAG`) decide review. There is no 0.95
+  band today: `LIKELY_SAME_THRESHOLD` is a **new** agent decision threshold, validated by
+  `identity-eval-and-calibration`.
+- Opaque handle stubs are **review-only**: `_queue_name_stub_candidates` queues them with
+  `force=True` and never merges. The canonical spec's "stub collapse" scenario is wrong and is
+  corrected here.
+- `parse_name` transliterates with `unidecode` before `nameparser`, so family-first and
+  non-Latin names can lose their order and script; there is no native-script key.
 
-`PeopleEngine.resolve(identifier)` is the `PersonResolver` protocol method and stays as it is.
-The new verbs live in a module, `identity_api.py`, as functions taking the engine — the same
-pattern as `same_person.py` — so the protocol surface does not change and the names do not
-collide. `resolve_reference` stays the strict addressing helper the CLI uses ("the person I
-mean"); `identity_api.resolve` is the judgment ("who is this, how sure").
-
-## Goals / Non-Goals
-
-**Goals:** one engine API for Q1, Q2 and the linker; the same scorer and blocking as the
-review queue; deterministic, read-only reads; abstention as an answer; forget looks unknown;
-demotion of shared identifiers; review tokens bound to evidence.
-
-**Non-Goals:** MCP or CLI shapes; calibration; new tables; LLM calls.
+`PeopleEngine.resolve(identifier)` is the `PersonResolver` protocol method and stays. The new
+verbs live in `identity_api.py` as functions taking the engine (the `same_person.py` pattern).
 
 ## Decisions
 
@@ -29,200 +30,198 @@ demotion of shared identifiers; review tokens bound to evidence.
 
 ```
 Query = str | AttributeQuery
-AttributeQuery = {
-  names: [str], emails: [str], phones: [str],
-  handles: [{type: <IdentifierType value>, value: str}],
-  org: str | null, email_domain: str | null, city: str | null,
-  context_note: str | null      # never scored; observe keeps it as untrusted provenance
-}
+AttributeQuery = { names, emails, phones, handles[{type, value, issuer?}], org,
+                   email_domain, city, context_note }
 ```
 
-A reference string is classified the way `find_person` does today: a `person_id` (or prefix
-of one full block, redirect-aware through `stable-person-ids`), an email, a phone (via
-`normalize_phone_e164` with `default_phone_region`), otherwise a name, which becomes
-`names=[ref]`. Values pass through `normalization.normalize` — the same function storage
-uses. An unknown handle type, a query with no usable field, or more than 20 values in total
-raises `InvalidQueryError` (typed, with `user_action`).
+A reference string is classified as `find_person` does (person ID via
+`stable-person-ids`' `resolve_person_id`, email, phone). Otherwise one narrow pattern is
+split: `<name> (from|at|@) <org-or-domain>` becomes `names` plus `org` (or `email_domain` when
+it has a dot). Anything else is `names=[ref]` and also an FTS phrase. Values use the storage
+normalizers. Empty queries, unknown handle types or more than 20 values raise
+`InvalidQueryError`. `context_note` is never scored.
 
-The query becomes a `matching.PersonEvidence` through the same rules as
-`resolution._evidence_from_rows`, with `NameObservation(source="query")`. `email_domain`
-needs one scorer addition: `PersonEvidence.domains`, compared only at the domain levels
-(`same_small_domain` / `same_large_domain`), never `exact_mailbox`. An empty `domains`
-leaves every existing score byte-identical (regression test).
+### D2. Retrieval (recall) is separate from judgment
 
-### D2. Evidence sufficiency (abstain before scoring)
+Candidates are the union, deduplicated and capped at 200 before scoring, of:
 
-A query is sufficient when it carries at least one of: a valid identifier (email, phone,
-handle); a parsed full name (given and family); or a given name plus an `email_domain` (or
-mailbox) at a small non-public domain (`MatchModel.small_context_max`). Otherwise `resolve`
-returns `insufficient_evidence` with no candidates, and `observe` writes nothing. This is
-the scorer's own rule (a given name alone weighs `0` outside a small context) applied up
-front.
+1. **Linkable keys**: `storage.find_live_people_by_lookup_identifier` over the lookup-equivalent
+   key family (all email-family types together) at `now`. Only values with linking authority
+   (owner or trusted-source claims, per `contact-facts-ledger`) count; agent claims do not.
+2. **Name index**, built from preferred names, name variants and name claims:
+   - `native`: the name as written, NFKC + casefold, script preserved;
+   - `ordered`: tokens in written order without given/family reinterpretation, so a
+     family-first name matches itself;
+   - `folded`: the chosen transliteration (D3) plus diacritic folding;
+   - `mononym`: single-token names, retrievable only by an exact single-token query;
+   - `alias`: owner aliases, matched exactly.
+3. **Attribute index**: `org` from org identifiers and org/title claims, email domains of
+   held mailboxes, `city` claims — each paired with a given name or surname token (`given@org`,
+   `given@domain`, `given@city`, `surname@org`).
+4. **FTS** over `persons_fts` and name variants as a recall fallback (prefix phrase, at most
+   50 hits).
+5. The review queue's own blocking keys through a new `resolution.block_candidates(evidence,
+   tables)` shared with activation, so `resolve` sees every pair the queue could.
 
-### D3. Candidate generation
+Each candidate records `matched_fields` (`email`, `phone`, `handle`, `name_native`,
+`name_ordered`, `name_folded`, `mononym`, `alias`, `given_name`, `surname`, `org`, `domain`,
+`city`, `fts`). Forgotten people are removed before scoring and never named. Recall@20 and
+p95 latency are gated by `identity-eval-and-calibration` on its 10,000-person fixture;
+`FrequencyTables` and shared values are cached per connection keyed on `PRAGMA data_version`.
 
-1. **Hard links.** For each identifier, `storage.find_live_people_by_lookup_identifier` at
-   `now`. A value that is shared (D7), held by a forgotten person, or matches two people
-   gives no hard link. A forgotten holder is dropped exactly as if the value were unknown.
-2. **Blocked candidates.** The query's `_block_keys` are matched against live people
-   through a new `resolution.block_candidates(evidence, tables)` that shares its key index
-   and `_kept_members` cut with activation (the query is the anchor). So any pair the review
-   queue could produce, `resolve` also sees, and vice versa.
-3. **Soft-key holders** of the query's soft identifiers (`org`, `url`, …), at most five, as
-   the soft-key ingest path does.
+### D3. Cross-script keys
 
-Forgotten people are removed before scoring. Every remaining candidate is scored with
-`score_pair(query_evidence, person_evidence, tables)` against one `FrequencyTables` snapshot.
+A name in a non-Latin script gets at most three `folded` keys from one transform. The
+transform is chosen by task 1.6: ICU `Any-Latin; Latin-ASCII` (unicode-org/icu, 3,657★,
+Unicode licence; Python binding PyICU needs a system ICU) against the current `unidecode`
+(avian2/unidecode, 609★, **GPL-2.0** per `gh api`) and `anyascii` (anyascii/anyascii, 429★,
+ISC) on Greek, Cyrillic, Arabic and unspaced CJK fixtures. Rule: the smallest
+permissively licensed option within 0.02 of the best cross-script retrieval recall. A folded-
+only match is retrieval evidence; it never makes a name line stronger than the scorer's
+existing spelling-variant level. Two names whose `ordered` native tokens are identical score
+`exact_full_name` whatever `nameparser` assigns as given and family (model `fs-2026.12-3`).
 
-### D4. Match level mapping
+### D4. Judgment: Match level, first match wins
 
-| Condition (first that holds) | Level | Basis | probability |
-|---|---|---|---|
-| Unambiguous, non-shared hard identifier links the two | `same` | `identifier` | `null` |
-| Already one person; or the query name is an owner alias of the person | `same` | `owner` if joined by an owner-confirmed merge or alias, else `identifier` | `null` |
-| Owner veto between two stored persons (`merge_veto`, `veto_pairs` from reject, `not_same`, undo) | `different` | `owner` | `null` |
-| System quarantine veto (`ambiguous_hard_link` stub) | `different` | `conflict` | `null` |
-| posterior ≥ `0.95` | `likely_same` | `scored` | posterior |
-| posterior ≥ `REVIEW_THRESHOLD` (`0.20`), or `exact_full_name_pair` flag | `possibly_same` | `scored` | posterior |
-| any evidence line with non-zero weight | `unlikely_same` | `scored` | posterior |
-| every evidence line weighs `0` | `insufficient_evidence` | `insufficient` | `null` |
+| # | Condition | Level | Basis | probability |
+|---|---|---|---|---|
+| 1 | Standing owner veto between the two (`merge_veto`, `veto_pairs`, `not_same`) | `different` | `owner` | `null` |
+| 2 | A contested hard identifier between them (held for review, D6) or a conflicting value in the same issuer-scoped single-holder namespace | `different` | `conflict` | `null` |
+| 3 | Already one person, or one unambiguous linkable key links them | `same` | `identifier` | `null` |
+| 4 | The owner bound this exact reference to the person (an alias whose normalized value equals the query) and no other candidate matched on a name, alias or key | `same` | `owner` | `null` |
+| 5 | published probability ≥ `0.95` | `likely_same` | `scored` | yes |
+| 6 | published probability ≥ `0.20`, or `review_eligible` (raw `reaches_review`, incl. the exact-full-name exception) | `possibly_same` | `scored` | yes |
+| 7 | any evidence line with non-zero weight | `unlikely_same` | `scored` | yes |
+| 8 | otherwise | `insufficient_evidence` | `insufficient` | `null` |
 
-`0.95` becomes `matching.LIKELY_SAME_THRESHOLD` next to `REVIEW_THRESHOLD`. Both are the
-bands `identity-eval-and-calibration` tunes. The exact-full-name floor mirrors the owner
-decision that every exact full-name pair reaches review. `probability` is the raw posterior
-and every response carries `calibrated: false` and `model_version` until a calibration map
-is adopted.
+An alias that fails row 4 is retrieval evidence (`matched_fields: alias`) and the pair is
+scored. Every scored answer carries `raw_posterior`, `probability`, `calibrated`,
+`review_eligible` and `model_version`. Until `identity-eval-and-calibration` validates a
+population, `probability = raw_posterior` and `calibrated: false`. Queue eligibility stays on
+the raw posterior; the row-6 floor keeps queue and levels consistent.
 
-### D5. Status and ranking for `resolve`
+### D5. `resolve` status
 
-Ranking key: level rank (`same` > `likely_same` > `possibly_same` > `unlikely_same`), then
-probability descending (`null` sorts first inside `same`), then basis (`identifier` before
-`owner`), then `person_id` ascending. `insufficient_evidence` and `different` candidates are
-never listed. `limit` defaults to 5, maximum 20.
+Status is decided over **all** scored candidates, before `limit` is applied.
 
 | Status | Rule |
 |---|---|
-| `insufficient_evidence` | D2 fails |
-| `resolved` | exactly one `same` candidate; or no `same`, the top is `likely_same`, and every other candidate is below `0.20` |
-| `ambiguous` | otherwise, at least one candidate at `possibly_same` or better (including two `same` via different identifiers) |
-| `not_found` | otherwise (`unlikely_same` candidates may still be listed) |
+| `resolved` | exactly one `same` and no `different`-contested candidate for the same key; or the top is `likely_same` **with `calibrated: true`**, and no other candidate is `review_eligible` or ≥ 0.20 |
+| `ambiguous` | otherwise, at least one candidate at `possibly_same` or better |
+| `insufficient_evidence` | the query alone cannot support a judgment (no linkable key, no full name; e.g. "Bob from Acme", a mononym, a first name) |
+| `not_found` | otherwise |
 
-The margin rule means `resolved` on a score needs ≥ 0.95 for the top and nothing else the
-queue would show the owner — two plausible people is always `ambiguous`.
+Candidates are **returned on every status**, ranked by level, then probability, then number of
+matched fields, then `person_id`; `limit` 5 default, 20 max. `insufficient_evidence` lists
+the people matching every supplied field (e.g. every Bob at Acme). Each response carries
+`needed_to_disambiguate`: the fields absent from the query that differ among the top
+candidates (`surname`, `email`, `phone`, `org`, `city`), in that order. Responses stay under
+12,000 characters, trimming reasons before candidates (`truncated: true`).
 
-### D6. Explanation
+### D6. Shared and contested identifiers (all ingest paths)
 
-```
-{ match_key, reasons_for: [str], reasons_against: [str], basis,
-  evidence: [{family, level, weight, suppressed}], model_version }
-```
+The 1.0 bridge rule (ROADMAP order 0) holds every record that would bridge two distinct live
+people. This change adds:
 
-`match_key` is built from the evidence lines: tokens `NAME`, `EMAIL` (mailbox), `DOMAIN`
-(domain levels), `EMPLOYER`, `PHONE`, `ACCOUNT`, `CITY`, `TITLE`; positive-weight families in
-that order prefixed `+`, then negative ones prefixed `-` (e.g. `+NAME+DOMAIN-PHONE`). An
-identifier basis gives `+EMAIL`, `+PHONE` or `+ACCOUNT` from the identifier's type; an owner
-basis gives `+OWNER`. Reasons come from `review.owner_explanation`, at most five each.
-Responses stay under 12,000 characters: reasons trimmed first, then candidates, with
-`truncated: true`.
+- **Contested immediately**: a second claimant with a contradicting name for a hard value
+  held by a live person makes the value contested at once (no "after three" window). The
+  record is held, the pair queued (`producer="contested_identifier"`), and the pair reads
+  `different/conflict` until the owner decides.
+- **Concurrent vs sequential**: a value whose tenures do not overlap
+  (`value_has_sliced_ownership`) is sequential ownership — attributed by `as_of`, never shared
+  or contested.
+- **Shared (neutral)**: a role mailbox (`is_role_address`), a value with three or more
+  concurrent contradicting holders, or an owner `assert_fact(kind="identifier_shared")`. Shared
+  values have no linking authority, are not blocking keys, and score `shared_identifier`
+  with weight `0`. `identifier_personal` overrides.
+- **Issuer scoping**: account handles compare and link only within the same `(type, issuer)`
+  (e.g. a Slack workspace or Teams tenant) when the source supplies an issuer.
 
-### D7. Shared-identifier demotion
+Past merges on a now-shared value are flagged `merged_on_shared_identifier` by `how`; nothing is
+undone automatically.
 
-A normalized email-family or phone value is **shared** when any holds:
+### D7. `compare`
 
-1. its local part is a role mailbox (`schemas.name_utils.is_role_address` — a list of
-   function words such as `info`, `office`, never person names);
-2. it is claimed by at least `MatchModel.shared_identifier_min_holders` (default 3) distinct
-   holders, where holders are the source records that assert it (`directory_identifiers`,
-   `identifiers` across all intervals) grouped so that records whose names do not
-   `names_contradict` count once;
-3. the owner asserted it shared (`assert_fact(kind="identifier_shared")`).
+Each side is a reference (must name one person, as `resolve_reference` raises) or a virtual
+record never stored. Returns the D4 judgment, Explanation, `matched_fields` and `next_action`:
+`already_same`, `vetoed`, `held` (contested), `propose_merge` (two stored persons at
+`possibly_same` or better), `observe` (virtual side at `possibly_same` or better), `none`.
+Symmetric and read-only.
 
-`assert_fact(kind="identifier_personal")` overrides 1 and 2. The count is computed from the
-store at decision time, so it is deterministic for a given store. Two contradicting holders
-stay handled by today's quarantine in `_resolve_blocked_hard`.
-
-A shared value: is not a hard identifier for ingest, `observe`, `resolve` or `compare`; is not
-a blocking key; and scores as a neutral line (`email.shared_identifier` /
-`phone.shared_identifier`, weight `0`, why "held by N people"). The scorer receives the set
-through `FrequencyTables.shared_values`, and `MODEL_VERSION` becomes `fs-2026.12-3`; pending
-candidates are re-scored by the existing `rescore-candidates`. A past merge whose basis was
-a now-shared value is flagged `merged_on_shared_identifier` in `how` and listed by
-`find_duplicate_groups`; splitting stays an owner action.
-
-### D8. `observe`
+### D8. `observe` — locate, then store as agent claims
 
 ```
-observe(source, identifiers, names, context=None, *, if_exists="return", idempotency_key=None)
-→ {status: matched_existing | created | ambiguous | insufficient_evidence,
-   person_id | null, candidates: [...], unapplied: [{type, value, reason: "not_applied"}]}
+observe(source, identifiers, names, context=None, *, if_unmatched="return",
+        idempotency_key=None)
+→ {status: matched_existing | created | ambiguous | held | not_found | insufficient_evidence,
+   person_id | null, candidates, applied_claims, unapplied}
 ```
 
-`source` matches `^[a-z0-9][a-z0-9_.:-]{0,63}$` and is stored as `observe:<source>`. Order:
-
-1. Normalize; drop invalid values into `unapplied`. A value held by a forgotten person or
-   attachable only by failing closed is also `unapplied` with the same single reason, so the
-   response never tells a forgotten person from any other refusal.
-2. Exactly one person hard-linked (D3.1) → add the identifiers and names through the
-   engine's `IdentitySink` path with the observe source → `matched_existing`.
-   `if_exists="error"` raises `PersonExistsError` naming the person instead.
-3. Two or more people hard-linked → **no merge**. Return `ambiguous` with them as
-   candidates and queue them with `queue_scored_pair(..., producer="observe_bridge",
-   force=True)` (vetoes still win). This is stricter than ingest, deliberately: an agent's
-   observation never bridges two people (cf. ROADMAP open decision 4).
-4. No hard link, D2 fails → `insufficient_evidence`, nothing written.
-5. No hard link → create a person with the evidence and queue every candidate that
-   `reaches_review` through `queue_scored_pair(producer="observe")`. Status `ambiguous`
-   when any candidate is `possibly_same` or better, else `created`. An exact replay (every
-   identifier and name already on one person from this source) is `matched_existing`.
-
-`idempotency_key` reuses `correction_idempotency_keys` with `endpoint="observe"`: a replay
-returns the stored response; the same key with a different body raises
-`IdempotencyConflictError`. `context` (≤ 280 chars, marked untrusted) is kept on queued
-candidates' reasons as `observe_context`, never scored or shown as a fact. Names never
-change `preferred_name`. Where `contact-facts-ledger` is present, each applied value is an
-`asserted_by="agent"` claim through its write path.
+1. Locate only through D2.1 linkable keys. One person → `matched_existing`. Two or more →
+   `held`: nothing written to either, pair queued (`producer="observe_bridge"`).
+2. Every value the observation brings, on any path, is written through
+   `contact-facts-ledger`'s `update_contact` as an `asserted_by="agent"` claim with source
+   `observe:<source>`. Agent claims never open an `identifiers` tenure; `promote_claim`
+   (owner, CLI) is the only way to give one linking authority. Authority is stamped here and
+   kept through replay and migration.
+3. Not located: `if_unmatched="return"` (default) writes nothing and returns `ambiguous`,
+   `not_found` or `insufficient_evidence` with candidates. `"create"` mints a person whose
+   values are all agent claims and queues scored candidates — unless a candidate already
+   carries exactly these values as agent claims, in which case it returns `ambiguous` and
+   writes nothing, so repeated sessions do not mint duplicates.
+4. A value held by a forgotten person, or refused by the ledger, is `unapplied` with the single
+   reason `not_applied`.
+5. Receipts use the shared idempotency store keyed by vault, principal, operation and key with a
+   request digest (`vault-security`); a reused key with a different body is
+   `idempotency_key_reused`. Forget erases receipts with the lineage.
 
 ### D9. `how` and `why`
 
-`how(person)` → `{person_id, redirected_from?, steps: [...], identifiers_by_source: {...},
-flags, has_more}`. Steps replay the merge events oldest first: survivor, absorbed, when,
-`source` (ingest, cli, mcp, owner_fold), basis (`owner` when an owner confirmation or
-`confirm_merge` recorded it; otherwise `identifier`, with the identifier types both sides
-held in the event's pre-merge snapshot), match key, undone flag, and
-`merged_on_shared_identifier`. Read at query time; no schema change.
+`how(person)` replays merge events oldest first (survivor, absorbed, time, source, basis —
+`owner` for owner or delegated decisions, `identifier` with the key types both pre-merge
+snapshots held — match key, undone flag, `merged_on_shared_identifier`), plus values grouped by
+source and authority. `why(a, b)` = `compare` plus `not_merged_because`: `vetoed`, `contested`,
+`pending_review`, `below_review`, `shared_identifier_only`. Both treat a forgotten person as
+unknown.
 
-`why(a, b)` = `compare(a, b)` for two stored persons plus `context`: `same_person` path (the
-`how` steps joining them) or `not_merged_because`: `vetoed` (with `pair_veto_reasons`),
-`pending_review` (candidate id), `below_review`, `shared_identifier_only`,
-`ambiguous_hard_link`. Both raise `PersonNotFoundError` for a forgotten person exactly as for
-an unknown one.
+### D10. Review tokens
 
-### D10. Review tokens bound to evidence
+A review token is a preview, never an approval. Under the ROADMAP's "Owner decisions over MCP"
+rule, the owner commits through `ucontacts decide <token>` unless the server runs with a
+per-family delegation flag (`decided_by: agent_delegated`). The token is
+`base64url(payload) . HMAC-SHA256(vault token key, payload)`, with payload: vault ID,
+principal, action (`accept`, `reject`, `merge`, …), candidate ID or canonical pair, both
+lineage revisions (`stable-person-ids`), a digest of the recomputed scorer reasons, model
+version, shared/contested status of both people's keys, `_merge_state`, forget epoch, policy
+version and `expires_at` = `now` + 15 minutes. At commit, in order: authorization matrix
+(`vault-security`, re-checking expiry and revocation) → matching committed receipt returned
+for a retry → signature (`review_token_invalid`) → expiry (`review_token_expired`) →
+recomputed digest under `BEGIN IMMEDIATE` (`stale_review`). `explain_match` returns
+`review_token`; `confirmation_token` carries the same value until `agent-mcp-surface-v1`
+retires it. `reject_merge` requires a token too.
 
-`review_token(candidate_id)` = first 16 hex of SHA-256 over canonical JSON of: candidate id
-and status; the recomputed `MatchResult.as_reasons()` (model version included); the
-shared-status of both people's identifiers; the `_merge_state` and both person views that
-`preview_merge` already binds; and `forget_epoch()`. `explain_match` returns it as
-`review_token` (the existing `confirmation_token` key carries the same value until
-`agent-mcp-surface-v1` retires it). `accept_candidate` / `confirm_candidate_merge` and
-`reject_merge(candidate_id, *, review_token)` recompute it under `BEGIN IMMEDIATE` and raise
-`StaleReviewError` (code `stale_review`, a `MergeConfirmationError`) when it differs. There
-is no time expiry: the token is invalid exactly when what the owner saw has changed. A
-wrong token and a stale one get the same error, as today.
+## Review responses
+
+| Finding | Response |
+|---|---|
+| Codex 1, agy 4 (observe gains merge authority) | Fixed: D8 writes only agent claims; locate via linkable keys only. |
+| Codex 2 (single record fuses two people) | Fixed for this change: D6 contested-on-second-claimant, sequential vs concurrent, issuer scoping, `held` in `observe`; the general bridge hold is ROADMAP item 0 and is restated in the MODIFIED hard-identifier requirement. |
+| Codex 3, 12; agy 13 (token contracts) | Fixed: D10 token is a preview with expiry, signature, three distinct errors, authority checked first. |
+| Codex 4 (receipts survive forget) | Fixed: D8.5; the erasure requirement itself is `vault-security`'s. |
+| Codex 13 (MCP drops inputs) | Engine part fixed: one typed query and result schema exported as `identity_api.SCHEMAS` for `agent-mcp-surface-v1` to use verbatim. |
+| Codex 14, agy 1 ("Bob from Acme") | Fixed: D1 pattern, D2 retrieval, D5 candidates on abstention, `matched_fields`, `needed_to_disambiguate`. |
+| Codex 15 (multilingual) | Fixed: D2 native/ordered/mononym keys, D3 bounded transform chosen by measurement. |
+| Codex 16, agy 3 (precedence, alias) | Fixed: D4 order and alias binding rule; `review_eligible` exposed. |
+| agy 11 (resolved on uncalibrated score) | Fixed: D5 requires `calibrated: true` for a scored `resolved`. |
+| agy 15 (observe mints stubs) | Fixed: D8.3 `if_unmatched="return"` default and duplicate guard. |
+| agy 21 (latency) | Fixed: D2 cache on `data_version`; gate in the eval change. |
+| Codex 25 (baseline claims) | Fixed: Context; opaque-stub scenario corrected in the MODIFIED requirement. |
+| agy 24 (drop 100% coverage) | Rejected: the ROADMAP gate keeps 100% line and branch coverage and wins over the review. |
 
 ## Risks / Trade-offs
 
-- **Name-only queries rarely resolve.** A unique exact full name is `ambiguous` with one
-  candidate. This is principle 1; an owner alias is the way to make a name resolve.
-- **Demotion changes ingest.** A family phone that used to merge three people stops
-  linking new records. Existing merges are flagged, not undone.
-- **Raw posteriors are over-confident** (conditional independence is violated); hence
-  `calibrated: false` until change 5.
-- **Blocking recall bounds `resolve` recall.** A person no block reaches is invisible; the
-  evaluation change measures it.
-
-## Migration
-
-No DDL. After upgrading, run `rescore-candidates --apply` once for the model version bump.
-Old `confirmation_token` values for candidates stop matching (they did not cover evidence);
-the owner re-opens the candidate.
+- Partial descriptions rarely resolve; they return candidates and what is missing. That is
+  principle 2.
+- Agent claims cannot link until promoted: recall traded for safety (as in
+  `contact-facts-ledger`).
+- Contested-on-second-claimant holds more records for review than today's two-card quarantine.
