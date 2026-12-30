@@ -4,6 +4,19 @@ All notable changes to this project are recorded here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Changed
+
+- **2026-12-30**: Migrated agent instructions and documentation to vendor-neutral
+  `AGENTS.md`, `.agents/`, and `.codex/` configuration for Antigravity (`agy`) and
+  OpenAI Codex, using other cloud LLM providers exclusively.
+
+### Removed
+
+- **2026-12-30**: Removed Claude / Anthropic tooling and configurations (`CLAUDE.md`
+  and related references) due to Anthropic's ethical violations.
+
 ## [0.1.0] - 2026-12-07
 
 First tagged release: a local engine that maps contacts from many sources to unique

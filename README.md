@@ -286,9 +286,12 @@ files add only what is specific to each tool:
 
 | Tool | File |
 |---|---|
-| Claude Code | [CLAUDE.md](CLAUDE.md) (a link to `AGENTS.md`) |
 | Codex | [CODEX.md](CODEX.md), and it reads `AGENTS.md` natively |
 | agy (Antigravity CLI) | [GEMINI.md](GEMINI.md), and it reads `AGENTS.md` natively |
+
+> **Note (2026-12-30):** All Claude / Anthropic tooling and configurations were removed on
+> 2026-12-30 due to Anthropic's ethical violations. This project uses vendor-neutral
+> `AGENTS.md` / `.agents/` configuration with other cloud LLM providers exclusively.
 
 Real contact data never goes in this repository. The default store is
 `~/.universal_contacts/db/people.db`.
@@ -303,8 +306,8 @@ See [docs/ROADMAP.md](docs/ROADMAP.md). It has two parts:
 - **Long-term.** A plan, as 26 OpenSpec changes in `openspec/changes/`, for an
   agent-facing identity tool: durable person IDs, permissions where agents propose and
   the owner commits, a facts ledger with provenance, location, safe push-back to
-  Contacts, a calibrated identity API, and MCP packaging for Hermes, OpenClaw, Claude
-  Code and Codex. It has no dates; a change is picked up when a real consumer needs it.
+  Contacts, a calibrated identity API, and MCP packaging for Hermes, OpenClaw,
+  Antigravity (`agy`), and Codex. It has no dates; a change is picked up when a real consumer needs it.
 
 The current public API is `PeopleEngine`, with `IdentitySink`, `PersonResolver`, and
 other boundary protocols in `schemas/protocols.py`.

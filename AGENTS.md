@@ -6,7 +6,6 @@ full merge provenance. Read `README.md` for usage, supported adapters, and the r
 
 This file is the single source of project rules for every agent:
 
-- `CLAUDE.md` is a symlink to it (Claude Code).
 - `CODEX.md` holds Codex-specific notes. Codex also reads this file natively.
 - `GEMINI.md` holds notes for agy, the Antigravity CLI, which reads both `AGENTS.md`
   and `GEMINI.md`.
